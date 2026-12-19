@@ -1029,7 +1029,7 @@ def test_runner_scores_code_tasks_through_the_evalplus_interpreter(tmp_path, mon
 
 
 def test_code_tasks_take_a_chat_template_file_and_sampling(tmp_path, monkeypatch):
-    """--chat-template FILE renders the chat prompt with that template (a base model's tokenizer may have none), and
+    """--chat-template FILE renders the chat prompt with that template (a tokenizer may come without one), and
     --code-sampling draws n solutions per task: pass@1 is the mean share of passing samples, per task then over
     tasks, the results keep per-task pass counts instead of 0 / 1 strings, and the items are not those of a greedy
     run."""

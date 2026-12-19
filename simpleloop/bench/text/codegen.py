@@ -10,7 +10,7 @@ through the engine and scored by evalplus itself:
 * ``humaneval_chat`` / ``mbpp_chat``: evalplus's prompt for a model with a chat template (its default without
   ``--force-base-prompt``): an instruction and the task in a user turn, and the assistant turn opened up to
   "```python\\n" (``chat_prompt``); cut at "\\n```\\n" too. The solution is the completion. ``--chat-template FILE``:
-  a Jinja template instead of the tokenizer's own (a base model's tokenizer may have none).
+  a Jinja template instead of the tokenizer's own (a checkpoint's tokenizer may come without one).
 * ``--code-sampling n=64,temperature=0.6,top_p=0.95,max_new_tokens=512``: sampled solutions instead of one greedy
   solution of at most 768 tokens; ``pass@1`` is then the mean share of passing samples (per task, then over tasks).
 * ``--code-protocol adlr`` (``humaneval`` only): NVIDIA ADLR's ``adlr_humaneval`` tasks in NVIDIA's
