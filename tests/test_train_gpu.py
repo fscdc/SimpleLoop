@@ -6,6 +6,7 @@ step, parameters equal to a one-rank run). Skipped without CUDA (FSDP: without t
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -314,6 +315,54 @@ def test_compiled_training_ops_match_the_reference_ops():
     for i, (u, v) in enumerate(zip(*outs)):
         err = float((u.float() - v.float()).abs().max() / v.float().abs().max())
         assert err < 1e-2, (i, err)
+
+
+def test_cuda_train_step_equals_the_manual_loop_and_refuses_a_non_finite_step(tmp_path):
+    """On CUDA ``train_step`` makes the next micro-batch and all-gathers the FSDP units while the GPU still runs a step,
+    and fused AdamW skips a non-finite step on the GPU (the host reads the norm after queueing AdamW): its losses,
+    gradient norms and parameters are those of ``forward_backward`` + ``optimizer_step`` bit for bit (LoRA: one FSDP
+    unit; full parameters: one per layer), and a non-finite step still leaves parameters, AdamW's state and the step
+    count as they were."""
+    from test_train import _local, _write_checkpoint, _write_data
+
+    from simpleloop.train.trainer import LoopTrainer, TrainConfig
+
+    ckpt = _write_checkpoint(tmp_path / "ckpt", "ouro", CONFIGS["ouro"]())
+    data = _write_data(tmp_path / "t.bin", n=20000)
+
+    def make(out, lora):
+        return LoopTrainer(TrainConfig(model_path=ckpt, out_dir=str(tmp_path / out), data=data, eos_id=0,
+                                       tokens_per_micro=256, max_seq_len=64, steps=8, lr=3e-3, warmup_steps=1,
+                                       depth="fixed:2", seed=1, deterministic=True, resume=False, lora_rank=lora))
+
+    for lora in (4, 0):
+        a, b = make(f"a{lora}", lora), make(f"b{lora}", lora)
+        try:
+            assert a.fsdp and a.device.type == "cuda"
+            got = [(m["loss"], m["grad_norm"]) for m in (a.train_step() for _ in range(4))]
+            want = []
+            for s in range(4):
+                loss = b.forward_backward(b.make_batch(b.data.micro_batch(s)), 2)["loss"]
+                gnorm, _ = b.optimizer_step()
+                want.append((float(loss), gnorm))
+            assert got == want, (lora, got, want)
+            for (n, p), (_, q) in zip(a.model.named_parameters(), b.model.named_parameters()):
+                assert torch.equal(_local(p), _local(q)), (lora, n)
+            params = {n: _local(p).clone() for n, p in a.model.named_parameters()}
+            state = [{k: _local(v).clone() for k, v in st.items()} for st in a.optimizer.state.values()]
+            a.forward_backward(a.make_batch(a.data.micro_batch(4)), 2, float("inf"))
+            with pytest.raises(FloatingPointError, match="step 5"):
+                a.optimizer_step()
+            assert a.step == 4 and all(p.grad is None for p in a.model.parameters())
+            for n, p in a.model.named_parameters():
+                assert torch.equal(_local(p), params[n]), (lora, n)
+            for st, old in zip(a.optimizer.state.values(), state):
+                assert all(torch.equal(_local(v), old[k]) for k, v in st.items()), lora
+            m = a.train_step()
+            assert a.step == 5 and math.isfinite(m["loss"]) and math.isfinite(m["grad_norm"])
+        finally:
+            a.close()
+            b.close()
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")

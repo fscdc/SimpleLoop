@@ -41,6 +41,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import gc
+import itertools
 import json
 import logging
 import math
@@ -390,6 +391,8 @@ class LoopTrainer:
         self._store_dir = None
         self._owns_group = False
         self._in_step = False
+        self._units = self._trainable_at = self._gates = None  # (_fsdp_units, _trainable, gate_stats)
+        self._next_batch = None  # (micro-batch index, TrainBatch) made ahead by train_step
         # (everything that can be refused without the model, before it is built)
         check_train_config(cfg)
         self.loss_fn = loss_from_spec(cfg.loss) if isinstance(cfg.loss, str) else cfg.loss
@@ -659,13 +662,17 @@ class LoopTrainer:
 
     # ---------------------------------------------------------------- one step
     def make_batch(self, mb) -> TrainBatch:
+        # (every copy non-blocking, cu_seqlens too: TrainBatch's own torch.tensor(..., device=) waits for the GPU, and
+        # train_step makes the next micro-batch while the GPU still runs a step)
         dev = self.device
         labels = torch.as_tensor(mb.labels)
+        lens = list(mb.seq_lens)
         return TrainBatch(
             input_ids=torch.as_tensor(mb.input_ids).to(dev, non_blocking=True),
             positions=torch.as_tensor(mb.positions).to(dev, non_blocking=True),
             labels=labels.to(dev, non_blocking=True),
-            seq_lens=list(mb.seq_lens),
+            seq_lens=lens,
+            cu_seqlens=torch.tensor([0, *itertools.accumulate(lens)], dtype=torch.int32).to(dev, non_blocking=True),
             cache_layout=self.model.cache_layout,
             attn_backend=self.attn,
             keep_kv=needs_kv_reads(self.model.cache_layout),
@@ -707,8 +714,32 @@ class LoopTrainer:
 
     def _set_sync(self, on: bool) -> None:
         if self.fsdp:
-            self.module.set_requires_gradient_sync(on)
-            self.module.set_reshard_after_backward(on)
+            for unit in self._fsdp_units():
+                unit.set_requires_gradient_sync(on, recurse=False)
+                unit.set_reshard_after_backward(on, recurse=False)
+
+    def _fsdp_units(self) -> list:
+        """The FSDP modules (the root, and without LoRA every decoder layer), found once: FSDP's recursive setters walk
+        every module of the model on each call, twice per step at the start of a step, where the GPU waits."""
+        if self._units is None:
+            from torch.distributed.fsdp import FSDPModule
+
+            self._units = [m for m in self.module.modules() if isinstance(m, FSDPModule)]
+        return self._units
+
+    def _trainable(self) -> list[tuple[str, nn.Module, str]]:
+        """(name, module, attribute) of every trainable parameter, found once. FSDP swaps a unit's registered
+        parameters between their sharded and unsharded tensors, so callers read ``module._parameters[attribute]``
+        when they need the current one."""
+        if self._trainable_at is None:
+            mods = dict(self.module.model.named_modules())
+            out = []
+            for name, p in self.module.model.named_parameters():
+                if p.requires_grad:
+                    path, _, attr = name.rpartition(".")
+                    out.append((name, mods[path], attr))
+            self._trainable_at = out
+        return self._trainable_at
 
     def optimizer_step(self) -> tuple[float, float]:
         """End the step: FSDP's gradient reduction (one reduce-scatter per unit), the gradients no rank had
@@ -716,19 +747,43 @@ class LoopTrainer:
         AdamW. Advances ``step``; returns (gradient norm, learning rate).
 
         A non-finite gradient (norm inf or nan) is refused: the gradients are dropped and ``FloatingPointError``
-        is raised before AdamW, so parameters, optimizer state and ``step`` stay those of the last good step
-        (and nothing is saved by ``train``). The norm is the global one, so every rank raises."""
+        is raised with parameters, optimizer state and ``step`` those of the last good step (and nothing is saved by
+        ``train``): AdamW does not run, or with fused AdamW (CUDA) skips the step on the GPU. The norm is the global
+        one, so every rank raises."""
+        norm, lr, queued = self._queue_optimizer_step()
+        return self._finish_optimizer_step(float(norm), lr, queued)
+
+    def _queue_optimizer_step(self) -> tuple[torch.Tensor | float, float, bool]:
+        """``optimizer_step`` up to the point where it needs the gradient norm on the host: FSDP's reduction, the
+        unused gradients dropped, clipping, the learning rate, and with fused AdamW (CUDA) AdamW itself, which skips
+        a non-finite step on the GPU (``found_inf``: no parameter or state moves, its step counts are put back).
+        Waiting for the norm before queueing AdamW left the GPU idle while the host launched it (B200, Ouro-1.4B LoRA:
+        ~4.6 ms a step). Returns (norm, learning rate, whether AdamW is queued)."""
         self.recompute.before_optimizer()
         unused = self._unused_everywhere() if self.fsdp else set()
         self._set_sync(True)
         if self.fsdp:
             self.module.finalize_backward()
         if unused:
-            for name, p in self.module.model.named_parameters():
+            for name, mod, attr in self._trainable():
                 if name in unused:
-                    p.grad = None
+                    mod._parameters[attr].grad = None
         self._in_step = False
-        gnorm = self._clip()
+        norm = self._clip()
+        lr = lr_at(self.cfg, self.step)
+        for g in self.optimizer.param_groups:
+            g["lr"] = lr * g["lr_mult"]
+        queued = bool(self.optimizer.defaults.get("fused")) and isinstance(norm, torch.Tensor)
+        if queued:
+            self.optimizer.found_inf = torch.isfinite(norm).logical_not().float()
+            try:
+                self.optimizer.step()
+            finally:
+                del self.optimizer.found_inf
+            self.optimizer.zero_grad(set_to_none=True)
+        return norm, lr, queued
+
+    def _finish_optimizer_step(self, gnorm: float, lr: float, queued: bool) -> tuple[float, float]:
         if not math.isfinite(gnorm):
             # (stopping, not skipping: with bf16 compute and fp32 master weights there is no loss scale that a skip
             # would lower, so a non-finite gradient is a diverging run or broken data, which skipped steps would hide)
@@ -736,11 +791,9 @@ class LoopTrainer:
             raise FloatingPointError(f"step {self.step + 1}: the gradient norm is {gnorm}; the step is refused "
                                      "(parameters, optimizer state and step count are the previous step's). Resume "
                                      "from the last checkpoint, e.g. with a lower learning rate or other data")
-        lr = lr_at(self.cfg, self.step)
-        for g in self.optimizer.param_groups:
-            g["lr"] = lr * g["lr_mult"]
-        self.optimizer.step()
-        self.optimizer.zero_grad(set_to_none=True)
+        if not queued:
+            self.optimizer.step()
+            self.optimizer.zero_grad(set_to_none=True)
         self.step += 1
         self.recompute.after_step(self.depth.max_depth)  # (auto decides after its first step)
         return gnorm, lr
@@ -748,11 +801,8 @@ class LoopTrainer:
     def _unused_everywhere(self) -> set[str]:
         """Trainable parameters no rank has a gradient for in this step. Called before FSDP's reduction,
         while the units are unsharded and their parameters hold the accumulated local gradients."""
-        names, flags = [], []
-        for name, p in self.module.model.named_parameters():
-            if p.requires_grad:
-                names.append(name)
-                flags.append(p.grad is not None)
+        names = [name for name, _, _ in self._trainable()]
+        flags = [mod._parameters[attr].grad is not None for _, mod, attr in self._trainable()]
         if self.world == 1:  # (no round trip through the GPU: waiting for it here left it idle during FSDP's
             return {n for n, u in zip(names, flags) if not u}  # finalization, which the host then ran alone)
         used = torch.tensor(flags, dtype=torch.float32, device=self.device)
@@ -767,8 +817,7 @@ class LoopTrainer:
         depths = []
         for a in range(cfg.grad_accum):
             depth = self.depth.sample(self.step, a, self.rank, self.world, cfg.grad_accum)
-            mb = self.data.micro_batch((self.step * cfg.grad_accum + a) * self.world + self.rank)
-            batch = self.make_batch(mb)
+            batch = self._batch((self.step * cfg.grad_accum + a) * self.world + self.rank)
             m = self.forward_backward(batch, depth, 1.0 / cfg.grad_accum)
             m["_real_tokens"] = torch.tensor(float(batch.input_ids.shape[0] - batch.num_pad))
             depths.append(depth)
@@ -776,10 +825,20 @@ class LoopTrainer:
                 sums[k] = sums.get(k, 0.0) + v.float()
                 counts[k] = counts.get(k, 0) + 1
         flops = self._step_flops  # (this rank's micro-batches: _micro_batch_flops)
-        gnorm, lr = self.optimizer_step()
+        norm, lr, queued = self._queue_optimizer_step()
+        # what the next step starts with, made while the GPU still runs this one (it waited for the host there): its
+        # first micro-batch on the device, and the FSDP units' parameters all-gathered (FSDP's pre-forward of the root:
+        # ~7.6 ms of host time per Ouro-1.4B LoRA step, one copy and cast per delta, which the GPU waited for)
+        if self.recompute.keep is not None:  # (not while auto measures its first step's memory)
+            if self.fsdp and queued:  # (after AdamW: without fused AdamW it runs once the norm is checked)
+                for unit in self._fsdp_units():
+                    unit.unshard()
+            index = ((self.step + 1) * cfg.grad_accum) * self.world + self.rank
+            self._next_batch = (index, self.make_batch(self.data.micro_batch(index)))
         sums["_flops"], counts["_flops"] = torch.tensor(flops, dtype=torch.float64), 1
         sums["_depth_mean"], counts["_depth_mean"] = torch.tensor(sum(depths) / len(depths)), 1
-        metrics = self._reduce(sums, counts)
+        metrics, gnorm = self._reduce(sums, counts, extra=norm)  # (one wait for the GPU: the metrics and the norm)
+        gnorm, lr = self._finish_optimizer_step(gnorm, lr, queued)
         flops = metrics.pop("_flops") * self.world
         real = metrics.pop("_real_tokens")  # (per micro-batch, padding excluded: docs packing pads every window)
         metrics["depth_mean_all_ranks"] = metrics.pop("_depth_mean")
@@ -806,11 +865,12 @@ class LoopTrainer:
         are step metrics (``token_gate_*``, ``msg_*``, ``window_gate_*``: ``models/retrofit_loop.py``).
         Collective under FSDP (the rows are sharded)."""
         acc: dict[str, list] = defaultdict(list)
-        for name, p in self.module.model.named_parameters():
-            key = _gate_stat_key(name)
-            if key is None:
-                continue
-            t = p.detach()
+        if self._gates is None:  # (found once: a walk over every parameter cost the host a few ms per log step)
+            mods = dict(self.module.model.named_modules())
+            self._gates = [(name, mods[name.rpartition(".")[0]], name.rpartition(".")[2], _gate_stat_key(name))
+                           for name, _ in self.module.model.named_parameters() if _gate_stat_key(name) is not None]
+        for name, mod, attr, key in self._gates:
+            t = mod._parameters[attr].detach()
             t = t.full_tensor() if hasattr(t, "full_tensor") else t
             if key.startswith("msg_"):
                 acc[key].append(t.float().flatten())
@@ -824,26 +884,35 @@ class LoopTrainer:
             out[k + "_absmax"] = float(x.max())
         return out
 
-    def _clip(self) -> float:
-        params = [p for p in self.module.model.parameters() if p.grad is not None]
+    def _clip(self) -> torch.Tensor | float:
+        """Clip the gradients to ``grad_clip``; returns their global norm (a 0-d tensor on the device: not waited for)."""
+        params = [p for p in (mod._parameters[attr] for _, mod, attr in self._trainable()) if p.grad is not None]
         if not params:
             return 0.0
         norm = torch.nn.utils.clip_grad_norm_(params, self.cfg.grad_clip if self.cfg.grad_clip > 0 else float("inf"))
         if hasattr(norm, "full_tensor"):
             norm = norm.full_tensor()
-        return float(norm)
+        return norm
 
-    def _reduce(self, sums: dict, counts: dict) -> dict:
+    def _batch(self, index: int) -> TrainBatch:
+        """Micro-batch ``index`` of the training data on the device (the one the last step made ahead, if it is)."""
+        ahead, self._next_batch = self._next_batch, None
+        if ahead is not None and ahead[0] == index:
+            return ahead[1]
+        return self.make_batch(self.data.micro_batch(index))
+
+    def _reduce(self, sums: dict, counts: dict, extra=None):
         """Each metric's mean over the micro-batches (and ranks) that produced it. Ranks may produce
         different metrics in a step (a rank held at depth 1 has no intermediate exit): the key set is
-        agreed first, so the all-reduce has the same shape everywhere."""
+        agreed first, so the all-reduce has the same shape everywhere. ``extra``: a 0-d tensor (or number) read in
+        the same transfer, not reduced; returns (metrics, its value) then."""
         keys = sorted(sums)
         if self.world > 1:
             every: list = [None] * self.world
             dist.all_gather_object(every, keys)
             keys = sorted(set().union(*every))
         if not keys:
-            return {}
+            return {} if extra is None else ({}, float(extra))
         # one copy to the device and one back (not one round trip per metric): host-side sums and the counts in one
         # vector, the device's metrics put into it there
         n = len(keys)
@@ -862,8 +931,13 @@ class LoopTrainer:
             vec[torch.tensor(at, device=self.device)] = torch.stack(dev)
         if self.world > 1:
             dist.all_reduce(vec)
+        if isinstance(extra, torch.Tensor):
+            vec = torch.cat([vec, extra.detach().reshape(1).to(vec)])
         vec = vec.tolist()
-        return {k: vec[i] / max(vec[n + i], 1.0) for i, k in enumerate(keys)}
+        out = {k: vec[i] / max(vec[n + i], 1.0) for i, k in enumerate(keys)}
+        if extra is None:
+            return out
+        return out, (vec[2 * n] if isinstance(extra, torch.Tensor) else float(extra))
 
     def _micro_batch_flops(self, batch: TrainBatch, exits: int, teacher: bool) -> float:
         """Model FLOPs of one micro-batch (the MFU's numerator; recomputation in backward is not counted), from the
