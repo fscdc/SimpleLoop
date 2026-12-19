@@ -13,7 +13,9 @@ lm-evaluation-harness's task definitions (``text/tasks.py``).
 
 ``--shots gsm8k=3,arc=25`` sets a task's few-shot count; ``--preset ouro-paper`` the settings of the Ouro paper's
 base-model tables (arXiv 2510.25741, Tables 10 and 16: GSM8K 3, MMLU 5, ARC-C 25, ARC-E 8, HellaSwag 10,
-Winogrande 5, CommonsenseQA 10 shots; the full MMLU and HellaSwag sets). A k-shot result is stored under
+Winogrande 5, CommonsenseQA 10 shots; the full MMLU and HellaSwag sets); ``--preset dory-paper`` those of the Dory
+paper's base-model table (arXiv 2611.03998, Table 1: NVIDIA ADLR's tasks ``mmlu_str`` 5, ``adlr_gsm8k`` 8,
+``adlr_arc_challenge`` 25, HellaSwag 10, Winogrande 5 shots, ``adlr_race``). A preset also gives the default ``--tasks``. A k-shot result is stored under
 ``<task>_<k>shot`` unless k is the task's default (``registry.Task.key``: gsm8k_8shot, mmlu_5shot, hellaswag, ...).
 
 Log-likelihoods come from the engine's own prefill forwards (``ModelRunner.forward``, batched, the
@@ -54,7 +56,13 @@ PRESETS = {
     # Ouro (arXiv 2510.25741) base models, lm-evaluation-harness: Table 16 (GSM8K, MMLU, ARC-C, HellaSwag, Winogrande)
     # and Table 10 (per recurrent step: also ARC-E and CommonsenseQA)
     "ouro-paper": dict(shots={"gsm8k": 3, "mmlu": 5, "hellaswag": 10, "arc": 25, "arc_easy": 8, "winogrande": 5,
-                              "commonsense_qa": 10}, mmlu_n=0, hellaswag_n=0),
+                              "commonsense_qa": 10}, mmlu_n=0, hellaswag_n=0,
+                       tasks="gsm8k,mmlu,hellaswag,arc,winogrande,arc_easy,commonsense_qa"),
+    # Dory1.0-4B Base (arXiv 2611.03998), Table 1: NVIDIA's lm-evaluation-harness fork, raw base-model prompts, full
+    # splits: MMLU (Str) 5-shot, GSM8K 8-shot CoT, ARC-Challenge (Llama) 25-shot, HellaSwag 10-shot, WinoGrande 5-shot,
+    # RACE-H (last question per passage) zero-shot
+    "dory-paper": dict(shots={"mmlu_str": 5, "adlr_gsm8k": 8, "adlr_arc_challenge": 25, "hellaswag": 10, "winogrande": 5},
+                       mmlu_n=0, hellaswag_n=0, tasks="mmlu_str,adlr_gsm8k,adlr_arc_challenge,hellaswag,winogrande,adlr_race"),
 }
 DEFAULT_N = dict(mmlu_n=2000, hellaswag_n=2000)
 
@@ -68,7 +76,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--depths", default=None,
                     help="simpleloop: comma-separated loop depths (default: the checkpoint's default depth)")
-    ap.add_argument("--tasks", default="gsm8k,mmlu,hellaswag,arc")
+    ap.add_argument("--tasks", default=None, help="comma-separated (default: the preset's, else gsm8k,mmlu,hellaswag,arc)")
     ap.add_argument("--preset", default=None, choices=sorted(PRESETS),
                     help="published settings: ouro-paper = the Ouro paper's few-shot counts, full MMLU and HellaSwag")
     ap.add_argument("--shots", default=None, metavar="TASK=K,...",
@@ -110,14 +118,14 @@ def adapter(a, depths):
 def main(argv=None) -> None:
     ap = parser()
     args = ap.parse_args(argv)
-    names = args.tasks.split(",")
+    preset = PRESETS.get(args.preset, {})
+    names = (args.tasks or preset.get("tasks", "gsm8k,mmlu,hellaswag,arc")).split(",")
     known = registry.tasks("text")
     for t in names:
         if t not in known:
             ap.error(f"unknown text task {t!r} (have: {', '.join(known)})")
         if known[t].run.startswith("text.codegen:") and not args.evalplus:
             ap.error(f"{t}: --evalplus PYTHON (an interpreter with evalplus installed) scores the solutions")
-    preset = PRESETS.get(args.preset, {})
     for k, v in DEFAULT_N.items():
         if getattr(args, k) is None:
             setattr(args, k, preset.get(k, v))

@@ -141,6 +141,20 @@ for _t in (
     Task("text", "commonsense_qa", "commonsense_qa", "acc", "loglikelihood", "tau/commonsense_qa validation (train: shots)",
          "lm-eval commonsense_qa: k-shot 'Question: ...\\nA. ...\\nE. ...\\nAnswer:'; the letter (A-E) with the highest "
          "log-probability at the last prompt token", run="text.tasks:RUNS.commonsense_qa"),
+    Task("text", "mmlu_str", "mmlu_str_5shot", "acc", "generate", "cais/mmlu all (dev: shots, test)",
+         "NVIDIA lm-eval mmlu_str: mmlu's k-shot prompts, greedy, at most 2 new tokens; the first character after "
+         "leading whitespace must be the answer letter", run="text.tasks:RUNS.mmlu_str", shots=5),
+    Task("text", "adlr_gsm8k", "adlr_gsm8k_8shot", "acc", "generate", "openai/gsm8k main test",
+         "NVIDIA lm-eval adlr_gsm8k_fewshot_cot: k fixed 'Problem: ...\\nSolution: ... \\boxed{N}.' examples, greedy, at "
+         "most 1024 new tokens cut at 'Problem:' / 'Question:' / 'Q:'; the last \\boxed{} number (else the last number) "
+         "must equal the reference", run="text.tasks:RUNS.adlr_gsm8k", shots=8),
+    Task("text", "adlr_arc_challenge", "adlr_arc_challenge", "acc_norm", "loglikelihood",
+         "allenai/ai2_arc ARC-Challenge test (train: shots)",
+         "NVIDIA lm-eval adlr_arc_challenge_llama: k-shot 'Question: ...\\nA. ...\\nAnswer:'; the letter with the highest "
+         "log-likelihood", run="text.tasks:RUNS.adlr_arc_challenge"),
+    Task("text", "adlr_race", "adlr_race", "acc", "loglikelihood", "EleutherAI/race high test (1045 passages)",
+         "NVIDIA lm-eval adlr_race: the article, its earlier questions with answers, its last question; the answer "
+         "letter with the highest log-likelihood", run="text.tasks:RUNS.adlr_race"),
     Task("text", "humaneval", "humaneval", "pass@1", "generate", "evalplus HumanEval+ v0.1.10 (164 tasks)",
          "evalplus, base model: the prompt (signature and docstring), greedy, at most 768 new tokens cut at evalplus's "
          "stop strings; pass@1 of evalplus's sanitized solution on the original tests (pass@1_plus: and HumanEval+'s)",

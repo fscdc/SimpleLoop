@@ -73,7 +73,8 @@ def test_every_suite_and_task_resolves():
         else:
             assert callable(impl.prompt) and callable(impl.score) and t.extra["prepared"]
     assert set(registry.tasks("text")) == {"gsm8k", "mmlu", "hellaswag", "arc", "arc_easy", "winogrande",
-                                           "commonsense_qa", "humaneval", "mbpp", "humaneval_chat", "mbpp_chat"}
+                                           "commonsense_qa", "humaneval", "mbpp", "humaneval_chat", "mbpp_chat",
+                                           "mmlu_str", "adlr_gsm8k", "adlr_arc_challenge", "adlr_race"}
     assert {"mmmu", "chartqa"} <= set(registry.tasks("multimodal"))
     with pytest.raises(SystemExit, match="have: images, http"):
         registry.suite("multimodal", "speed", "nope")
@@ -727,6 +728,77 @@ def test_winogrande_scores_the_rest_of_the_sentence_after_each_option(monkeypatc
     assert texts[3][1] == " won the race." and r["items"] == "11" and r["acc"] == 1.0 and r["shots"] == 2
 
 
+def test_nvidia_adlr_tasks_follow_nvidias_harness_fork(monkeypatch):
+    """The Dory paper's protocol, NVIDIA's lm-evaluation-harness fork: mmlu_str generates the letter (the first
+    character after leading whitespace, case-sensitive); adlr_gsm8k shows k fixed "Problem:/Solution:" examples and
+    takes the last \\boxed{} number (else the last number), cut at "Problem:" etc.; adlr_arc_challenge lists the
+    choices with letters and scores the letter; adlr_race scores the last question of a passage after its earlier
+    questions and answers."""
+    from simpleloop.bench.text import tasks
+
+    assert tasks.math_answer("so 3 + 4 = 7. So the answer is \\boxed{1,000}.") == 1000.0
+    assert tasks.math_answer("\\boxed{\\frac{1}{2}} then \\boxed{$18}") == 18.0
+    assert tasks.math_answer("It costs 12 dollars, 5 more.") == 5.0 and tasks.math_answer("none") is None
+
+    dev = [dict(subject="art", question=f"d{i}", choices=["w", "x", "y", "z"], answer=i % 4) for i in range(5)]
+    test = [dict(subject="art", question=f"t{i}", choices=["w", "x", "y", "z"], answer=i % 4) for i in range(4)]
+    gsm = [{"question": "How many?", "answer": "so\n#### 1,200"}, {"question": "And?", "answer": "#### 7"}]
+    arc_rows = [dict(question=f"q{i}", choices={"label": ["1", "2", "3", "4"], "text": ["a", "b", "c", "d"]},
+                     answerKey="2") for i in range(30)]
+    race = [dict(article="Art.", problems=str([dict(question=" Q1? ", options=["o1", "o2"], answer="B"),
+                                               dict(question="Q2?", options=["p1", "p2", "p3"], answer="C")]))]
+    data = {("mmlu", "dev"): dev, ("mmlu", "test"): test, ("gsm8k", "test"): gsm, ("ai2_arc", "test"): arc_rows[:3],
+            ("ai2_arc", "train"): arc_rows, ("race", "test"): race}
+    monkeypatch.setattr(tasks, "_find", lambda d, dataset, configs, split: (dataset, split))
+    monkeypatch.setattr(tasks, "_parquet", lambda key: [dict(x) for x in data[key]])
+    seen = {}
+
+    class Engine:
+        tokenizer = _WordTok()
+
+        def __init__(self, texts):
+            self.texts = texts
+
+        def generate(self, prompts, sp):
+            seen.update(prompts=prompts, sp=sp)
+            return [{"text": t, "meta_info": {"completion_tokens": 2}} for t in self.texts[: len(prompts)]]
+
+    # mmlu_str: items in the seeded order; gold letters follow each item's answer
+    order = [x["answer"] for x in tasks._mmlu_prompts("d", 0, 5, 0)[0]]
+    replies = [" " + "ABCD"[order[0]], "\n" + "ABCD"[order[1]] + ".", " " + "ABCD"[order[2]].lower(), " The"]
+    r = tasks.mmlu_str(Engine(replies), "d", 2, n=0)
+    assert r["items"] == "1100" and seen["sp"]["max_new_tokens"] == 2 and seen["prompts"][0].endswith("Answer:")
+
+    r = tasks.adlr_gsm8k(Engine([" 1000 + 200 = 1200. So the answer is \\boxed{1,200}.\n\nProblem: x \\boxed{7}",
+                                 " So the answer is 7.\nQ: then \\boxed{9}"]), "d", 1, shots=2)
+    assert seen["prompts"][0] == "".join(f"Problem: {q}\nSolution: {a}\n\n" for q, a in tasks.ADLR_GSM8K_SHOTS[:2]) + \
+        "Problem: How many?\nSolution:"
+    assert r["items"] == "11" and seen["sp"]["max_new_tokens"] == 1024 and r["shots"] == 2
+
+    tok = _WordTok()
+    texts = []
+
+    class Sc:
+        def continuation_logprobs(self, pairs, depth):
+            texts[:] = [("".join(tok.pieces(c)), "".join(tok.pieces(x))) for c, x in pairs]
+            return [-1.0 if x == " B" else -2.0 for _, x in texts]
+
+    r = tasks.adlr_arc(SimpleNamespace(tokenizer=tok), Sc(), "d", 1, shots=2)
+    ex = "Question: q{}\nA. a\nB. b\nC. c\nD. d\nAnswer: B\n\n"
+    fs = tasks.fewshot_indices(30, 3, 2)[0]
+    assert texts[1] == ("".join(ex.format(j) for j in fs) + "Question: q0\nA. a\nB. b\nC. c\nD. d\nAnswer:", " B")
+    assert r["items"] == "111" and r["acc_norm"] == r["acc"] == 1.0
+
+    class ScR:
+        def continuation_logprobs(self, pairs, depth):
+            texts[:] = [("".join(tok.pieces(c)), "".join(tok.pieces(x))) for c, x in pairs]
+            return [-1.0 if x.endswith("C") else -2.0 for _, x in texts]
+
+    r = tasks.adlr_race(SimpleNamespace(tokenizer=tok), ScR(), "d", 1)
+    assert texts[2] == ("Article: Art.\n\nQuestion: Q1?\nA: o1\nB: o2\nAnswer: B\n\nQuestion: Q2?\nA: p1\nB: p2\nC: p3\n"
+                        "Answer:", "  C") and r["items"] == "1" and r["n"] == 1  # (the context's trailing space moved)
+
+
 def test_shots_name_the_result_and_the_preset_sets_them(tmp_path, monkeypatch):
     """A k-shot result is stored under <task>_<k>shot unless k is the task's default (so results of other shot counts
     are never paired), and --preset ouro-paper sets the paper's counts and the full MMLU / HellaSwag sets."""
@@ -739,6 +811,9 @@ def test_shots_name_the_result_and_the_preset_sets_them(tmp_path, monkeypatch):
         "hellaswag_10shot", "arc_challenge_25shot", "mmlu_5shot", "arc_challenge")
     known = registry.tasks("text")
     assert ta.task_shots(known, ta.PRESETS["ouro-paper"]["shots"], "gsm8k=5")["gsm8k"] == 5
+    for name, p in ta.PRESETS.items():  # (every preset names known tasks)
+        assert set(p["tasks"].split(",")) <= set(known) and set(p["shots"]) <= set(known), name
+    assert t["adlr_gsm8k"].key() == "adlr_gsm8k_8shot" and t["adlr_arc_challenge"].key(25) == "adlr_arc_challenge_25shot"
     for bad in ("nope=3", "arc=x", "arc"):
         with pytest.raises(ValueError):
             ta.task_shots(known, {}, bad)

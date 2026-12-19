@@ -10,6 +10,10 @@ same name (``gsm8k``, ``mmlu``, ``hellaswag``, ``arc_challenge``, ``arc_easy``, 
   ending: ``acc_norm``)
 * Winogrande (k-shot, partial scoring: the rest of the sentence after each option filled in; ``acc``)
 * CommonsenseQA (k-shot, the letters A-E as in MMLU; ``acc``)
+* NVIDIA ADLR's variants in NVIDIA's lm-evaluation-harness fork (the Dory paper's protocol): ``mmlu_str`` (MMLU's
+  prompts, the answer letter generated), ``adlr_gsm8k`` (8 fixed chain-of-thought examples with "\\boxed{N}"),
+  ``adlr_arc_challenge`` (the choices listed with letters, the letter scored) and ``adlr_race`` (RACE-H, the last
+  question of each passage)
 
 Few-shot examples come from the training split (MMLU: the subject's dev split) and are drawn as
 lm-evaluation-harness draws them (``fewshot_indices``): the first k for GSM8K and MMLU, otherwise from one
@@ -36,16 +40,18 @@ winogrande_xl, ``tau/commonsense_qa``), found by their path names; few-shot task
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
 import random
 import re
+import string
 import time
 
 __all__ = ["gsm8k", "mmlu", "multiple_choice", "hellaswag", "arc", "winogrande", "commonsense_qa", "_parquet", "_find",
            "RUNS", "continuation_pair", "letter_ids", "items_digest", "fewshot_indices", "gsm8k_extract",
-           "FEWSHOT_SEED"]
+           "FEWSHOT_SEED", "mmlu_str", "adlr_gsm8k", "adlr_arc", "adlr_race", "math_answer"]
 
 FEWSHOT_SEED = 1234  # lm-evaluation-harness's default --fewshot_random_seed
 
@@ -260,10 +266,10 @@ def _letters(engine, scorer, depth, texts, golds, letters):
     return [int(max(range(len(letters)), key=lambda i: s[i]) == g) for s, g in zip(lp, golds)]
 
 
-def mmlu(engine, scorer, data_dir, depth, n=2000, shots=5, seed=0):
-    """lm-evaluation-harness ``mmlu`` (the subject's description, the first ``shots`` dev questions of the subject) on a
-    seeded subset of ``n`` test items (all: n <= 0), in a seeded order. ``acc`` over all items (the harness's mmlu
-    group, weighted by size) and ``acc_macro``: the mean over the subjects."""
+def _mmlu_prompts(data_dir, n, shots, seed):
+    """(test items, prompts) of lm-evaluation-harness ``mmlu``: the subject's description and its first ``shots`` dev
+    questions with answers before each test question, on a seeded subset of ``n`` test items (all: n <= 0) in a
+    seeded order."""
     dev = _parquet(_find(data_dir, "mmlu", "all", "dev"))
     test = _parquet(_find(data_dir, "mmlu", "all", "test"))
     random.Random(seed).shuffle(test)
@@ -281,13 +287,36 @@ def mmlu(engine, scorer, data_dir, depth, n=2000, shots=5, seed=0):
     for x in test:
         head = f"The following are multiple choice questions (with answers) about {x['subject'].replace('_', ' ')}.\n\n"
         texts.append(head + "".join(fmt(d) for d in by_subject[x["subject"]][:shots]) + fmt(x, False))
-    items = _letters(engine, scorer, depth, texts, [x["answer"] for x in test], L)
+    return test, texts
+
+
+def _mmlu_result(test, items, shots, seed):
     per = {}
     for x, ok in zip(test, items):
         per.setdefault(x["subject"], []).append(ok)
     return {"acc": sum(items) / len(test), "acc_macro": sum(sum(v) / len(v) for v in per.values()) / len(per),
             "n": len(test), "shots": shots, "seed": seed, "items": "".join(map(str, items)),
             "items_digest": items_digest((x["subject"], x["question"], list(x["choices"]), x["answer"]) for x in test)}
+
+
+def mmlu(engine, scorer, data_dir, depth, n=2000, shots=5, seed=0):
+    """lm-evaluation-harness ``mmlu`` (the subject's description, the first ``shots`` dev questions of the subject) on a
+    seeded subset of ``n`` test items (all: n <= 0), in a seeded order. ``acc`` over all items (the harness's mmlu
+    group, weighted by size) and ``acc_macro``: the mean over the subjects."""
+    test, texts = _mmlu_prompts(data_dir, n, shots, seed)
+    items = _letters(engine, scorer, depth, texts, [x["answer"] for x in test], "ABCD")
+    return _mmlu_result(test, items, shots, seed)
+
+
+def mmlu_str(engine, data_dir, depth, n=2000, shots=5, seed=0):
+    """NVIDIA lm-evaluation-harness ``mmlu_str`` (the Dory paper's "MMLU (Str)"): ``mmlu``'s prompts, string
+    generation instead of log-likelihoods: greedy, at most 2 new tokens; the first character after leading
+    whitespace must be the answer letter (case-sensitive exact match). Unlike ``mmlu`` a reply that does not start
+    with a letter is wrong."""
+    test, texts = _mmlu_prompts(data_dir, n, shots, seed)
+    outs = engine.generate(texts, {"max_new_tokens": 2, "temperature": 0.0, "num_loops": depth})
+    items = [int(o["text"].lstrip()[:1] == "ABCD"[x["answer"]]) for x, o in zip(test, outs)]
+    return _mmlu_result(test, items, shots, seed)
 
 
 def multiple_choice(engine, scorer, depth, items, delim=" "):
@@ -406,6 +435,136 @@ def commonsense_qa(engine, scorer, data_dir, depth, shots=0):
             "items_digest": items_digest((t, x["answerKey"]) for t, x in zip(texts, docs))}
 
 
+# NVIDIA ADLR's tasks in NVIDIA's lm-evaluation-harness fork (nvidia-lm-eval 26.3, lm_eval/tasks/custom): the
+# protocol of the Dory paper (arXiv 2611.03998, Table 1)
+ADLR_GSM8K_SHOTS = (  # adlr_gsm8k_fewshot_cot.yaml fewshot_config.samples (question, target)
+    ("There are 15 trees in the grove. Grove workers will plant trees in the grove today. After they are done, there "
+     "will be 21 trees. How many trees did the grove workers plant today?",
+     "There are 15 trees originally. Then there were 21 trees after some more were planted. So there must have been "
+     "21 - 15 = 6. So the answer is \\boxed{6}."),
+    ("If there are 3 cars in the parking lot and 2 more cars arrive, how many cars are in the parking lot?",
+     "There are originally 3 cars. 2 more cars arrive. 3 + 2 = 5. So the answer is \\boxed{5}."),
+    ("Leah had 32 chocolates and her sister had 42. If they ate 35, how many pieces do they have left in total?",
+     "Originally, Leah had 32 chocolates. Her sister had 42. So in total they had 32 + 42 = 74. After eating 35, they "
+     "had 74 - 35 = 39. So the answer is \\boxed{39}."),
+    ("Jason had 20 lollipops. He gave Denny some lollipops. Now Jason has 12 lollipops. How many lollipops did Jason "
+     "give to Denny?",
+     "Jason started with 20 lollipops. Then he had 12 after giving some to Denny. So he gave Denny 20 - 12 = 8. So the "
+     "answer is \\boxed{8}."),
+    ("Shawn has five toys. For Christmas, he got two toys each from his mom and dad. How many toys does he have now?",
+     "Shawn started with 5 toys. If he got 2 toys each from his mom and dad, then that is 4 more toys. 5 + 4 = 9. So "
+     "the answer is \\boxed{9}."),
+    ("There were nine computers in the server room. Five more computers were installed each day, from monday to "
+     "thursday. How many computers are now in the server room?",
+     "There were originally 9 computers. For each of 4 days, 5 more computers were added. So 5 * 4 = 20 computers were "
+     "added. 9 + 20 is 29. So the answer is \\boxed{29}."),
+    ("Michael had 58 golf balls. On tuesday, he lost 23 golf balls. On wednesday, he lost 2 more. How many golf balls "
+     "did he have at the end of wednesday?",
+     "Michael started with 58 golf balls. After losing 23 on tuesday, he had 58 - 23 = 35. After losing 2 more, he had "
+     "35 - 2 = 33 golf balls. So the answer is \\boxed{33}."),
+    ("Olivia has $23. She bought five bagels for $3 each. How much money does she have left?",
+     "Olivia had 23 dollars. 5 bagels for 3 dollars each will be 5 x 3 = 15 dollars. So she has 23 - 15 dollars left. "
+     "23 - 15 is 8. So the answer is \\boxed{8}."),
+)
+ADLR_GSM8K_UNTIL = ("Problem:", "Question:", "Q:", "</s>", "<|im_end|>")
+_NUMBER = re.compile(r"-?\d[\d,]*(?:\.\d+)?|-?\.\d+")
+
+
+def _last_boxed(text: str) -> str | None:
+    """The content of the text's last ``\\boxed{...}`` (braces matched), or None."""
+    i = text.rfind("\\boxed{")
+    if i < 0:
+        return None
+    j, depth = i + len("\\boxed{"), 1
+    for k in range(j, len(text)):
+        depth += {"{": 1, "}": -1}.get(text[k], 0)
+        if depth == 0:
+            return text[j:k]
+    return None
+
+
+def math_answer(text: str) -> float | None:
+    """The number a GSM8K solution answers, as math_verify's ``parse`` finds it first: the last ``\\boxed{...}`` (its
+    number), else the text's last number; thousands separators dropped. (Not math_verify itself, which also parses
+    LaTeX expressions: GSM8K's references are plain numbers.)"""
+    boxed = _last_boxed(text)
+    nums = _NUMBER.findall(boxed if boxed is not None else text)
+    if not nums:
+        return None
+    try:
+        return float((nums[0] if boxed is not None else nums[-1]).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def adlr_gsm8k(engine, data_dir, depth, n=None, shots=8):
+    """NVIDIA ``adlr_gsm8k_fewshot_cot`` (the Dory paper's GSM8K): the first ``shots`` of eight fixed chain-of-thought
+    examples ending in "So the answer is \\boxed{N}." as "Problem: ...\\nSolution: ...", greedy generation of at most
+    1024 tokens cut at "Problem:", "Question:", "Q:", "</s>", "<|im_end|>"; ``acc``: the answer (``math_answer``)
+    equals the reference number."""
+    if shots > len(ADLR_GSM8K_SHOTS):
+        raise ValueError(f"adlr_gsm8k has {len(ADLR_GSM8K_SHOTS)} few-shot examples, asked for {shots}")
+    test = _parquet(_find(data_dir, "gsm8k", "main", "test"))[: n or None]
+    fewshot = "".join(f"Problem: {q}\nSolution: {a}\n\n" for q, a in ADLR_GSM8K_SHOTS[:shots])
+    prompts = [fewshot + f"Problem: {x['question']}\nSolution:" for x in test]
+    t = time.time()
+    outs = engine.generate(prompts, {"max_new_tokens": 1024, "temperature": 0.0, "num_loops": depth})
+    dt = time.time() - t
+    items = []
+    for x, o in zip(test, outs):
+        text = o["text"]
+        for stop in ADLR_GSM8K_UNTIL:
+            text = text.split(stop)[0]
+        pred, gold = math_answer(text), float(x["answer"].split("####")[-1].strip().replace(",", ""))
+        items.append(int(pred is not None and abs(pred - gold) <= 1e-6 * max(1.0, abs(gold))))
+    return {"acc": sum(items) / len(test), "n": len(test), "shots": shots, "gen_seconds": dt,
+            "gen_tokens": sum(o["meta_info"]["completion_tokens"] for o in outs), "items": "".join(map(str, items)),
+            "items_digest": items_digest((p, x["answer"]) for p, x in zip(prompts, test))}
+
+
+def _arc_llama_doc(r):
+    """NVIDIA adlr_arc utils.py: "Question: ...\nA. ...\nB. ...\nAnswer:" and the letters as the choices."""
+    texts = list(r["choices"]["text"])
+    letters = "ABCDE"[: len(texts)]
+    text = f"Question: {r['question']}" + "".join(f"\n{letters[i]}. {c}" for i, c in enumerate(texts)) + "\nAnswer:"
+    key = {"1": "A", "2": "B", "3": "C", "4": "D", "5": "E"}.get(r["answerKey"], r["answerKey"])
+    return text, list(letters), "ABCDE".index(key)
+
+
+def adlr_arc(engine, scorer, data_dir, depth, shots=0, config="ARC-Challenge"):
+    """NVIDIA ``adlr_arc_challenge_llama`` (the Dory paper's "ARC-Challenge (Llama)"): the choices listed with letters,
+    the letter scored after "Answer:" (acc_norm = acc: every choice is one character), ``shots`` examples from the
+    training split."""
+    docs = [_arc_llama_doc(r) for r in _parquet(_find(data_dir, "ai2_arc", config, "test"))]
+    pool = [_arc_llama_doc(r) for r in _parquet(_find(data_dir, "ai2_arc", config, "train"))] if shots else []
+    docs = _with_fewshot(docs, pool, fewshot_indices(len(pool), len(docs), shots), lambda d: f"{d[0]} {d[1][d[2]]}\n\n")
+    r = multiple_choice(engine, scorer, depth, docs)
+    r["shots"] = shots
+    return r
+
+
+def _race_problem(p, answer=True):
+    """NVIDIA adlr_race preprocess_race.py ``problem_to_text``."""
+    return "\n".join([f"Question: {p['question'].strip()}",
+                      *[f"{c}: {o}" for c, o in zip(string.ascii_uppercase, p["options"])],
+                      f"Answer: {p['answer'] if answer else ''}"])
+
+
+def adlr_race(engine, scorer, data_dir, depth):
+    """NVIDIA ``adlr_race`` (RACE high, test: 1045 passages): the article, its earlier questions with their answers,
+    then its last question, whose answer letter is scored (zero-shot; ``acc``)."""
+    docs = []
+    for r in _parquet(_find(data_dir, "race", "high", "test")):
+        problems = ast.literal_eval(r["problems"]) if isinstance(r["problems"], str) else list(r["problems"])
+        text = "Article: " + r["article"] + "\n\n" + "".join(_race_problem(p) + "\n\n" for p in problems[:-1])
+        last = problems[-1]
+        letters = string.ascii_uppercase[: len(last["options"])]
+        docs.append((text + _race_problem(last, answer=False), list(letters), letters.index(last["answer"])))
+    r = multiple_choice(engine, scorer, depth, docs)
+    r["shots"] = 0
+    return r
+
+
 # the runner's call of each task: (adapter, depth, the runner's arguments) -> result; ``a.task_shots``: the few-shot
 # count of each task (accuracy.py: the task's default, a --preset's, --shots)
 RUNS = {
@@ -417,4 +576,8 @@ RUNS = {
     "arc_easy": lambda ev, d, a: arc(ev, ev.scorer, a.data_dir, d, shots=a.task_shots["arc_easy"], config="ARC-Easy"),
     "winogrande": lambda ev, d, a: winogrande(ev, ev.scorer, a.data_dir, d, shots=a.task_shots["winogrande"]),
     "commonsense_qa": lambda ev, d, a: commonsense_qa(ev, ev.scorer, a.data_dir, d, shots=a.task_shots["commonsense_qa"]),
+    "mmlu_str": lambda ev, d, a: mmlu_str(ev, a.data_dir, d, a.mmlu_n, shots=a.task_shots["mmlu_str"]),
+    "adlr_gsm8k": lambda ev, d, a: adlr_gsm8k(ev, a.data_dir, d, a.gsm8k_n or None, shots=a.task_shots["adlr_gsm8k"]),
+    "adlr_arc_challenge": lambda ev, d, a: adlr_arc(ev, ev.scorer, a.data_dir, d, shots=a.task_shots["adlr_arc_challenge"]),
+    "adlr_race": lambda ev, d, a: adlr_race(ev, ev.scorer, a.data_dir, d),
 }
