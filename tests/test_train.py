@@ -926,6 +926,46 @@ def test_close_leaves_a_process_group_the_caller_created(tmp_path):
     assert not dist.is_initialized()
 
 
+@pytest.mark.parametrize("fused", [True, None])
+def test_local_adamw_takes_adamws_steps_on_sharded_parameters(tmp_path, fused):
+    """FSDP's parameters are DTensors; ``LocalAdamW`` (the trainer's optimizer under FSDP) gives AdamW's update their
+    local tensors instead (no DTensor dispatch on the host): the same parameters and states, bit for bit, after a few
+    steps with weight decay, and the states still DTensors (what checkpoints save)."""
+    import torch.distributed as dist
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor, Shard, distribute_tensor
+
+    from simpleloop.train.trainer import LocalAdamW
+
+    dist.init_process_group("gloo", store=dist.FileStore(str(tmp_path / "store"), 1), rank=0, world_size=1)
+    try:
+        mesh = init_device_mesh("cpu", (1,))
+        g = torch.Generator().manual_seed(0)
+        init = [torch.randn(8, 4, generator=g), torch.randn(5, generator=g)]
+        grads = [[torch.randn(t.shape, generator=g) for t in init] for _ in range(3)]
+
+        def run(cls):
+            ps = [torch.nn.Parameter(distribute_tensor(t.clone(), mesh, [Shard(0)])) for t in init]
+            opt = cls([{"params": ps[:1], "weight_decay": 0.1}, {"params": ps[1:], "weight_decay": 0.0}], lr=1e-2,
+                      fused=fused)
+            for gs in grads:
+                for p, gr in zip(ps, gs):
+                    p.grad = distribute_tensor(gr, mesh, [Shard(0)])
+                opt.step()
+            return ps, opt
+
+        ref_ps, ref_opt = run(torch.optim.AdamW)
+        ps, opt = run(LocalAdamW)
+        for p, q in zip(ps, ref_ps):
+            assert isinstance(p, DTensor) and torch.equal(p.full_tensor(), q.full_tensor())
+            for k in ("exp_avg", "exp_avg_sq"):
+                assert isinstance(opt.state[p][k], DTensor)
+                assert torch.equal(opt.state[p][k].full_tensor(), ref_opt.state[q][k].full_tensor())
+            assert torch.equal(opt.state[p]["step"], ref_opt.state[q]["step"])
+    finally:
+        dist.destroy_process_group()
+
+
 def test_export_replaces_only_its_own_directories(tmp_path, monkeypatch):
     """T12: an export deleted ``<out>.tmp`` and ``<out>.old`` whoever had made them, and replaced any directory.
     Now its temporary and backup directories are its own (unique names), a target that is not an export is

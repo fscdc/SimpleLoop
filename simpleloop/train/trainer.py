@@ -358,6 +358,21 @@ def _layer_costs(layers: list[nn.Module]) -> tuple[dict, dict, dict]:
     return params, width, trainable
 
 
+class LocalAdamW(torch.optim.AdamW):
+    """AdamW whose update gets FSDP's sharded parameters, gradients and states as their local tensors: the same fused
+    kernel on the same storage (the states stay DTensors in ``state``, as checkpoints save them), without DTensor's
+    host-side dispatch of the one op over every parameter. On a Dory1.0-4B LoRA step (one B200, some 400 adapter
+    tensors) that dispatch took 5.9 ms of the 8.2 ms step of AdamW, the GPU idle meanwhile."""
+
+    def _init_group(self, group, *lists):
+        out = super()._init_group(group, *lists)
+        from torch.distributed.tensor import DTensor
+
+        for tensors in lists:
+            tensors[:] = [t.to_local() if isinstance(t, DTensor) else t for t in tensors]
+        return out
+
+
 def check_fresh_out_dir(out_dir: str) -> None:
     """Without resuming, ``out_dir`` must not hold an earlier run: its checkpoints would be taken for this
     run's (a step it reaches is not saved again, and pruning to ``keep_last`` counts them, deleting this
@@ -614,7 +629,8 @@ class LoopTrainer:
         # (fused AdamW on CUDA, FSDP's sharded parameters included: one kernel per parameter group and dtype; the
         # foreach version took 16 ms of a 0.6 s Ouro-1.4B step on B200, and its host side longer)
         fused = self.device.type == "cuda"
-        return torch.optim.AdamW(param_groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=fused or None)
+        cls = LocalAdamW if self.fsdp else torch.optim.AdamW
+        return cls(param_groups, lr=cfg.lr, betas=cfg.betas, eps=cfg.adam_eps, fused=fused or None)
 
     def _teacher(self):
         path = self.cfg.teacher
