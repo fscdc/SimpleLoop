@@ -13,9 +13,10 @@ tensors that mostly are kept anyway: the projections' inputs and outputs) and in
 math and applies autograd's gradient of that formula: the same products and sums, rounded to the low dtype where
 autograd rounds them (where the forward converts a bf16 tensor to fp32), up to the order of the reductions. The
 ``*_fwd`` / ``*_bwd`` functions are that math in plain PyTorch (the CPU path, and the tests' second reference). On
-CUDA the rope + q/k norms run ``kernels/ngpt_train.py``'s Triton kernels, and the other ops (and rope variants those
-kernels do not take) the formulas ``torch.compile``d with ``emulate_precision_casts`` (Inductor otherwise keeps an
-fp32 intermediate across an explicit ``.to(bfloat16)`` inside a fused kernel, which the reference rounds).
+CUDA the rope + q/k norms, the slerp residuals, the gated output norm and the MLP activation's backward run
+``kernels/ngpt_train.py``'s Triton kernels, and the other ops (and widths or rope variants those kernels do not take)
+the formulas ``torch.compile``d with ``emulate_precision_casts`` (Inductor otherwise keeps an fp32 intermediate across
+an explicit ``.to(bfloat16)`` inside a fused kernel, which the reference rounds).
 
 ``install(model)`` (called by ``train/fused.py``'s ``install``) routes the training forwards of a Dory model's
 layers through them; without autograd (evaluation, a frozen teacher) and off CUDA the layers keep their own forward.
@@ -238,11 +239,13 @@ _FUNCS = dict(norm_fwd=norm_fwd, norm_bwd=norm_bwd, slerp_fwd=slerp_fwd, slerp_b
 COMPILE_OPTIONS = {"emulate_precision_casts": True}
 
 
-# CUDA: the rope + q/k norms on ``kernels/ngpt_train.py``'s Triton kernels where they apply
-# (SIMPLELOOP_NGPT_TRAIN_KERNELS=0: never), everything else on the compiled formulas above; the MLP activation's
-# backward as two compiled calls, its row reductions and then the elementwise rest, whose two halves are concatenated
-# after it: in one graph, and with the concatenation inside, Inductor wrote two fp32 [T, 7168] intermediates between
-# its kernels (B200, 16k rows: 1.05 ms against 0.77 ms split)
+# CUDA: ``kernels/ngpt_train.py``'s Triton kernels where they apply (SIMPLELOOP_NGPT_TRAIN_KERNELS=0: never) for the
+# rope + q/k norms, the slerp residuals, the gated output norm and the MLP activation's backward (into one [T, 2I]
+# tensor), the compiled formulas above for the rest (the norm, the MLP activation's forward: Inductor's kernel is as
+# fast as a hand-written one there) and for widths the kernels do not take. Without the kernels the MLP activation's
+# backward runs as two compiled calls, its row reductions and then the elementwise rest, whose two halves are
+# concatenated after it: in one graph, and with the concatenation inside, Inductor wrote two fp32 [T, 7168]
+# intermediates between its kernels (B200, 16k rows: 1.05 ms against 0.77 ms split)
 TRITON_KERNELS = os.environ.get("SIMPLELOOP_NGPT_TRAIN_KERNELS", "1") == "1"
 
 
@@ -278,6 +281,15 @@ def _triton():
         return K.qk_bwd(q, k, cos, sin, sqk, gq, gk, factor, heads, kv_heads, head_dim, need_sqk, EPS)
 
     out.qk_fwd, out.qk_bwd = qk_fwd, qk_bwd
+
+    def routed(name, width):  # (the kernel where it takes the row width, else the compiled formula)
+        kernel, compiled = getattr(K, name), getattr(c, name)
+        ok = K.act_supported if name.startswith("act") else K.rows_supported
+        return lambda x, *args: kernel(x, *args, EPS) if ok(width(x)) else compiled(x, *args)
+
+    for name in ("slerp_fwd", "slerp_bwd", "gated_fwd", "gated_bwd"):
+        setattr(out, name, routed(name, lambda x: x.shape[-1]))
+    out.act_bwd = routed("act_bwd", lambda x: x.shape[-1] // 2)
     return out
 
 

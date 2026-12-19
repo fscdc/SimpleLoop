@@ -106,14 +106,22 @@ def _err(a, b):
     return float((a.float() - b.float()).abs().max() / b.float().abs().max().clamp(min=1e-30))
 
 
+# a scale's gradient is a column sum over every row: summed in another order (the kernels: per program, then over the
+# programs) more of its bf16 roundings flip than a row reduction's do (the compiled formulas against autograd: up to
+# 0.7% of alpha's elements at 16k rows), so the 1-D gradients get this share instead of ``mismatch``
+SUM_MISMATCH = 1e-2
+
+
 def _check(new, ref, dtype, tol32, tol16, mismatch=None):
     """Within ``tol`` x the reference's largest magnitude; ``mismatch`` (bf16): the largest fraction of elements that
-    may differ at all (a reduction order flips a rounding now and then) among the tensors with 1000+ elements."""
+    may differ at all (a reduction order flips a rounding now and then) among the tensors with 1000+ elements
+    (``SUM_MISMATCH`` for the 1-D ones, the scales' gradients)."""
     for i, (a, b) in enumerate(zip(new, ref)):
         assert a.dtype == b.dtype and a.shape == b.shape, (i, a.dtype, b.dtype, a.shape, b.shape)
         assert _err(a, b) <= (tol32 if dtype == torch.float32 else tol16), (i, _err(a, b))
         if mismatch is not None and dtype != torch.float32 and b.numel() >= 1000:
-            assert float((a != b).float().mean()) <= mismatch, (i, float((a != b).float().mean()))
+            frac = float((a != b).float().mean())
+            assert frac <= (max(mismatch, SUM_MISMATCH) if b.dim() == 1 else mismatch), (i, frac)
 
 
 # ----------------------------------------------------------------------------------------------- CPU
@@ -215,6 +223,23 @@ def test_cuda_ops_match_the_reference_formulas(op, dtype, params_train, backend,
     with torch.autograd.graph.saved_tensors_hooks(lambda t: kept.append(t) or t, lambda t: t):
         new()
     assert all(t.untyped_storage().data_ptr() in inputs for t in kept)
+
+
+@needs_cuda
+@pytest.mark.parametrize("params_train", [False, True])
+@pytest.mark.parametrize("op", ["slerp", "slerp_renorm", "gated", "act"])
+def test_row_kernels_at_a_width_with_a_partial_chunk(op, params_train, monkeypatch):
+    """The row kernels at a width that is not two powers of two (1000: chunks of 512 and 488 of 512, masked) and a row
+    count that leaves the programs uneven tiles: the compiled formulas' outputs and gradients within a rounding, and
+    the reference's."""
+    w = dict(hidden=1000, heads=4, kv_heads=2, head_dim=250, inter=1000)
+    leaves, _, ref, new = _case(op, torch.bfloat16, "cuda", 2777, w, params_train)
+    monkeypatch.setattr(ngpt, "TRITON_KERNELS", False)
+    compiled = _run(new, leaves)
+    monkeypatch.setattr(ngpt, "TRITON_KERNELS", True)
+    got = _run(new, leaves)
+    _check(got, compiled, torch.bfloat16, 0.0, 8e-3, mismatch=2e-3)
+    _check(got, _run(ref, leaves), torch.bfloat16, 0.0, 8e-3, mismatch=2e-3)
 
 
 @needs_cuda
