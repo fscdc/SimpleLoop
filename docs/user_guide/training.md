@@ -128,10 +128,11 @@ checkpoints, exports or a log).
   resume with another `--grad-accum` x number of GPUs, another `--tokens-per-micro` or other training data is
   refused (it would re-read or skip data); another number of GPUs with the same product is fine. A changed seed
   or depth policy applies from the resumed step on, with a warning.
-- **A non-finite gradient** (norm inf or nan) stops the run with `FloatingPointError` before AdamW: parameters,
-  optimizer state and step count stay the previous step's, and nothing of that step is saved. There is no loss
-  scale to lower (bf16 compute, fp32 master weights), so a skipped step would only hide a diverging run or broken
-  data. Resume from the last checkpoint, with a lower learning rate or other data.
+- **A non-finite gradient** (norm inf or nan) stops the run with `FloatingPointError`: parameters, optimizer state and
+  step count stay the previous step's (on GPUs fused AdamW is queued before the host reads the norm, and skips the
+  step itself), and nothing of that step is saved. There is no loss scale to lower (bf16 compute, fp32 master
+  weights), so a skipped step would only hide a diverging run or broken data. Resume from the last checkpoint, with a
+  lower learning rate or other data.
 - **Evaluations** (`--eval-every`) are logged at their step, whether or not it is a `--log-every` step. Each
   held-out file is logged as `val_<name>_d<depth>`, `<name>` its file name without the extension (with its
   directory's name in front when two files share a name). `--eval-micro-batches` counts distinct micro-batches
@@ -155,7 +156,10 @@ checkpoints, exports or a log).
 
 Precision is bf16 compute with fp32 master weights and fp32 AdamW state. On GPUs the model is sharded with
 FSDP2 (also on one GPU), every physical layer its own unit; a looped layer is gathered once per optimizer
-step and its gradient, summed over every loop that used it, is reduce-scattered once, whatever the depth.
+step and its gradient, summed over every loop that used it, is reduce-scattered once, whatever the depth. On
+GPUs a step issues the next step's all-gathers at its end, while the GPU finishes AdamW: after `train_step()` the
+units hold those gathered bf16 copies, and the fp32 masters are the optimizer's parameters (which checkpoints and
+exports read).
 `--no-fsdp` trains in the parameters' own dtype, so it is refused with a half `--dtype` (use it with
 `--dtype float32`), and several ranks always shard (without FSDP nothing would synchronise them).
 Parameters that no rank reached in a step (a deeper pass's gates in a shallow step, the layers before a
@@ -185,7 +189,7 @@ visits' saved tensors take about 1.1 GB each, 110 GB in all, and `auto` keeps ev
 parameters: 143 GB; with `layer` 17 and 34 GB); it predicted the peak within 0.2 GB (full parameters: 1.1 GB
 above). With an H200's memory (the budget 0.85 of 140 GB: 117 GB) it keeps 87 of the 96 visits for LoRA and 72 for
 full parameters. At 32k tokens per micro-batch a B200 keeps the first 52 visits for LoRA (150 GB), which is slower
-than 16k tokens with none recomputed (29.3k against 33.6k tokens/s); `--grad-accum 2` at 16k tokens runs at the 16k
+than 16k tokens with none recomputed (31.9k against 37.1k tokens/s); `--grad-accum 2` at 16k tokens runs at the 16k
 speed.
 
 Dory1.0-4B at depth 2 (112 layer visits, hidden size 2560): a visit's saved tensors take about 0.8 GB at 16k tokens,
@@ -193,15 +197,20 @@ Dory1.0-4B at depth 2 (112 layer visits, hidden size 2560): a visit's saved tens
 every visit for LoRA (108 GB) and 105 of the 112 for full parameters (147 GB), where the reference ops had 64 and 91
 recomputed.
 
-**Speed.** Training forwards run the layers' PyTorch reference ops (the fused inference kernels are for
-inference); on CUDA the trainer compiles the norms, rope and SiLU-and-mul of the model it trains (`torch.compile`,
-the first steps take longer; `--no-fused-ops` turns it off). On one B200, Ouro-1.4B at depth 4 with the command of
-[LoRA](#lora) without `--lora-rank` (every parameter trained, 16k tokens per micro-batch, `--lr 2e-5`): 28.7k
-tokens/s (39.6% MFU, 143 GB); with `--recompute layer` 23.1k (31.9%, 34 GB); with an H200-sized budget (above)
-27.2k. LoRA's numbers are in [its section](#lora). Qwen3-1.7B retrofitted with a 6-layer block, 16k
-tokens per micro-batch, the retrofit loss and a bf16 teacher: 31.5k tokens/s at depth 2 (31.5% MFU, 99 GB) without
-recomputation (measured before the host-side changes of the Ouro numbers). Each step logs `tok_s_gpu`, `mfu` and
-`mem_gb`.
+**Speed.** Training forwards run the layers' PyTorch reference ops (the fused inference kernels are for inference); on
+CUDA the trainer compiles the norms, rope and SiLU-and-mul of the model it trains (`torch.compile`, the first steps
+take longer; `--no-fused-ops` turns it off), and runs the SiLU-and-mul's backward and the q / k rope as Triton kernels
+with the compiled kernels' formulas (the same bits; the compiled ones loaded the inputs of both halves of a `cat` for
+every output element). The host prepares a step's end and the next step's start while the GPU still runs: on CUDA
+fused AdamW is queued before the gradient norm is read, and the FSDP units' next all-gathers and the next micro-batch
+are issued before `train_step()` returns, so the GPU no longer waits for AdamW's launch and FSDP's pre-forward (B200,
+Ouro-1.4B LoRA: ~13 ms of a 0.48 s step before, ~1 ms now; the numbers are bit for bit the same). On one B200,
+Ouro-1.4B at depth 4 with the command of [LoRA](#lora) without `--lora-rank` (every parameter trained, 16k tokens per
+micro-batch, `--lr 2e-5`): 30.6k tokens/s (42.4% MFU, 143 GB); with `--recompute layer` 24.6k (33.9%, 34 GB); with an
+H200-sized budget (above) 28.9k. LoRA's numbers are in [its section](#lora). Qwen3-1.7B retrofitted with a 6-layer
+block, 16k tokens per micro-batch, the retrofit loss and a bf16 teacher: 31.5k tokens/s at depth 2 (31.5% MFU, 99 GB)
+without recomputation (measured before the host-side changes of the Ouro numbers). Each step logs `tok_s_gpu`, `mfu`
+and `mem_gb`.
 
 Dory's nGPT ops (the norms, slerp residuals, gated output norm and scaled MLP activation written inline in its model
 file, and the rope with its q / k norms) take autograd Functions instead (`train/ngpt.py`): each keeps only its inputs
@@ -299,13 +308,14 @@ are PEFT's on the unfused model.
   are not computed (the MFU counts 4 x instead of 6 x their parameters per token). Under FSDP the fixed base stays
   out of FSDP, in the compute dtype (bf16) when that holds its values exactly (a bf16 checkpoint's): no fp32 master
   copy, no all-gather; the deltas form a single FSDP unit (no FSDP hooks on every layer visit). A module adds its
-  deltas inside its GEMMs (forward: the base product plus `scale (x A^T) B^T` in one `addmm`, `A` its projections'
-  `A`s stacked and `B` their `B`s as one block matrix; backward: the deltas' input gradient added into the base's),
-  instead of separate passes over the module's output for the delta, its scale and the sum. One B200, Ouro-1.4B,
-  rank 16, depth 4, 16k tokens per micro-batch of SFT data: 33.6k tokens/s (31.8% MFU) in 127 GB with the default
-  `--recompute auto`, which keeps every layer visit's activations there ([Memory](#memory)); 32.5k with an H200's
-  memory (87 of the 96 visits kept); 24.0k in 17.2 GB with `--recompute layer` (there the `fused` variant measured
-  23.8k against `peft`'s 23.4k, before the trainer's host-side changes). Full-parameter training: 28.7k in 143 GB.
+  deltas inside its GEMMs (forward: `scale (x A^T) B^T` written by one small `addmm`, `A` its projections' `A`s
+  stacked once per forward and `B` their `B`s as one block matrix, and the base product added to it by the base
+  GEMM; backward: the deltas' input gradient written first and the base's added to it), instead of separate passes
+  over the module's output for the delta, its scale and the sum. One B200, Ouro-1.4B, rank 16, depth 4, 16k tokens
+  per micro-batch of SFT data: 37.1k tokens/s (35.1% MFU) in 127 GB with the default `--recompute auto`, which keeps
+  every layer visit's activations there ([Memory](#memory)); 35.6k with an H200's memory (87 of the 96 visits kept);
+  26.1k in 17.2 GB with `--recompute layer` (the `fused` variant measured 23.8k against `peft`'s 23.4k there, before
+  the trainer's host-side changes). Full-parameter training: 30.6k in 143 GB.
 
 From Python: `TrainConfig(..., lora_rank=16, lora_targets=("all-linear",))`; `simpleloop.train.lora` has
 `apply_lora`, `merge_state`, `save_adapter`, `load_adapter` and `merge_adapter`.

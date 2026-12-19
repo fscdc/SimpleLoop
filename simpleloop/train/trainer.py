@@ -662,8 +662,7 @@ class LoopTrainer:
 
     # ---------------------------------------------------------------- one step
     def make_batch(self, mb) -> TrainBatch:
-        # (every copy non-blocking, cu_seqlens too: TrainBatch's own torch.tensor(..., device=) waits for the GPU, and
-        # train_step makes the next micro-batch while the GPU still runs a step)
+        # (cu_seqlens copied like the others: TrainBatch's own torch.tensor(..., device=) synchronises the device)
         dev = self.device
         labels = torch.as_tensor(mb.labels)
         lens = list(mb.seq_lens)
@@ -826,9 +825,10 @@ class LoopTrainer:
                 counts[k] = counts.get(k, 0) + 1
         flops = self._step_flops  # (this rank's micro-batches: _micro_batch_flops)
         norm, lr, queued = self._queue_optimizer_step()
-        # what the next step starts with, made while the GPU still runs this one (it waited for the host there): its
-        # first micro-batch on the device, and the FSDP units' parameters all-gathered (FSDP's pre-forward of the root:
-        # ~7.6 ms of host time per Ouro-1.4B LoRA step, one copy and cast per delta, which the GPU waited for)
+        # what the next step starts with, made while the GPU still runs this one (it waited for the host there): the
+        # FSDP units' parameters all-gathered (FSDP's pre-forward of the root: ~7.6 ms of host time per Ouro-1.4B LoRA
+        # step, one copy and cast per delta, which the GPU waited for), and its first micro-batch (the host's part; its
+        # copies from pageable memory wait for the GPU's queue, so they come last)
         if self.recompute.keep is not None:  # (not while auto measures its first step's memory)
             if self.fsdp and queued:  # (after AdamW: without fused AdamW it runs once the norm is checked)
                 for unit in self._fsdp_units():
