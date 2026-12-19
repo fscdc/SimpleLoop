@@ -1101,6 +1101,40 @@ def test_code_tasks_take_a_chat_template_file_and_sampling(tmp_path, monkeypatch
                  "--chat-template", str(tmp_path / "missing.jinja")])
 
 
+def test_adlr_protocol_keeps_the_prompt_and_the_whole_completion(tmp_path):
+    """--code-protocol adlr (NVIDIA ADLR's adlr_humaneval, the Dory paper's HumanEval): the prompt unstripped, the
+    completion cut at "</s>" only and its tabs kept; HumanEval with the base prompt only."""
+    from simpleloop.bench.text import codegen as cg
+
+    data = tmp_path / "data"
+    data.mkdir()
+    _write_jsonl(data / "HumanEvalPlus-v0.1.10.jsonl", _HE)
+    tok = _CharTok()
+    seen = {}
+
+    class Ev:
+        tokenizer = tok
+
+        def generate(self, prompts, sp):
+            seen["prompts"] = prompts
+            return [{"output_ids": tok.encode("\treturn a\n\n\ndef helper():\n    pass\n</s>junk"),
+                     "meta_info": {"completion_tokens": 9}} for _ in prompts]
+
+    def score(python, dataset, data_path, raw, samples):
+        seen["raw"] = [json.loads(x) for x in open(raw)]
+        return {x["task_id"]: [("pass", "pass")] for x in _HE}
+
+    r = cg.evalplus_task(Ev(), str(data), 2, "humaneval", "py", str(tmp_path / "o"), adlr=True, score=score)
+    assert seen["prompts"] == [x["prompt"] for x in _HE] and r["protocol"] == "adlr"
+    assert seen["raw"][0]["solution"] == _HE[0]["prompt"] + "\treturn a\n\n\ndef helper():\n    pass\n"
+    greedy = cg.evalplus_task(Ev(), str(data), 2, "humaneval", "py", str(tmp_path / "g"), score=score)
+    assert greedy["protocol"] == "evalplus" and greedy["items_digest"] != r["items_digest"]
+    assert seen["raw"][0]["solution"] == cg.prompt(_HE[0]) + "    return a\n\n"  # (evalplus: cut at "\ndef ")
+    for kw in (dict(dataset="mbpp"), dict(dataset="humaneval", chat=True)):
+        with pytest.raises(ValueError, match="adlr"):
+            cg.evalplus_task(Ev(), str(data), 2, evalplus="py", out_dir=str(tmp_path / "x"), adlr=True, **kw)
+
+
 def test_compare_pairs_only_the_same_items_of_one_run(tmp_path):
     """B02: two results are paired only when their items are the same in the same order (a digest of the items;
     equal counts, splits and seeds do not show it), and a file of records must hold one run of one model on one

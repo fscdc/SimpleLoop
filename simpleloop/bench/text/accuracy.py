@@ -104,6 +104,9 @@ def parser() -> argparse.ArgumentParser:
                     help="humaneval / mbpp: n, temperature, top_p, max_new_tokens instead of evalplus's greedy 768 "
                          "tokens, e.g. n=64,temperature=0.6,top_p=0.95,max_new_tokens=512 (pass@1: the mean over "
                          "the samples)")
+    ap.add_argument("--code-protocol", default="evalplus", choices=["evalplus", "adlr"],
+                    help="humaneval: adlr = NVIDIA ADLR's adlr_humaneval (the Dory paper's): the prompt unstripped, no "
+                         "stop string but </s>, the whole completion sanitized")
     ap.add_argument("--max-running", type=int, default=256)
     ap.add_argument("--max-model-len", type=int, default=4096, help="vllm: the context window")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
@@ -138,6 +141,9 @@ def main(argv=None) -> None:
         codegen.sampling(args.code_sampling)
     except ValueError as e:
         ap.error(str(e))
+    if args.code_protocol == "adlr" and any(known[t].run.startswith("text.codegen:") and t != "humaneval"
+                                            for t in names):
+        ap.error("--code-protocol adlr: the humaneval task only (NVIDIA ADLR's adlr_humaneval)")
     if args.chat_template and not os.path.isfile(args.chat_template):
         ap.error(f"--chat-template: no file {args.chat_template}")
     for k, v in DEFAULT_N.items():

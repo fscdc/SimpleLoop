@@ -13,6 +13,10 @@ through the engine and scored by evalplus itself:
   a Jinja template instead of the tokenizer's own (a base model's tokenizer may have none).
 * ``--code-sampling n=64,temperature=0.6,top_p=0.95,max_new_tokens=512``: sampled solutions instead of one greedy
   solution of at most 768 tokens; ``pass@1`` is then the mean share of passing samples (per task, then over tasks).
+* ``--code-protocol adlr`` (``humaneval`` only): NVIDIA ADLR's ``adlr_humaneval`` tasks in NVIDIA's
+  lm-evaluation-harness fork (nvidia-lm-eval 26.3; the Dory paper's HumanEval): the prompt as it is (not stripped),
+  no stop string but "</s>" (the completion runs to the EOS token or the token budget), no tab replacement, and the
+  prompt with the whole completion sanitized as evalplus sanitizes it.
 * Scoring: evalplus's sanitizer (the imports and the definitions the entry point reaches, from the longest part of
   the text that parses), then ``evalplus.evaluate``: every solution runs in a process of its own under evalplus's
   reliability guard (4 GiB of memory, destructive os calls disabled), each test with a time limit of
@@ -36,7 +40,7 @@ import time
 
 from .tasks import items_digest
 
-__all__ = ["EOS", "EXTRA_EOS", "CHAT_EOS", "MAX_NEW_TOKENS", "GREEDY", "prompt", "chat_prompt", "cut",
+__all__ = ["EOS", "EXTRA_EOS", "CHAT_EOS", "ADLR_STOPS", "MAX_NEW_TOKENS", "GREEDY", "prompt", "chat_prompt", "cut",
            "evalplus_file", "evalplus_task", "run_evalplus", "sampling", "RUNS"]
 
 # evalplus provider/utility.py (EOS, extra_eos_for_direct_completion, make_raw_chat_prompt), provider/base.py
@@ -44,6 +48,7 @@ __all__ = ["EOS", "EXTRA_EOS", "CHAT_EOS", "MAX_NEW_TOKENS", "GREEDY", "prompt",
 EOS = ("<|endoftext|>", "<|endofmask|>", "</s>", "\nif __name__", "\ndef main(", "\nprint(")
 EXTRA_EOS = {"humaneval": ("\ndef ", "\nclass ", "\nimport ", "\nfrom ", "\nassert "), "mbpp": ('\n"""', "\nassert")}
 CHAT_EOS = ("\n```\n",)
+ADLR_STOPS = ("</s>",)  # nvidia-lm-eval adlr_humaneval*.yaml generation_kwargs.until
 MAX_NEW_TOKENS = 768
 GREEDY = {"n": 1, "temperature": 0.0, "top_p": 1.0, "max_new_tokens": MAX_NEW_TOKENS}  # (evalplus --greedy)
 INSTRUCTION = ("Please provide a self-contained Python script that solves the following problem in a markdown code "
@@ -109,10 +114,11 @@ def sampling(text: str | None) -> dict:
     return out
 
 
-def cut(text: str, stops) -> str:
-    """The text before the first of the stop strings, tabs as four spaces (evalplus's post-processing)."""
+def cut(text: str, stops, tabs: bool = True) -> str:
+    """The text before the first of the stop strings, tabs as four spaces (evalplus's post-processing; not
+    ``tabs``: kept)."""
     end = min((text.index(s) for s in stops if s in text), default=len(text))
-    return text[:end].replace("\t", "    ")
+    return text[:end].replace("\t", "    ") if tabs else text[:end]
 
 
 def _text(tok, out: dict) -> str:
@@ -165,19 +171,22 @@ def run_evalplus(python: str, dataset: str, data_path: str, raw: str, samples: s
 
 
 def evalplus_task(engine, data_dir, depth, dataset: str, evalplus: str, out_dir: str, chat: bool = False,
-                  chat_template: str | None = None, gen: dict | None = None, score=None):
+                  chat_template: str | None = None, gen: dict | None = None, adlr: bool = False, score=None):
     """Generate a greedy solution per task of ``dataset`` (humaneval | mbpp) at ``depth`` (``gen``: ``GREEDY`` or
     another ``sampling()``) and score them with evalplus (``score``: ``run_evalplus``, or a function with its
     interface). The raw solutions, the sanitized ones and evalplus's results are written to ``out_dir`` as
     ``<dataset>[_chat]_d<depth>.*``. ``pass@1``: the mean share of passing solutions per task; with one solution per
     task, ``items`` / ``items_plus`` hold each task's result, with more ``items_passes`` / ``items_passes_plus``
-    the number of passing solutions."""
+    the number of passing solutions. ``adlr``: NVIDIA ADLR's ``adlr_humaneval`` prompt and stop strings instead of
+    evalplus's (HumanEval with the base prompt only)."""
+    if adlr and (chat or dataset != "humaneval"):
+        raise ValueError("--code-protocol adlr: the humaneval task only (NVIDIA ADLR's adlr_humaneval)")
     gen = dict(gen or GREEDY)
     path = evalplus_file(data_dir, dataset)
     tasks = _load(path)
     tok = engine.tokenizer
-    prompts = [prompt(t, tok, chat, chat_template) for t in tasks]
-    stops = EOS + (CHAT_EOS if chat else EXTRA_EOS[dataset])
+    prompts = [t["prompt"] if adlr else prompt(t, tok, chat, chat_template) for t in tasks]
+    stops = ADLR_STOPS if adlr else EOS + (CHAT_EOS if chat else EXTRA_EOS[dataset])
     t = time.time()
     outs = engine.generate(prompts, dict(gen, num_loops=depth))  # (n outputs per prompt, prompt by prompt)
     dt = time.time() - t
@@ -189,7 +198,7 @@ def evalplus_task(engine, data_dir, depth, dataset: str, evalplus: str, out_dir:
     with open(stem + ".raw.jsonl", "w") as f:
         for i, o in enumerate(outs):  # (a direct completion's solution starts with its prompt)
             x, p = tasks[i // k], prompts[i // k]
-            sol = ("" if chat else p) + cut(_text(tok, o), stops)
+            sol = ("" if chat else p) + cut(_text(tok, o), stops, tabs=not adlr)
             f.write(json.dumps({"task_id": x["task_id"], "entry_point": x["entry_point"], "solution": sol}) + "\n")
     t = time.time()
     status = (score or run_evalplus)(evalplus, dataset, path, stem + ".raw.jsonl", stem + ".jsonl")
@@ -197,12 +206,13 @@ def evalplus_task(engine, data_dir, depth, dataset: str, evalplus: str, out_dir:
     plus = [sum(b == q == "pass" for b, q in status[x["task_id"]]) for x in tasks]
     scored = [(x["task_id"], p) for x, p in zip(tasks, prompts)]
     r = {"pass@1": sum(base) / (k * len(tasks)), "pass@1_plus": sum(plus) / (k * len(tasks)), "n": len(tasks),
-         "prompt": "chat" if chat else "base", "chat_template": (chat_template and "file" or "tokenizer") if chat else None,
-         "sampling": gen, "data": os.path.basename(path), "gen_seconds": dt,
+         "prompt": "chat" if chat else "base",
+         "chat_template": (chat_template and "file" or "tokenizer") if chat else None,
+         "protocol": "adlr" if adlr else "evalplus", "sampling": gen, "data": os.path.basename(path), "gen_seconds": dt,
          "gen_tokens": sum(o["meta_info"]["completion_tokens"] for o in outs), "eval_seconds": time.time() - t,
          "samples": stem + ".jsonl",
          # (other sampling settings are other items: never paired with greedy ones)
-         "items_digest": items_digest(scored if gen == GREEDY else [gen] + scored)}
+         "items_digest": items_digest(scored if gen == GREEDY and not adlr else [gen, adlr] + scored)}
     if k == 1:
         r.update(items="".join(map(str, base)), items_plus="".join(map(str, plus)))
     else:
@@ -225,7 +235,8 @@ def _template(a) -> str | None:
 RUNS = {
     name: (lambda ev, d, a, _ds=ds, _chat=chat: evalplus_task(ev, a.data_dir, d, _ds, a.evalplus, _code_dir(a),
                                                              chat=_chat, chat_template=_template(a),
-                                                             gen=sampling(a.code_sampling)))
+                                                             gen=sampling(a.code_sampling),
+                                                             adlr=a.code_protocol == "adlr"))
     for name, ds, chat in (("humaneval", "humaneval", False), ("mbpp", "mbpp", False),
                            ("humaneval_chat", "humaneval", True), ("mbpp_chat", "mbpp", True))
 }
