@@ -41,6 +41,7 @@ simpleloop.train.lora merge --base MODEL --adapter DIR --out DIR`` writes base +
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import functools
 import hashlib
@@ -245,6 +246,50 @@ def _block(bs, layout) -> torch.Tensor:
     return out
 
 
+_STACKED: dict | None = None  # (reuse_stacked) the groups' A and B as one matrix each, by their tensors' ids
+
+
+@contextlib.contextmanager
+def reuse_stacked():
+    """Within: a module of several groups (``qkv``, ``gate_up``) stacks its A and builds B's block matrix (``_block``) at
+    its first call, and later calls with the same delta tensors reuse them: a looped layer calls its projections once
+    per loop, and each call stacked them again (the trainer's forward: Ouro-1.4B, 4 loops, ~650 small copies per step).
+    The tensors must not change inside: a training forward (backward's recomputation runs outside, stacking anew)."""
+    global _STACKED
+    prev, _STACKED = _STACKED, {}
+    try:
+        yield
+    finally:
+        _STACKED = prev
+
+
+def _stacked(ab: tuple, n: int, layout: tuple) -> tuple[torch.Tensor, torch.Tensor]:
+    """(the groups' A concatenated, their B's block matrix) of ``ab`` (A's, then B's)."""
+    rows, _, spans = layout
+    if n == 1 and spans[0] == (0, rows):  # (one group over every row: nothing to build)
+        return ab[0], ab[1]
+    key = tuple(map(id, ab)) if _STACKED is not None else None
+    hit = _STACKED.get(key) if key is not None else None
+    if hit is not None:
+        return hit
+    out = (ab[0] if n == 1 else torch.cat(ab[:n])), _block(ab[n:], layout)
+    if key is not None:
+        _STACKED[key] = out
+    return out
+
+
+def _as_grads(g: torch.Tensor, params: tuple, parts) -> list[torch.Tensor]:
+    """``parts(g)`` (each parameter's gradient: views of ``g``), cast once to the dtype autograd would cast every
+    one of them to (``grad_dtype``: under FSDP the deltas' gradients accumulate in fp32), when all share it: one cast
+    of ``g``, not one per parameter in autograd. The values are those autograd's casts would give."""
+    dtypes = {p.grad_dtype for p in params}
+    if len(dtypes) == 1:
+        (dt,) = dtypes
+        if dt is not None and dt != g.dtype:
+            g = g.to(dt)
+    return parts(g)
+
+
 class _LoraLinear(torch.autograd.Function):
     """``x W^T (+ bias) + scale (x A^T) B^T`` over 2-D ``x``, A the groups' A concatenated [n_groups x rank, in] and B
     their block matrix (``_block``), with the delta's add inside GEMMs: forward adds ``(x A^T) B^T`` into the base
@@ -256,13 +301,13 @@ class _LoraLinear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, weight, bias, scale, layout, *ab):
         n = len(ab) // 2
-        a = ab[0] if n == 1 else torch.cat(ab[:n])
-        b = _block(ab[n:], layout)
+        a, b = _stacked(ab, n, layout)
         mid = F.linear(x, a)  # [T, n_groups x rank]
         y = F.linear(x, weight, bias)
         y.addmm_(mid, b.t(), alpha=scale)
         ctx.save_for_backward(x, weight, a, b, mid)
         ctx.scale, ctx.layout, ctx.n = scale, layout, n
+        ctx.params = ab  # (their grad_dtype, read in backward: _as_grads)
         return y
 
     @staticmethod
@@ -278,11 +323,11 @@ class _LoraLinear(torch.autograd.Function):
         if need_x:
             dx = torch.mm(gy, weight).addmm_(gm, a, alpha=s)
         if need_a:
-            da = list(torch.addmm(a, gm.t(), x, beta=0, alpha=s).split(r))
+            da = _as_grads(torch.addmm(a, gm.t(), x, beta=0, alpha=s), ctx.params[:n], lambda g: list(g.split(r)))
         if need_b:
             gb = torch.addmm(b, gy.t(), mid, beta=0, alpha=s)
-            db = [gb] if n == 1 and spans[0] == (0, rows) else \
-                [gb[start : start + size, i * r : (i + 1) * r] for i, (start, size) in enumerate(spans)]
+            db = _as_grads(gb, ctx.params[n:], lambda g: [g] if n == 1 and spans[0] == (0, rows) else
+                           [g[start : start + size, i * r : (i + 1) * r] for i, (start, size) in enumerate(spans)])
         if need_w:
             dw = torch.mm(gy.t(), x)
         if need_bias:

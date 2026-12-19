@@ -62,7 +62,8 @@ from simpleloop.train.batch import BatchState, TrainAttention, TrainBatch, needs
 from simpleloop.train.data import PackedTokens, read_manifest, tokenizer_fingerprint, tokenizer_mismatch
 from simpleloop.train.depth import DepthPolicy, DepthSampler
 from simpleloop.train.losses import LossContext, TeacherOutput, loss_from_spec
-from simpleloop.train.lora import DEFAULT_TARGETS, LoraConfig, apply_lora, freeze_base, merge_state, save_adapter
+from simpleloop.train.lora import (DEFAULT_TARGETS, LoraConfig, apply_lora, freeze_base, merge_state, reuse_stacked,
+                                   save_adapter)
 from simpleloop.train.model_io import (build_model, decoder_layers, export_hf_state_dict, save_hf_checkpoint,
                                        source_name, staging_dir)
 from simpleloop.train.recompute import MODES as RECOMPUTE_MODES
@@ -170,10 +171,11 @@ class _TrainModule(nn.Module):
         # records them during its loops: their means over the layer visits join the step's metrics
         stats = getattr(self.model, "loop_stats", None)
         try:
-            with (stats() if stats is not None else contextlib.nullcontext()) as acts:
-                states = self.runner.run_train(self.model, batch, num_loops, bptt_last_k)
-            ctx = LossContext(self.model, batch, states, num_loops, step, teacher, chunk)
-            loss, metrics = loss_fn(ctx)
+            with reuse_stacked():  # (a looped layer's LoRA projections stack their deltas once per forward)
+                with (stats() if stats is not None else contextlib.nullcontext()) as acts:
+                    states = self.runner.run_train(self.model, batch, num_loops, bptt_last_k)
+                ctx = LossContext(self.model, batch, states, num_loops, step, teacher, chunk)
+                loss, metrics = loss_fn(ctx)
         finally:
             for m in self.routers:
                 m.router_sink = None
