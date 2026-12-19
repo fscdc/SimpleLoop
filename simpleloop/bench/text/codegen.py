@@ -9,7 +9,10 @@ through the engine and scored by evalplus itself:
   solution is the prompt and the completion.
 * ``humaneval_chat`` / ``mbpp_chat``: evalplus's prompt for a model with a chat template (its default without
   ``--force-base-prompt``): an instruction and the task in a user turn, and the assistant turn opened up to
-  "```python\\n" (``chat_prompt``); cut at "\\n```\\n" too. The solution is the completion.
+  "```python\\n" (``chat_prompt``); cut at "\\n```\\n" too. The solution is the completion. ``--chat-template FILE``:
+  a Jinja template instead of the tokenizer's own (a base model's tokenizer may have none).
+* ``--code-sampling n=64,temperature=0.6,top_p=0.95,max_new_tokens=512``: sampled solutions instead of one greedy
+  solution of at most 768 tokens; ``pass@1`` is then the mean share of passing samples (per task, then over tasks).
 * Scoring: evalplus's sanitizer (the imports and the definitions the entry point reaches, from the longest part of
   the text that parses), then ``evalplus.evaluate``: every solution runs in a process of its own under evalplus's
   reliability guard (4 GiB of memory, destructive os calls disabled), each test with a time limit of
@@ -33,8 +36,8 @@ import time
 
 from .tasks import items_digest
 
-__all__ = ["EOS", "EXTRA_EOS", "CHAT_EOS", "MAX_NEW_TOKENS", "prompt", "chat_prompt", "cut", "evalplus_file",
-           "evalplus_task", "run_evalplus", "RUNS"]
+__all__ = ["EOS", "EXTRA_EOS", "CHAT_EOS", "MAX_NEW_TOKENS", "GREEDY", "prompt", "chat_prompt", "cut",
+           "evalplus_file", "evalplus_task", "run_evalplus", "sampling", "RUNS"]
 
 # evalplus provider/utility.py (EOS, extra_eos_for_direct_completion, make_raw_chat_prompt), provider/base.py
 # (max_new_tokens), codegen.py (the instruct prompt's prefixes); evalplus's file names of each dataset
@@ -42,6 +45,7 @@ EOS = ("<|endoftext|>", "<|endofmask|>", "</s>", "\nif __name__", "\ndef main(",
 EXTRA_EOS = {"humaneval": ("\ndef ", "\nclass ", "\nimport ", "\nfrom ", "\nassert "), "mbpp": ('\n"""', "\nassert")}
 CHAT_EOS = ("\n```\n",)
 MAX_NEW_TOKENS = 768
+GREEDY = {"n": 1, "temperature": 0.0, "top_p": 1.0, "max_new_tokens": MAX_NEW_TOKENS}  # (evalplus --greedy)
 INSTRUCTION = ("Please provide a self-contained Python script that solves the following problem in a markdown code "
                "block:")
 RESPONSE = ("Below is a Python script with a self-contained function that solves the problem and passes corresponding "
@@ -70,21 +74,39 @@ def _load(path: str) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def chat_prompt(tok, task_prompt: str) -> str:
+def chat_prompt(tok, task_prompt: str, template: str | None = None) -> str:
     """evalplus ``make_raw_chat_prompt``: the instruction and the task in a user turn, and the assistant turn of the
-    chat template up to the opened code block."""
+    chat template (``template``: a Jinja template's text instead of the tokenizer's) up to the opened code block."""
     user = f"{INSTRUCTION}\n```\n{task_prompt.strip()}\n```\n"
     reply = f"{RESPONSE}\n```python\n{_SPLIT}\n```\n"
+    kw = {"chat_template": template} if template else {}
     text = tok.apply_chat_template([{"role": "user", "content": user}, {"role": "assistant", "content": reply}],
-                                   tokenize=False)
+                                   tokenize=False, **kw)
     return text.split(_SPLIT)[0]
 
 
-def prompt(task: dict, tok=None, chat: bool = False) -> str:
+def prompt(task: dict, tok=None, chat: bool = False, template: str | None = None) -> str:
     """The text the model continues: evalplus codegen's ``task["prompt"].strip() + "\\n"``, in the chat prompt when
     ``chat``."""
     p = task["prompt"].strip() + "\n"
-    return chat_prompt(tok, p) if chat else p
+    return chat_prompt(tok, p, template) if chat else p
+
+
+def sampling(text: str | None) -> dict:
+    """``--code-sampling`` ("n=64,temperature=0.6,top_p=0.95,max_new_tokens=512") over ``GREEDY``."""
+    out = dict(GREEDY)
+    for part in [x for x in (text or "").split(",") if x.strip()]:
+        k, _, v = part.partition("=")
+        k = k.strip()
+        if k not in GREEDY:
+            raise ValueError(f"--code-sampling: KEY=VALUE with KEY in {', '.join(GREEDY)}, got {part!r}")
+        try:
+            out[k] = type(GREEDY[k])(v)
+        except ValueError:
+            raise ValueError(f"--code-sampling: {k} takes a number, got {v!r}") from None
+    if out["n"] < 1 or out["max_new_tokens"] < 1 or (out["n"] > 1 and out["temperature"] <= 0):
+        raise ValueError(f"--code-sampling: n and max_new_tokens >= 1, and a temperature > 0 for n > 1: got {out}")
+    return out
 
 
 def cut(text: str, stops) -> str:
@@ -116,10 +138,11 @@ evaluate(dataset=dataset, samples=samples, parallel=int(parallel))
 """
 
 
-def run_evalplus(python: str, dataset: str, data_path: str, raw: str, samples: str) -> dict[str, tuple]:
+def run_evalplus(python: str, dataset: str, data_path: str, raw: str, samples: str) -> dict[str, list[tuple]]:
     """Sanitize the solutions of ``raw`` into ``samples`` and test them with ``evalplus.evaluate``, in the
     interpreter ``python``, on the dataset file ``data_path``, one worker process per CPU this process may use.
-    Returns {task_id: (base status, plus status)} ("pass", "fail" or "timeout"); evalplus's output goes to
+    Returns {task_id: [(base status, plus status) per solution, in ``raw``'s order]} ("pass", "fail" or
+    "timeout"); evalplus's output goes to
     ``<samples>.log``, its results to ``<samples>_eval_results.json`` (evalplus 0.3; ``.eval_results.json`` from
     0.4)."""
     stem = samples[: -len(".jsonl")]
@@ -138,49 +161,71 @@ def run_evalplus(python: str, dataset: str, data_path: str, raw: str, samples: s
         raise RuntimeError(f"evalplus failed on {samples} (exit {rc}): see {stem}.log")
     with open(results[0]) as f:
         res = json.load(f)["eval"]
-    return {tid: (r[0]["base_status"], r[0]["plus_status"]) for tid, r in res.items()}
+    return {tid: [(x["base_status"], x["plus_status"]) for x in r] for tid, r in res.items()}
 
 
 def evalplus_task(engine, data_dir, depth, dataset: str, evalplus: str, out_dir: str, chat: bool = False,
-                  max_new_tokens: int = MAX_NEW_TOKENS, score=None):
-    """Generate a greedy solution per task of ``dataset`` (humaneval | mbpp) at ``depth`` and score them with evalplus
-    (``score``: ``run_evalplus``, or a function with its interface). The raw solutions, the sanitized ones and
-    evalplus's results are written to ``out_dir`` as ``<dataset>[_chat]_d<depth>.*``."""
+                  chat_template: str | None = None, gen: dict | None = None, score=None):
+    """Generate a greedy solution per task of ``dataset`` (humaneval | mbpp) at ``depth`` (``gen``: ``GREEDY`` or
+    another ``sampling()``) and score them with evalplus (``score``: ``run_evalplus``, or a function with its
+    interface). The raw solutions, the sanitized ones and evalplus's results are written to ``out_dir`` as
+    ``<dataset>[_chat]_d<depth>.*``. ``pass@1``: the mean share of passing solutions per task; with one solution per
+    task, ``items`` / ``items_plus`` hold each task's result, with more ``items_passes`` / ``items_passes_plus``
+    the number of passing solutions."""
+    gen = dict(gen or GREEDY)
     path = evalplus_file(data_dir, dataset)
     tasks = _load(path)
     tok = engine.tokenizer
-    prompts = [prompt(t, tok, chat) for t in tasks]
+    prompts = [prompt(t, tok, chat, chat_template) for t in tasks]
     stops = EOS + (CHAT_EOS if chat else EXTRA_EOS[dataset])
-    sp = {"max_new_tokens": max_new_tokens, "temperature": 0.0, "num_loops": depth}
     t = time.time()
-    outs = engine.generate(prompts, sp)
+    outs = engine.generate(prompts, dict(gen, num_loops=depth))  # (n outputs per prompt, prompt by prompt)
     dt = time.time() - t
+    k = gen["n"]
+    if len(outs) != k * len(prompts):
+        raise RuntimeError(f"{len(outs)} outputs for {len(prompts)} prompts x {k}")
     os.makedirs(out_dir, exist_ok=True)
     stem = os.path.join(out_dir, f"{dataset}{'_chat' if chat else ''}_d{'default' if depth is None else depth}")
     with open(stem + ".raw.jsonl", "w") as f:
-        for x, p, o in zip(tasks, prompts, outs):  # (a direct completion's solution starts with its prompt)
+        for i, o in enumerate(outs):  # (a direct completion's solution starts with its prompt)
+            x, p = tasks[i // k], prompts[i // k]
             sol = ("" if chat else p) + cut(_text(tok, o), stops)
             f.write(json.dumps({"task_id": x["task_id"], "entry_point": x["entry_point"], "solution": sol}) + "\n")
     t = time.time()
     status = (score or run_evalplus)(evalplus, dataset, path, stem + ".raw.jsonl", stem + ".jsonl")
-    base = [int(status[x["task_id"]][0] == "pass") for x in tasks]
-    plus = [int(status[x["task_id"]][0] == status[x["task_id"]][1] == "pass") for x in tasks]
-    return {"pass@1": sum(base) / len(tasks), "pass@1_plus": sum(plus) / len(tasks), "n": len(tasks),
-            "prompt": "chat" if chat else "base", "max_new_tokens": max_new_tokens, "data": os.path.basename(path),
-            "gen_seconds": dt, "gen_tokens": sum(o["meta_info"]["completion_tokens"] for o in outs),
-            "eval_seconds": time.time() - t, "samples": stem + ".jsonl", "items": "".join(map(str, base)),
-            "items_plus": "".join(map(str, plus)),
-            "items_digest": items_digest((x["task_id"], p) for x, p in zip(tasks, prompts))}
+    base = [sum(b == "pass" for b, _ in status[x["task_id"]]) for x in tasks]
+    plus = [sum(b == q == "pass" for b, q in status[x["task_id"]]) for x in tasks]
+    scored = [(x["task_id"], p) for x, p in zip(tasks, prompts)]
+    r = {"pass@1": sum(base) / (k * len(tasks)), "pass@1_plus": sum(plus) / (k * len(tasks)), "n": len(tasks),
+         "prompt": "chat" if chat else "base", "chat_template": (chat_template and "file" or "tokenizer") if chat else None,
+         "sampling": gen, "data": os.path.basename(path), "gen_seconds": dt,
+         "gen_tokens": sum(o["meta_info"]["completion_tokens"] for o in outs), "eval_seconds": time.time() - t,
+         "samples": stem + ".jsonl",
+         # (other sampling settings are other items: never paired with greedy ones)
+         "items_digest": items_digest(scored if gen == GREEDY else [gen] + scored)}
+    if k == 1:
+        r.update(items="".join(map(str, base)), items_plus="".join(map(str, plus)))
+    else:
+        r.update(items_passes=base, items_passes_plus=plus)
+    return r
 
 
 def _code_dir(a) -> str:
     return a.code_dir or (os.path.dirname(os.path.abspath(a.out)) if a.out else ".")
 
 
+def _template(a) -> str | None:
+    if not a.chat_template:
+        return None
+    with open(a.chat_template) as f:
+        return f.read()
+
+
 # the runner's call of each task (accuracy.py): (adapter, depth, the runner's arguments) -> result
 RUNS = {
     name: (lambda ev, d, a, _ds=ds, _chat=chat: evalplus_task(ev, a.data_dir, d, _ds, a.evalplus, _code_dir(a),
-                                                             chat=_chat))
+                                                             chat=_chat, chat_template=_template(a),
+                                                             gen=sampling(a.code_sampling)))
     for name, ds, chat in (("humaneval", "humaneval", False), ("mbpp", "mbpp", False),
                            ("humaneval_chat", "humaneval", True), ("mbpp_chat", "mbpp", True))
 }

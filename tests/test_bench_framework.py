@@ -891,7 +891,8 @@ def test_code_prompts_and_stop_strings_are_evalplus_s():
     assert chat == ("<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\n"
                     f"{cg.INSTRUCTION}\n```\n\"\"\"\nWrite a function to square.\nassert sq(2) == 4\n\"\"\"\n```\n"
                     f"<|im_end|>\n<|im_start|>assistant\n{cg.RESPONSE}\n```python\n")
-    assert cg.cut("def sq(x):\n    return x * x\n```\nThis works.", cg.EOS + cg.CHAT_EOS) == "def sq(x):\n    return x * x"
+    chat_stops = cg.EOS + cg.CHAT_EOS
+    assert cg.cut("def sq(x):\n    return x * x\n```\nThis works.", chat_stops) == "def sq(x):\n    return x * x"
 
 
 def test_code_task_generates_greedy_solutions_and_reads_evalplus_statuses(tmp_path, monkeypatch):
@@ -915,19 +916,20 @@ def test_code_task_generates_greedy_solutions_and_reads_evalplus_statuses(tmp_pa
     def score(python, dataset, data_path, raw, samples):
         seen.update(python=python, dataset=dataset, data_path=data_path, raw=[json.loads(x) for x in open(raw)],
                     samples=samples)
-        return {"HumanEval/0": ("pass", "fail"), "HumanEval/1": ("pass", "pass")}
+        return {"HumanEval/0": [("pass", "fail")], "HumanEval/1": [("pass", "pass")]}
 
     r = cg.evalplus_task(Engine(), str(data), 4, "humaneval", "/envs/evalplus/bin/python", str(tmp_path / "out"),
                          score=score)
-    assert seen["sp"] == {"max_new_tokens": 768, "temperature": 0.0, "num_loops": 4}
+    assert seen["sp"] == {"n": 1, "temperature": 0.0, "top_p": 1.0, "max_new_tokens": 768, "num_loops": 4}
     assert seen["prompts"] == [cg.prompt(x) for x in _HE]
     assert (seen["python"], seen["dataset"]) == ("/envs/evalplus/bin/python", "humaneval")
     assert seen["data_path"] == str(data / "HumanEvalPlus-v0.1.10.jsonl")
-    assert seen["raw"] == [{"task_id": "HumanEval/0", "entry_point": "add", "solution": cg.prompt(_HE[0]) + "    return a + b\n\n"},
-                           {"task_id": "HumanEval/1", "entry_point": "neg", "solution": cg.prompt(_HE[1]) + "    return -a"}]
+    assert seen["raw"] == [
+        {"task_id": "HumanEval/0", "entry_point": "add", "solution": cg.prompt(_HE[0]) + "    return a + b\n\n"},
+        {"task_id": "HumanEval/1", "entry_point": "neg", "solution": cg.prompt(_HE[1]) + "    return -a"}]
     assert seen["samples"] == str(tmp_path / "out" / "humaneval_d4.jsonl") == r["samples"]
     assert (r["pass@1"], r["pass@1_plus"], r["items"], r["items_plus"], r["n"]) == (1.0, 0.5, "11", "01", 2)
-    assert r["prompt"] == "base" and r["gen_tokens"] == sum(map(len, outs))
+    assert r["prompt"] == "base" and r["gen_tokens"] == sum(map(len, outs)) and r["sampling"] == cg.GREEDY
     assert r["items_digest"] == registry.resolve("text.tasks:items_digest")(
         (x["task_id"], cg.prompt(x)) for x in _HE)
     # the chat prompt: the solution is the completion alone, cut at the code block's end
@@ -956,8 +958,11 @@ rows = [json.loads(x) for x in open(raw)]
 with open(samples, "w") as f:
     f.writelines(json.dumps({{"task_id": r["task_id"], "solution": r["solution"]}}) + "\\n" for r in rows)
 st = {json.dumps(statuses)}
-res = {{"eval": {{r["task_id"]: [{{"base_status": st[r["task_id"]][0], "plus_status": st[r["task_id"]][1]}}]
-                for r in rows}}}}
+res = {{"eval": {{}}}}
+for r in rows:  # (one entry per solution, in the file's order; "statuses" cycle through a task's list)
+    got = res["eval"].setdefault(r["task_id"], [])
+    b, q = st[r["task_id"]][len(got) % len(st[r["task_id"]])]
+    got.append({{"base_status": b, "plus_status": q}})
 json.dump(res, open(samples[:-6] + {json.dumps(results)}, "w"))
 json.dump(dict(flags=flags, dataset=dataset, workers=int(workers), env={{k: v for k, v in os.environ.items()
           if k.endswith("OVERRIDE_PATH")}}), open({json.dumps(str(tmp_path / "call.json"))}, "w"))
@@ -988,8 +993,8 @@ def test_runner_scores_code_tasks_through_the_evalplus_interpreter(tmp_path, mon
                     for _ in prompts]
 
     monkeypatch.setattr(ta, "adapter", lambda a, depths: Ev())
-    fake = _fake_evalplus(tmp_path, {"HumanEval/0": ["pass", "pass"], "HumanEval/1": ["fail", "fail"],
-                                     "Mbpp/2": ["pass", "timeout"]})
+    fake = _fake_evalplus(tmp_path, {"HumanEval/0": [["pass", "pass"]], "HumanEval/1": [["fail", "fail"]],
+                                     "Mbpp/2": [["pass", "timeout"]]})
     out = tmp_path / "run" / "results.json"
     out.parent.mkdir()
     for stale in ("mbpp_d4_eval_results.json", "humaneval_d4.eval_results.json"):  # (would fail if read back)
@@ -1005,21 +1010,95 @@ def test_runner_scores_code_tasks_through_the_evalplus_interpreter(tmp_path, mon
     assert call["env"]["MBPP_OVERRIDE_PATH"] == str(data / "MbppPlus-v0.2.0.jsonl")
     assert os.path.exists(out.parent / "humaneval_d4.raw.jsonl") and os.path.exists(out.parent / "mbpp_d4.log")
     recs = schema.read(str(tmp_path / "r.jsonl"))
-    assert [(x["task"], x["metric"], x["score"]) for x in recs] == [("humaneval", "pass@1", 0.5), ("mbpp", "pass@1", 1.0)]
+    assert [(x["task"], x["metric"], x["score"]) for x in recs] == [("humaneval", "pass@1", 0.5),
+                                                                    ("mbpp", "pass@1", 1.0)]
     with pytest.raises(SystemExit):
         ta.main(["/m/Ouro", "--data-dir", str(data), "--tasks", "humaneval"])
     from simpleloop.bench.text import codegen as cg  # evalplus 0.3's results file name
 
     raw = _write_jsonl(tmp_path / "x.raw.jsonl", [{"task_id": "Mbpp/2", "entry_point": "sq", "solution": "s"}])
-    old = _fake_evalplus(tmp_path, {"Mbpp/2": ["fail", "fail"]}, results="_eval_results.json")
+    old = _fake_evalplus(tmp_path, {"Mbpp/2": [["fail", "fail"]]}, results="_eval_results.json")
     assert cg.run_evalplus(old, "mbpp", str(data / "MbppPlus-v0.2.0.jsonl"), raw, str(tmp_path / "x.jsonl")) == {
-        "Mbpp/2": ("fail", "fail")}
+        "Mbpp/2": [("fail", "fail")]}
     broken = tmp_path / "broken_python"
     broken.write_text("#!/bin/sh\necho no evalplus here\nexit 1\n")
     broken.chmod(0o755)
     with pytest.raises(RuntimeError, match="evalplus failed"):
         ta.main(["/m/Ouro", "--data-dir", str(data), "--tasks", "humaneval", "--evalplus", str(broken),
                  "--code-dir", str(tmp_path / "c")])
+
+
+def test_code_tasks_take_a_chat_template_file_and_sampling(tmp_path, monkeypatch):
+    """--chat-template FILE renders the chat prompt with that template (a base model's tokenizer may have none), and
+    --code-sampling draws n solutions per task: pass@1 is the mean share of passing samples, per task then over
+    tasks, the results keep per-task pass counts instead of 0 / 1 strings, and the items are not those of a greedy
+    run."""
+    from simpleloop.bench.text import accuracy as ta
+    from simpleloop.bench.text import codegen as cg
+
+    assert cg.sampling(None) == cg.GREEDY
+    assert cg.sampling("n=4, temperature=0.6,top_p=0.95,max_new_tokens=512") == dict(
+        n=4, temperature=0.6, top_p=0.95, max_new_tokens=512)
+    for bad in ("n=4", "k=1", "n=x,temperature=1", "max_new_tokens=0"):  # (n > 1 needs a temperature)
+        with pytest.raises(ValueError):
+            cg.sampling(bad)
+    data = tmp_path / "data"
+    data.mkdir()
+    _write_jsonl(data / "HumanEvalPlus-v0.1.10.jsonl", _HE)
+    template = tmp_path / "chatml.jinja"
+    template.write_text("{%- for m in messages -%}{{- '<|im_start|>' + m['role'] + '\n' + m['content'] + "
+                        "'<|im_end|>\n' -}}{%- endfor -%}")
+
+    class NoTemplateTok(_CharTok):
+        def apply_chat_template(self, msgs, tokenize=True, chat_template=None, **kw):
+            if chat_template is None:
+                raise ValueError("this tokenizer has no chat template")
+            import jinja2
+
+            return jinja2.Template(chat_template).render(messages=msgs)
+
+    tok = NoTemplateTok()
+    seen = {}
+
+    class Ev:
+        default_depth = 2
+        tokenizer = tok
+
+        def generate(self, prompts, sp):
+            seen.update(prompts=prompts, sp=sp)
+            return [{"output_ids": tok.encode("    return 1\n"), "meta_info": {"completion_tokens": 13}}
+                    for _ in prompts for _ in range(sp["n"])]
+
+    monkeypatch.setattr(ta, "adapter", lambda a, depths: Ev())
+    fake = _fake_evalplus(tmp_path, {"HumanEval/0": [["pass", "pass"], ["pass", "fail"], ["fail", "fail"]],
+                                     "HumanEval/1": [["pass", "pass"]]})
+    out = tmp_path / "r.json"
+    ta.main(["/m/Dory", "--data-dir", str(data), "--tasks", "humaneval_chat", "--evalplus", fake, "--out", str(out),
+             "--chat-template", str(template), "--code-sampling", "n=3,temperature=0.6,top_p=0.95,max_new_tokens=512"])
+    assert seen["prompts"][0].startswith("<|im_start|>user\n" + cg.INSTRUCTION) and seen["prompts"][0].endswith(
+        "<|im_start|>assistant\n" + cg.RESPONSE + "\n```python\n")
+    assert seen["sp"] == dict(n=3, temperature=0.6, top_p=0.95, max_new_tokens=512, num_loops=2)
+    r = json.load(open(out))["depths"]["2"]["humaneval_chat"]
+    assert (r["pass@1"], r["pass@1_plus"]) == (5 / 6, 4 / 6) and r["chat_template"] == "file"
+    rows = [json.loads(x) for x in open(tmp_path / "humaneval_chat_d2.raw.jsonl")]
+    assert [x["task_id"] for x in rows] == ["HumanEval/0"] * 3 + ["HumanEval/1"] * 3
+    full = json.load(open(out))  # (without --per-item the counts are dropped as the strings are)
+    assert "items_passes" not in full["depths"]["2"]["humaneval_chat"]
+    ta.main(["/m/Dory", "--data-dir", str(data), "--tasks", "humaneval_chat", "--evalplus", fake, "--out", str(out),
+             "--chat-template", str(template), "--code-sampling", "n=3,temperature=0.6", "--per-item"])
+    r2 = json.load(open(out))["depths"]["2"]["humaneval_chat"]
+    assert r2["items_passes"] == [2, 3] and r2["items_passes_plus"] == [1, 3] and "items" not in r2
+    greedy = cg.evalplus_task(Ev(), str(data), 2, "humaneval", fake, str(tmp_path / "g"),
+                              score=lambda *a: {"HumanEval/0": [("pass", "pass")], "HumanEval/1": [("fail", "fail")]})
+    sampled = cg.evalplus_task(Ev(), str(data), 2, "humaneval", fake, str(tmp_path / "s"), gen=cg.sampling(
+        "n=2,temperature=1"), score=lambda *a: {t: [("pass", "pass")] * 2 for t in ("HumanEval/0", "HumanEval/1")})
+    assert greedy["items"] == "10" and greedy["items_digest"] != sampled["items_digest"]
+    with pytest.raises(SystemExit):
+        ta.main(["/m/Dory", "--data-dir", str(data), "--tasks", "humaneval", "--evalplus", fake,
+                 "--code-sampling", "n=3"])
+    with pytest.raises(SystemExit):
+        ta.main(["/m/Dory", "--data-dir", str(data), "--tasks", "humaneval_chat", "--evalplus", fake,
+                 "--chat-template", str(tmp_path / "missing.jinja")])
 
 
 def test_compare_pairs_only_the_same_items_of_one_run(tmp_path):

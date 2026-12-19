@@ -41,12 +41,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 
 from .. import registry, schema
 from ..common import OURS
 from ..engines import ENGINES, module
 from ..engines.ours import Scorer
+from . import codegen
 from .tasks import _find, _parquet, arc, gsm8k, hellaswag, mmlu, multiple_choice
 
 SUITE = dict(track="text", kind="accuracy", suite="tasks")
@@ -96,6 +98,12 @@ def parser() -> argparse.ArgumentParser:
                          "(it executes them)")
     ap.add_argument("--code-dir", default=None,
                     help="humaneval / mbpp: where the solutions and evalplus's results go (default: --out's directory)")
+    ap.add_argument("--chat-template", default=None, metavar="FILE",
+                    help="humaneval_chat / mbpp_chat: a Jinja chat template instead of the tokenizer's own")
+    ap.add_argument("--code-sampling", default=None, metavar="KEY=VALUE,...",
+                    help="humaneval / mbpp: n, temperature, top_p, max_new_tokens instead of evalplus's greedy 768 "
+                         "tokens, e.g. n=64,temperature=0.6,top_p=0.95,max_new_tokens=512 (pass@1: the mean over "
+                         "the samples)")
     ap.add_argument("--max-running", type=int, default=256)
     ap.add_argument("--max-model-len", type=int, default=4096, help="vllm: the context window")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
@@ -126,6 +134,12 @@ def main(argv=None) -> None:
             ap.error(f"unknown text task {t!r} (have: {', '.join(known)})")
         if known[t].run.startswith("text.codegen:") and not args.evalplus:
             ap.error(f"{t}: --evalplus PYTHON (an interpreter with evalplus installed) scores the solutions")
+    try:
+        codegen.sampling(args.code_sampling)
+    except ValueError as e:
+        ap.error(str(e))
+    if args.chat_template and not os.path.isfile(args.chat_template):
+        ap.error(f"--chat-template: no file {args.chat_template}")
     for k, v in DEFAULT_N.items():
         if getattr(args, k) is None:
             setattr(args, k, preset.get(k, v))
