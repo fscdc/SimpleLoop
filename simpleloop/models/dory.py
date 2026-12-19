@@ -385,6 +385,12 @@ class DoryForCausalLM(LoopCausalLM):
             return triton_ops.scale_columns(logits, scale)  # (the conversion and the product in one kernel)
         return logits.float() * scale
 
+    def compute_logits_parts(self, hidden):
+        """``compute_logits``' two factors, the head's product and the fp32 column scale (``compute_logits(h) ==
+        p.float() * scale``): the training losses apply the scale inside their cross-entropy kernel
+        (``train/losses.py``: ``_ScaledRowsCE``) instead of reading fp32 logits."""
+        return linear(hidden, self.lm_head.weight), self.lm_head.logit_scale.float() / self.config.initializer_range
+
     @torch.no_grad()
     def init_dummy_weights(self, seed: int = 0) -> None:
         super().init_dummy_weights(seed)

@@ -16,7 +16,7 @@ from conftest import CONFIGS, VOCAB, checkpoint_for
 from simpleloop.loop.runner import LoopRunner
 from simpleloop.train.batch import TrainAttention, TrainBatch
 from simpleloop.train.losses import (FinalCE, LossContext, PerLoopCE, RetrofitLoss, TeacherOutput, _ce_and_grad,
-                                     chunked_ce, loss_from_spec)
+                                     _ScaledRowsCE, chunked_ce, loss_from_spec)
 from simpleloop.train.model_io import build_model
 
 
@@ -242,6 +242,66 @@ def test_compiled_ce_in_bf16_on_cuda():
     for i, r in ((1, hr.grad.float()), (2, wr.grad.float())):
         err_new, err_old = float((new[i] - r).norm() / r.norm()), float((old[i] - r).norm() / r.norm())
         assert err_new < 1e-2 and err_new <= 1.2 * err_old + 1e-6, (i, err_new, err_old)
+
+
+def _rel(a, b):
+    return float((a.float() - b.float()).abs().max() / b.float().abs().max())
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="needs CUDA"))])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_scaled_rows_ce_matches_cross_entropy_on_scaled_logits(dtype, device):
+    """``_ScaledRowsCE`` (Dory: the head's product and its fp32 column scale, the scale applied inside the kernel, the
+    softmax recomputed in backward from the log-sum-exp) = autograd through ``F.cross_entropy(logits.float() * col)``:
+    the loss, the product's gradient (in its dtype; bf16 within a rounding) and the scale's, with an outer factor on
+    the loss (the backward's incoming gradient)."""
+    g = torch.Generator().manual_seed(0)
+    logits = (torch.randn(53, 301, generator=g) * 3).to(device=device, dtype=dtype).requires_grad_(True)
+    col = (1 + 0.3 * torch.randn(301, generator=g)).to(device).requires_grad_(True)
+    labels = torch.randint(0, 301, (53,), generator=g)
+    labels[::5] = -100
+    labels = labels.to(device)
+    scale = 1.0 / (labels != -100).sum()
+    outs = []
+    for fused in (False, True):
+        logits.grad = col.grad = None
+        if fused:
+            loss = _ScaledRowsCE.apply(logits, col, labels, scale)
+        else:
+            loss = F.cross_entropy(logits.float() * col, labels, ignore_index=-100, reduction="sum") * scale
+        (0.7 * loss).backward()
+        outs.append([loss.detach(), col.grad, logits.grad])
+    (loss, dcol, dlogits), (ref_loss, ref_dcol, ref_dlogits) = outs[1], outs[0]
+    assert dlogits.dtype == dtype and _rel(loss, ref_loss) <= 1e-5 and _rel(dcol, ref_dcol) <= 1e-5
+    assert _rel(dlogits, ref_dlogits) <= (1e-5 if dtype == torch.float32 else 2 ** -8)
+    if dtype != torch.float32:
+        assert float((dlogits != ref_dlogits).float().mean()) <= 1e-3
+
+
+def test_chunked_ce_takes_the_model_logits_parts():
+    """``chunked_ce`` with Dory's ``compute_logits_parts`` = with its ``compute_logits``: the loss and the gradients of
+    the hidden rows and of the head (weight and logit scale), in several chunks of rows; and the parts multiply to
+    ``compute_logits`` bit for bit."""
+    model, _ = _model("dory")
+    cfg = model.config
+    g = torch.Generator().manual_seed(3)
+    hidden = torch.randn(41, cfg.get("hidden_size"), generator=g).requires_grad_(True)
+    labels = torch.randint(0, cfg.get("vocab_size"), (41,), generator=g)
+    labels[::4] = -100
+    head = [model.lm_head.weight, model.lm_head.logit_scale]
+    outs = []
+    for parts in (None, model.compute_logits_parts):
+        hidden.grad = None
+        model.zero_grad(set_to_none=True)
+        loss = chunked_ce(hidden, labels, model.compute_logits, chunk=16, parts_fn=parts)
+        loss.backward()
+        outs.append([loss.detach(), hidden.grad] + [p.grad for p in head])
+    for a, b in zip(outs[1], outs[0]):
+        assert _rel(a, b) <= 1e-5
+    with torch.no_grad():
+        logits, col = model.compute_logits_parts(hidden)
+        assert torch.equal(logits.float() * col, model.compute_logits(hidden))
 
 
 def test_chunked_ce_of_unfiltered_rows_skips_the_unlabelled_ones():

@@ -95,7 +95,8 @@ class LossContext:
 
     def ce(self, r: int) -> torch.Tensor:
         """Mean next-token cross-entropy at exit ``r`` over the labelled tokens."""
-        return chunked_ce(self.exit_rows(r), self.row_labels, self.model.compute_logits, self.chunk)
+        return chunked_ce(self.exit_rows(r), self.row_labels, self.model.compute_logits, self.chunk,
+                          parts_fn=getattr(self.model, "compute_logits_parts", None))
 
     def ce_and_kl(self, r: int) -> tuple[torch.Tensor, torch.Tensor]:
         """CE and KL(teacher || model) at exit ``r`` from one evaluation of its logits per chunk."""
@@ -203,6 +204,69 @@ class _RowsCE(torch.autograd.Function):
         return _scaled(grad, go), None, None
 
 
+def _ce_lse_scaled(logits, col, labels, scale):
+    """``_ce_and_grad``'s loss of the logits ``logits.float() * col`` (a model whose logits are its head's product times
+    an fp32 column scale: Dory) and each row's log-sum-exp, from one read of ``logits``: the fp32 logits are never
+    written. ``_ScaledRowsCE``'s backward computes the gradient from the log-sum-exp."""
+    x = logits.float() * col
+    keep = labels != -100
+    lab = torch.where(keep, labels, 0)
+    m = x.amax(-1, keepdim=True)
+    lse = m + (x - m).exp().sum(-1, keepdim=True).log()
+    loss = torch.where(keep, (lse - x.gather(1, lab[:, None])).squeeze(1), 0.0).sum() * scale
+    return loss, lse
+
+
+def _ce_scaled_grad(logits, col, labels, lse, scale, go, need_col: bool):
+    """The gradients of ``go`` x ``_ce_lse_scaled``'s loss: ``_ce_and_grad``'s fp32 gradient at the fp32 logits
+    ((softmax - one-hot) x scale per labelled row, the softmax from the forward's log-sum-exp) times ``go``
+    (``_scaled``), then autograd's through ``logits.float() * col``: times ``col``, rounded to the logits' dtype, and
+    for ``col`` the column sums of its products with the logits (``need_col``; else None)."""
+    x = logits.float() * col
+    keep = labels != -100
+    lab = torch.where(keep, labels, 0)
+    p = (x - lse).exp()
+    hit = torch.arange(x.shape[1], device=x.device) == lab[:, None]
+    g = torch.where(keep[:, None], torch.where(hit, p - 1.0, p) * scale, 0.0) * go
+    dcol = (g * logits.float()).sum(0) if need_col else None
+    return (g * col).to(logits.dtype), dcol
+
+
+@functools.cache
+def _compiled_scaled():
+    """The CUDA versions of ``_ce_lse_scaled`` and ``_ce_scaled_grad`` (any number of rows: ``_rows_dynamic``)."""
+    return torch.compile(_ce_lse_scaled), torch.compile(_ce_scaled_grad)
+
+
+class _ScaledRowsCE(torch.autograd.Function):
+    """``_RowsCE`` for the logits ``logits.float() * col`` (``compute_logits_parts``: Dory's head product and fp32
+    column scale) without fp32 logits: forward reads the head's product once for the loss and the rows' log-sum-exp
+    and keeps the product (half the bytes of the fp32 gradient ``_RowsCE`` keeps), backward recomputes the softmax
+    from it and writes the product's gradient in its dtype. The values of ``F.cross_entropy`` on the fp32 logits and of
+    autograd through the scale, up to the order of the reductions."""
+
+    @staticmethod
+    def forward(ctx, logits, col, labels, scale):
+        if logits.is_cuda:
+            _rows_dynamic(logits, labels)
+            loss, lse = _compiled_scaled()[0](logits, col, labels, scale)
+        else:
+            loss, lse = _ce_lse_scaled(logits, col, labels, scale)
+        ctx.save_for_backward(logits, col, labels, lse, scale)
+        return loss
+
+    @staticmethod
+    def backward(ctx, go):
+        logits, col, labels, lse, scale = ctx.saved_tensors
+        need_col = ctx.needs_input_grad[1]
+        if logits.is_cuda:
+            _rows_dynamic(logits, labels, lse)
+            dlogits, dcol = _compiled_scaled()[1](logits, col, labels, lse, scale, go, need_col)
+        else:
+            dlogits, dcol = _ce_scaled_grad(logits, col, labels, lse, scale, go, need_col)
+        return dlogits, dcol, None, None
+
+
 def _bounds(n: int, chunk: int) -> list[tuple[int, int]]:
     """``ceil(n / chunk)`` chunks of n rows, as equal as can be (one empty chunk for n = 0: the loss stays in the
     graph): the largest chunk, the logits' peak memory, has at most ``chunk`` rows and mostly fewer."""
@@ -221,20 +285,29 @@ def _chunked(fn, chunk, labels, *tensors):
     return total / n
 
 
-def chunked_ce(hidden, labels, logits_fn, chunk: int = 8192) -> torch.Tensor:
+def chunked_ce(hidden, labels, logits_fn, chunk: int = 8192, parts_fn=None) -> torch.Tensor:
     """Mean cross-entropy of ``logits_fn(hidden)`` (any dtype; computed in fp32) over the rows not labelled -100, in
     chunks of rows. A row labelled -100 costs an LM-head row and adds nothing: pass labelled rows only
-    (``LossContext.exit_rows``). Under autograd each chunk's logits gradient comes from its forward (``_RowsCE``)."""
+    (``LossContext.exit_rows``). Under autograd each chunk's logits gradient comes from its forward (``_RowsCE``);
+    ``parts_fn`` (a model's ``compute_logits_parts``: ``logits_fn(h) == p.float() * col`` for ``p, col = parts_fn(h)``)
+    lets ``_ScaledRowsCE`` apply the column scale itself."""
     if not torch.is_grad_enabled() or hidden.shape[0] == 0:
         return _chunked(lambda h, lab: _ce_sum(h, lab, logits_fn), chunk, labels, hidden)
     scale = 1.0 / (labels != -100).sum().clamp(min=1)
     total = None
     for s, e in _bounds(hidden.shape[0], chunk):
-        logits = logits_fn(hidden[s:e])
-        if logits.requires_grad:
-            part = _RowsCE.apply(logits, labels[s:e], scale)
+        if parts_fn is not None:
+            logits, col = parts_fn(hidden[s:e])
+            if logits.requires_grad or col.requires_grad:
+                part = _ScaledRowsCE.apply(logits, col, labels[s:e], scale)
+            else:
+                part = F.cross_entropy(logits.float() * col, labels[s:e], ignore_index=-100, reduction="sum") * scale
         else:
-            part = F.cross_entropy(logits.float(), labels[s:e], ignore_index=-100, reduction="sum") * scale
+            logits = logits_fn(hidden[s:e])
+            if logits.requires_grad:
+                part = _RowsCE.apply(logits, labels[s:e], scale)
+            else:
+                part = F.cross_entropy(logits.float(), labels[s:e], ignore_index=-100, reduction="sum") * scale
         total = part if total is None else total + part
     return total
 
