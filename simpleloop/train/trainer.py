@@ -726,6 +726,16 @@ class LoopTrainer:
             self._units = [m for m in self.module.modules() if isinstance(m, FSDPModule)]
         return self._units
 
+    def _ahead_units(self) -> list:
+        """The units ``train_step`` all-gathers for the next step: the root and the first decoder layer's unit, the
+        ones its forward opens with (with LoRA the root alone, the only unit). The later layers are gathered by their
+        own pre-forwards, one ahead of the GPU, as before: gathering every unit between steps would hold the whole
+        model in the compute dtype on every rank outside the step."""
+        units = self._fsdp_units()
+        ids = {id(u) for u in units}
+        first = next((layer for layer in self.layers if id(layer) in ids), None)
+        return [self.module] + ([first] if first is not None else [])
+
     def _trainable(self) -> list[tuple[str, nn.Module, str]]:
         """(name, module, attribute) of every trainable parameter, found once. FSDP swaps a unit's registered
         parameters between their sharded and unsharded tensors, so callers read ``module._parameters[attribute]``
@@ -826,12 +836,12 @@ class LoopTrainer:
         flops = self._step_flops  # (this rank's micro-batches: _micro_batch_flops)
         norm, lr, queued = self._queue_optimizer_step()
         # what the next step starts with, made while the GPU still runs this one (it waited for the host there): the
-        # FSDP units' parameters all-gathered (FSDP's pre-forward of the root: ~7.6 ms of host time per Ouro-1.4B LoRA
-        # step, one copy and cast per delta, which the GPU waited for), and its first micro-batch (the host's part; its
-        # copies from pageable memory wait for the GPU's queue, so they come last)
+        # parameters of the units its forward opens with all-gathered (FSDP's pre-forward of the root: ~7.6 ms of host
+        # time per Ouro-1.4B LoRA step, one copy and cast per delta, which the GPU waited for), and its first
+        # micro-batch (the host's part; its copies from pageable memory wait for the GPU's queue, so they come last)
         if self.recompute.keep is not None:  # (not while auto measures its first step's memory)
             if self.fsdp and queued:  # (after AdamW: without fused AdamW it runs once the norm is checked)
-                for unit in self._fsdp_units():
+                for unit in self._ahead_units():
                     unit.unshard()
             index = ((self.step + 1) * cfg.grad_accum) * self.world + self.rank
             self._next_batch = (index, self.make_batch(self.data.micro_batch(index)))

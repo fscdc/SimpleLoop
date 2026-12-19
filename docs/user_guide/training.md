@@ -157,9 +157,9 @@ checkpoints, exports or a log).
 Precision is bf16 compute with fp32 master weights and fp32 AdamW state. On GPUs the model is sharded with
 FSDP2 (also on one GPU), every physical layer its own unit; a looped layer is gathered once per optimizer
 step and its gradient, summed over every loop that used it, is reduce-scattered once, whatever the depth. On
-GPUs a step issues the next step's all-gathers at its end, while the GPU finishes AdamW: after `train_step()` the
-units hold those gathered bf16 copies, and the fp32 masters are the optimizer's parameters (which checkpoints and
-exports read).
+GPUs a step all-gathers the units the next step's forward opens with (the root and the first layer's; with LoRA the
+one unit) at its end, while the GPU finishes AdamW: after `train_step()` those units hold bf16 copies, and the fp32
+masters are the optimizer's parameters (which checkpoints and exports read).
 `--no-fsdp` trains in the parameters' own dtype, so it is refused with a half `--dtype` (use it with
 `--dtype float32`), and several ranks always shard (without FSDP nothing would synchronise them).
 Parameters that no rank reached in a step (a deeper pass's gates in a shallow step, the layers before a
@@ -202,8 +202,8 @@ CUDA the trainer compiles the norms, rope and SiLU-and-mul of the model it train
 take longer; `--no-fused-ops` turns it off), and runs the SiLU-and-mul's backward and the q / k rope as Triton kernels
 with the compiled kernels' formulas (the same bits; the compiled ones loaded the inputs of both halves of a `cat` for
 every output element). The host prepares a step's end and the next step's start while the GPU still runs: on CUDA
-fused AdamW is queued before the gradient norm is read, and the FSDP units' next all-gathers and the next micro-batch
-are issued before `train_step()` returns, so the GPU no longer waits for AdamW's launch and FSDP's pre-forward (B200,
+fused AdamW is queued before the gradient norm is read, and the next step's first all-gathers and micro-batch are
+issued before `train_step()` returns, so the GPU no longer waits for AdamW's launch and FSDP's pre-forward (B200,
 Ouro-1.4B LoRA: ~13 ms of a 0.48 s step before, ~1 ms now; the numbers are bit for bit the same). On one B200,
 Ouro-1.4B at depth 4 with the command of [LoRA](#lora) without `--lora-rank` (every parameter trained, 16k tokens per
 micro-batch, `--lr 2e-5`): 30.6k tokens/s (42.4% MFU, 143 GB); with `--recompute layer` 24.6k (33.9%, 34 GB); with an
