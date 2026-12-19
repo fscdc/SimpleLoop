@@ -358,8 +358,8 @@ def test_triton_training_kernels_equal_the_compiled_ops_bit_for_bit():
 
 
 def test_cuda_train_step_equals_the_manual_loop_and_refuses_a_non_finite_step(tmp_path):
-    """On CUDA ``train_step`` makes the next micro-batch and all-gathers the FSDP units while the GPU still runs a step,
-    and fused AdamW skips a non-finite step on the GPU (the host reads the norm after queueing AdamW): its losses,
+    """On CUDA ``train_step`` makes the next micro-batch and all-gathers its first FSDP units while the GPU still runs a
+    step, and fused AdamW skips a non-finite step on the GPU (the host reads the norm after queueing AdamW): its losses,
     gradient norms and parameters are those of ``forward_backward`` + ``optimizer_step`` bit for bit (LoRA: one FSDP
     unit; full parameters: one per layer), and a non-finite step still leaves parameters, AdamW's state and the step
     count as they were."""
@@ -405,6 +405,116 @@ def test_cuda_train_step_equals_the_manual_loop_and_refuses_a_non_finite_step(tm
         finally:
             a.close()
             b.close()
+
+
+def _masters_and_state(tr):
+    """AdamW's parameters (under FSDP the sharded fp32 masters, gathered) and their state, in the optimizer's order:
+    after ``train_step`` on CUDA the units' registered parameters are the next step's gathered copies."""
+    from test_train import _local
+
+    params = [p for g in tr.optimizer.param_groups for p in g["params"]]
+    state = [{k: _local(v) for k, v in sorted(tr.optimizer.state[p].items())} for p in params if p in tr.optimizer.state]
+    return [_local(p) for p in params], state
+
+
+def _assert_export_is_the_full_state(tr, out):
+    """``export_hf`` (and the LoRA adapter) equal the trainer's full fp32 state: the merged weights ``W + scale B A``
+    under the checkpoint's names, in the export's dtype."""
+    from safetensors.torch import load_file
+
+    from simpleloop.train.lora import merge_state, peft_tensors
+    from simpleloop.train.model_io import export_hf_state_dict
+
+    adapter = str(out) + "-adapter" if tr.lora is not None else None
+    tr.export_hf(str(out), adapter_dir=adapter)
+    full = tr.full_state_dict()
+    want = export_hf_state_dict(tr.model, merge_state(tr.model, full) if tr.lora is not None else full)
+    got = load_file(os.path.join(str(out), "model.safetensors"))
+    if "lm_head.weight" in got and "lm_head.weight" not in want:  # (tied: the export writes a copy)
+        want["lm_head.weight"] = want["model.embed_tokens.weight"]
+    assert set(got) == set(want), sorted(set(got) ^ set(want))[:4]
+    for k, v in got.items():
+        assert torch.equal(v, want[k].to(v.dtype)), k
+    if adapter is not None:
+        got = load_file(os.path.join(adapter, "adapter_model.safetensors"))
+        want = peft_tensors(tr.model, full)
+        assert set(got) == set(want) and all(torch.equal(v, want[k].float()) for k, v in got.items())
+
+
+def test_cuda_checkpoint_resume_and_export_while_the_next_step_is_gathered(tmp_path):
+    """On CUDA ``train_step`` returns with fused AdamW queued and the next step's units gathered: a checkpoint saved
+    then and resumed trains on to the straight run's masters and AdamW state bit for bit (LoRA: one FSDP unit; full
+    parameters: one per layer), and the HF export (with LoRA the merged weights and the adapter) equals the full fp32
+    state, also when taken right after a step."""
+    from test_train import _write_checkpoint, _write_data
+
+    from simpleloop.train.trainer import LoopTrainer, TrainConfig
+
+    ckpt = _write_checkpoint(tmp_path / "ckpt", "ouro", CONFIGS["ouro"]())
+    data = _write_data(tmp_path / "t.bin", n=20000)
+
+    def make(out, lora, resume=False):
+        return LoopTrainer(TrainConfig(model_path=ckpt, out_dir=str(tmp_path / out), data=data, eos_id=0,
+                                       tokens_per_micro=256, max_seq_len=64, steps=8, lr=3e-3, warmup_steps=1,
+                                       depth="fixed:2", seed=1, deterministic=True, resume=resume, lora_rank=lora))
+
+    for lora in (4, 0):
+        straight = make(f"a{lora}", lora)
+        trainers = [straight]
+        try:
+            assert straight.optimizer.defaults["fused"]
+            losses = [straight.train_step()["loss"] for _ in range(4)]
+            first = make(f"b{lora}", lora)
+            trainers.append(first)
+            losses_b = [first.train_step()["loss"] for _ in range(2)]
+            first.save_checkpoint()
+            _assert_export_is_the_full_state(first, tmp_path / f"b{lora}" / "hf-2")
+            resumed = make(f"b{lora}", lora, resume=True)
+            trainers.append(resumed)
+            assert resumed.step == 2
+            losses_b += [resumed.train_step()["loss"] for _ in range(2)]
+            assert losses_b == losses, (lora, losses_b, losses)
+            (pa, sa), (pb, sb) = _masters_and_state(straight), _masters_and_state(resumed)
+            assert len(pa) == len(pb) and all(torch.equal(x, y) for x, y in zip(pa, pb)), lora
+            assert len(sa) == len(sb) and sa and all(x.keys() == y.keys() and all(torch.equal(x[k], y[k]) for k in x)
+                                                     for x, y in zip(sa, sb)), lora
+            assert {float(st["step"]) for st in sb} == {4.0}
+            _assert_export_is_the_full_state(resumed, tmp_path / f"b{lora}" / "hf-4")
+            m = resumed.train_step()  # (training goes on after an export)
+            assert resumed.step == 5 and math.isfinite(m["loss"])
+        finally:
+            for tr in reversed(trainers):
+                tr.close()
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_fsdp2_resume_and_export_on_two_ranks(tmp_path):
+    """Two ranks, one FSDP unit per layer: a checkpoint saved while the next step's first units are gathered, resumed by
+    a new trainer, trains on to the straight run's losses, reduced gradients and parameters bit for bit, and the HF
+    export taken right after the last step equals the full fp32 state."""
+    from test_train import _write_checkpoint, _write_data
+
+    ckpt = _write_checkpoint(tmp_path / "ckpt", "ouro", CONFIGS["ouro"](tie_word_embeddings=True))
+    data = _write_data(tmp_path / "train.bin", n=20000)
+    script = os.path.join(REPO, "scripts", "check_train_fsdp.py")
+    env = {**os.environ, "PYTHONPATH": REPO}
+
+    def run(out, port, *extra):
+        cmd = [sys.executable, "-m", "torch.distributed.run", "--nproc_per_node=2", "--master_port", str(port), script,
+               "--ckpt", ckpt, "--data", data, "--out", str(out), "--depth", "fixed:3", "--steps", "4", *extra]
+        res = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=600)
+        assert res.returncode == 0, _rank_errors(res.stderr)
+        return json.loads(next(x for x in res.stdout.splitlines() if x.startswith("RESULT "))[7:])
+
+    straight = run(tmp_path / "straight.pt", 29641)
+    resumed = run(tmp_path / "resumed.pt", 29642, "--resume-at", "2", "--export")
+    assert [s["loss"] for s in resumed["steps"]] == [s["loss"] for s in straight["steps"]]
+    a, b = torch.load(tmp_path / "straight.pt"), torch.load(tmp_path / "resumed.pt")
+    assert a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
+    ga, gb = torch.load(str(tmp_path / "straight.pt") + ".grads"), torch.load(str(tmp_path / "resumed.pt") + ".grads")
+    assert len(ga) == len(gb) == 4
+    assert all(x.keys() == y.keys() and all(torch.equal(x[k], y[k]) for k in x) for x, y in zip(ga, gb))
+    assert resumed["export_ok"] is True, resumed["export_ok"]  # (else the names that differ)
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
