@@ -240,11 +240,10 @@ COMPILE_OPTIONS = {"emulate_precision_casts": True}
 
 # CUDA: the rope + q/k norms on ``kernels/ngpt_train.py``'s Triton kernels where they apply
 # (SIMPLELOOP_NGPT_TRAIN_KERNELS=0: never), everything else on the compiled formulas above; the MLP activation's
-# backward (SIMPLELOOP_NGPT_SPLIT names the ops) as two compiled calls, its row reductions and then the elementwise
-# rest, whose two halves are concatenated after it: in one graph, and with the concatenation inside, Inductor wrote
-# two fp32 [T, 7168] intermediates between its kernels (B200, 16k rows: 1.05 ms against 0.77 ms split)
+# backward as two compiled calls, its row reductions and then the elementwise rest, whose two halves are concatenated
+# after it: in one graph, and with the concatenation inside, Inductor wrote two fp32 [T, 7168] intermediates between
+# its kernels (B200, 16k rows: 1.05 ms against 0.77 ms split)
 TRITON_KERNELS = os.environ.get("SIMPLELOOP_NGPT_TRAIN_KERNELS", "1") == "1"
-SPLIT = frozenset(filter(None, os.environ.get("SIMPLELOOP_NGPT_SPLIT", "act").split(",")))
 
 
 @functools.cache
@@ -252,12 +251,12 @@ def _compiled():
     c = functools.partial(torch.compile, dynamic=False, options=COMPILE_OPTIONS)
     k = types.SimpleNamespace(**{name: c(fn) for name, fn in _FUNCS.items()})
     out = types.SimpleNamespace(**vars(k))
-    if "act" in SPLIT:  # (the halves' gradients from one kernel, concatenated apart: the same bits)
-        def act_bwd(gu, sg, su, g, f, need):
-            dg, du, dsg, dsu = k.act_grad(gu, sg, su, g, *k.act_stats(gu, sg, su, g, f), f, need)
-            return torch.cat([dg, du], dim=-1), dsg, dsu
 
-        out.act_bwd = act_bwd
+    def act_bwd(gu, sg, su, g, f, need):  # (the halves' gradients from one kernel, concatenated apart: the same bits)
+        dg, du, dsg, dsu = k.act_grad(gu, sg, su, g, *k.act_stats(gu, sg, su, g, f), f, need)
+        return torch.cat([dg, du], dim=-1), dsg, dsu
+
+    out.act_bwd = act_bwd
     return out
 
 
