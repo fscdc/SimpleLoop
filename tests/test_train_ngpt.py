@@ -1,8 +1,9 @@
-"""Dory's nGPT training ops (simpleloop/train/ngpt.py): outputs and gradients against autograd through the reference
-formulas (the PyTorch paths of models/dory.py), float32 and bfloat16. CPU: the plain-PyTorch formulas op by op, what they keep
-for backward (their inputs only), and a Dory model's layers on them. CUDA (skipped without it): the compiled kernels
-at Dory1.0-4B's widths, and a Dory model's training forward with ``train/fused.py`` installed against HF
-transformers' Dory (float32) and against the reference ops (bfloat16)."""
+"""Dory's nGPT training ops (simpleloop/train/ngpt.py, kernels/ngpt_train.py): outputs and gradients against autograd
+through the reference formulas (the PyTorch paths of models/dory.py), float32 and bfloat16. CPU: the plain-PyTorch
+formulas op by op, what they keep for backward (their inputs only), and a Dory model's layers on them. CUDA (skipped
+without it): the Triton and compiled kernels at Dory1.0-4B's widths, and a Dory model's training forward with
+``train/fused.py`` installed against HF transformers' Dory (float32) and inside the bf16 envelope of the reference
+ops."""
 
 from __future__ import annotations
 
@@ -195,13 +196,16 @@ def test_dory_layers_on_the_functions_match_the_model_file(dtype):
 
 # ---------------------------------------------------------------------------------------------- CUDA
 @needs_cuda
+@pytest.mark.parametrize("backend", ["triton", "compiled"])
 @pytest.mark.parametrize("params_train", [False, True])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("op", OPS)
-def test_cuda_ops_match_the_reference_formulas(op, dtype, params_train):
-    """The compiled kernels at Dory1.0-4B's widths (an odd row count) against autograd through the reference ops on
-    CUDA: float32 to its rounding, bfloat16 within a rounding where a reduction order differs (rarely: a fraction of
-    a percent of the elements), and only the inputs kept for backward."""
+def test_cuda_ops_match_the_reference_formulas(op, dtype, params_train, backend, monkeypatch):
+    """The CUDA kernels (``kernels/ngpt_train.py``'s Triton kernels, and the compiled formulas they fall back to) at
+    Dory1.0-4B's widths (an odd row count) against autograd through the reference ops on CUDA: float32 to its
+    rounding, bfloat16 within a rounding where a reduction order differs (rarely: a fraction of a percent of the
+    elements), and only the inputs kept for backward."""
+    monkeypatch.setattr(ngpt, "TRITON_KERNELS", backend == "triton")
     leaves, extra, ref, new = _case(op, dtype, "cuda", 1531, DORY_4B, params_train)
     want = _run(ref, leaves)
     got = _run(new, leaves)
@@ -211,6 +215,36 @@ def test_cuda_ops_match_the_reference_formulas(op, dtype, params_train):
     with torch.autograd.graph.saved_tensors_hooks(lambda t: kept.append(t) or t, lambda t: t):
         new()
     assert all(t.untyped_storage().data_ptr() in inputs for t in kept)
+
+
+@needs_cuda
+@pytest.mark.parametrize("neox,rotary", [(False, 1.0), (True, 0.5)])
+def test_rope_variants_the_kernels_do_not_take_fall_back(neox, rotary):
+    """Interleaved or partial rope (not Dory's): the compiled formulas take the rope + q/k normalisation."""
+    from simpleloop.kernels import ngpt_train
+
+    w = dict(TINY, head_dim=64)
+    h, hkv, d = w["heads"], w["kv_heads"], w["head_dim"]
+    rd = int(d * rotary)
+    assert not ngpt_train.qk_supported(d, rd, neox)
+    g = torch.Generator().manual_seed(0)
+    qkv = torch.randn(70, (h + 2 * hkv) * d, generator=g).to("cuda", torch.bfloat16).requires_grad_(True)
+    sqk = (0.02 * torch.randn(h * d, generator=g)).to("cuda", torch.bfloat16).requires_grad_(True)
+    rope = RotaryEmbedding(d, rd, is_neox_style=neox).cuda()
+    cos, sin = rope._cos_sin(torch.arange(70, device="cuda"), None)
+
+    def ref():
+        q, k = qkv.split([h * d, hkv * d, hkv * d], dim=1)[:2]
+        q, k = rope._apply_rope(q, cos, sin), rope._apply_rope(k, cos, sin)
+        s = (sqk.float() * 40.0).view(1, h, d)
+        q = (s.square() * dory.justnorm(q.reshape(70, h, d)).float()).to(q.dtype).view(70, -1)
+        return q, dory.justnorm(k.reshape(70, hkv, d)).view(70, -1)
+
+    def new():
+        q, k = qkv.split([h * d, hkv * d, hkv * d], dim=1)[:2]
+        return ngpt.rope_qk_norm(q, k, cos, sin, sqk, 40.0, h, hkv, d, rd, neox)
+
+    _check(_run(new, [qkv, sqk]), _run(ref, [qkv, sqk]), torch.bfloat16, 0.0, 8e-3, mismatch=5e-3)
 
 
 @needs_cuda

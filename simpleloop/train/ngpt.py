@@ -12,9 +12,10 @@ Each Function below computes the reference formula of ``models/dory.py`` with it
 tensors that mostly are kept anyway: the projections' inputs and outputs) and in backward recomputes the elementwise
 math and applies autograd's gradient of that formula: the same products and sums, rounded to the low dtype where
 autograd rounds them (where the forward converts a bf16 tensor to fp32), up to the order of the reductions. The
-``*_fwd`` / ``*_bwd`` functions are that math in plain PyTorch (the CPU path, and the tests' second reference); on
-CUDA they run ``torch.compile``d with ``emulate_precision_casts`` (Inductor otherwise keeps an fp32 intermediate
-across an explicit ``.to(bfloat16)`` inside a fused kernel, which the reference rounds).
+``*_fwd`` / ``*_bwd`` functions are that math in plain PyTorch (the CPU path, and the tests' second reference). On
+CUDA the rope + q/k norms run ``kernels/ngpt_train.py``'s Triton kernels, and the other ops (and rope variants those
+kernels do not take) the formulas ``torch.compile``d with ``emulate_precision_casts`` (Inductor otherwise keeps an
+fp32 intermediate across an explicit ``.to(bfloat16)`` inside a fused kernel, which the reference rounds).
 
 ``install(model)`` (called by ``train/fused.py``'s ``install``) routes the training forwards of a Dory model's
 layers through them; without autograd (evaluation, a frozen teacher) and off CUDA the layers keep their own forward.
@@ -71,8 +72,8 @@ def norm_bwd(x, g):
 
 
 def slerp_fwd(a, b, alpha, scale: float, renorm: bool):
-    """``dory.slerp_alpha``: ``justnorm(ya + |alpha scale| (yb - ya))`` of ``ya, yb = justnorm(a), justnorm(b)``, rounded
-    to a's dtype; ``renorm``: its ``justnorm`` (the next layer's input norm)."""
+    """``dory.slerp_alpha``: ``justnorm(ya + |alpha scale| (yb - ya))`` of ``ya, yb = justnorm(a), justnorm(b)``,
+    rounded to a's dtype; ``renorm``: its ``justnorm`` (the next layer's input norm)."""
     ya, yb = _norm(a).float(), _norm(b).float()
     rate = (alpha.float() * scale).abs()
     out = _norm(ya + rate * (yb - ya)).to(a.dtype)
@@ -237,10 +238,12 @@ _FUNCS = dict(norm_fwd=norm_fwd, norm_bwd=norm_bwd, slerp_fwd=slerp_fwd, slerp_b
 COMPILE_OPTIONS = {"emulate_precision_casts": True}
 
 
-# CUDA: the MLP activation's backward (SIMPLELOOP_NGPT_SPLIT names the ops) as two compiled calls, its row reductions
-# and then the elementwise rest, whose two halves are concatenated after it: in one graph, and with the
-# concatenation inside, Inductor wrote two fp32 [T, 7168] intermediates between its kernels (B200, 16k rows: 1.05 ms
-# against 0.77 ms split)
+# CUDA: the rope + q/k norms on ``kernels/ngpt_train.py``'s Triton kernels where they apply
+# (SIMPLELOOP_NGPT_TRAIN_KERNELS=0: never), everything else on the compiled formulas above; the MLP activation's
+# backward (SIMPLELOOP_NGPT_SPLIT names the ops) as two compiled calls, its row reductions and then the elementwise
+# rest, whose two halves are concatenated after it: in one graph, and with the concatenation inside, Inductor wrote
+# two fp32 [T, 7168] intermediates between its kernels (B200, 16k rows: 1.05 ms against 0.77 ms split)
+TRITON_KERNELS = os.environ.get("SIMPLELOOP_NGPT_TRAIN_KERNELS", "1") == "1"
 SPLIT = frozenset(filter(None, os.environ.get("SIMPLELOOP_NGPT_SPLIT", "act").split(",")))
 
 
@@ -258,13 +261,34 @@ def _compiled():
     return out
 
 
+@functools.cache
+def _triton():
+    from simpleloop.kernels import ngpt_train as K
+
+    c = _compiled()
+    out = types.SimpleNamespace(**vars(c))
+
+    def qk_fwd(q, k, cos, sin, sqk, factor, heads, kv_heads, head_dim, rotary_dim, neox):
+        if not K.qk_supported(head_dim, rotary_dim, neox):
+            return c.qk_fwd(q, k, cos, sin, sqk, factor, heads, kv_heads, head_dim, rotary_dim, neox)
+        return K.qk_fwd(q, k, cos, sin, sqk, factor, heads, kv_heads, head_dim, EPS)
+
+    def qk_bwd(q, k, cos, sin, sqk, gq, gk, factor, heads, kv_heads, head_dim, rotary_dim, neox, need_sqk):
+        if not K.qk_supported(head_dim, rotary_dim, neox):
+            return c.qk_bwd(q, k, cos, sin, sqk, gq, gk, factor, heads, kv_heads, head_dim, rotary_dim, neox, need_sqk)
+        return K.qk_bwd(q, k, cos, sin, sqk, gq, gk, factor, heads, kv_heads, head_dim, need_sqk, EPS)
+
+    out.qk_fwd, out.qk_bwd = qk_fwd, qk_bwd
+    return out
+
+
 _EAGER = types.SimpleNamespace(**_FUNCS)
 
 
 def _k(x: torch.Tensor):
     if not x.is_cuda:
         return _EAGER
-    return _compiled()
+    return _triton() if TRITON_KERNELS else _compiled()
 
 
 # ------------------------------------------------------------------------------------------------- the Functions
