@@ -113,7 +113,9 @@ class TrainConfig:
     teacher_depth: int | None = None  # the teacher's depth (default: its checkpoint default)
     attention: str = "auto"  # training attention kernel: auto | fa4 | fa3 | sdpa
     deterministic: bool = False  # deterministic attention backward (FA4)
-    fused_ops: bool = True  # compiled RMSNorm / rope / SiLU-and-mul in training forwards on CUDA (train/fused.py)
+    # compiled RMSNorm / rope / SiLU-and-mul, Dory's nGPT ops as fused Functions, in training forwards on CUDA
+    # (train/fused.py, train/ngpt.py)
+    fused_ops: bool = True
     fsdp: bool | None = None  # None: on CUDA, or with several ranks
     device: str = "auto"  # auto (CUDA when available) | cpu | cuda
     dtype: str = "bfloat16"  # compute dtype (CUDA); CPU trains in float32 unless set

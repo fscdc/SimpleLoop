@@ -12,6 +12,10 @@ A rope rotates q and k in one compiled call (one call's guards and wrappers cost
 looped model's forwards wait for the host: 96 layer visits per forward of Ouro-1.4B at depth 4), on the same
 formula per tensor. The sandwich norms of ``norm_add_norm`` stay two calls: one kernel for both would not round
 the inner norm's output to bf16 before the residual add, which the reference does.
+
+Dory's nGPT layers (normalisations, slerp residuals, the gated output norm and the scaled MLP activation, written
+inline in ``models/dory.py``) take autograd Functions with compiled forwards and backwards instead
+(``train/ngpt.py``): there the saved fp32 intermediates mattered as much as the kernel count.
 """
 
 from __future__ import annotations
@@ -95,11 +99,13 @@ def _rope_forward(self, positions, q, k, scratch=None, _orig=None):
 
 def install(model: torch.nn.Module) -> int:
     """Route the training forwards of ``model``'s RMSNorm, SiLU-and-mul and rope modules through the
-    compiled functions; returns how many modules were patched."""
+    compiled functions, and those of Dory's layers through ``train/ngpt.py``'s; returns how many modules were
+    patched."""
     from simpleloop.layers.basic import RMSNorm, SiluAndMul
     from simpleloop.layers.rotary import RotaryEmbedding
+    from simpleloop.train import ngpt
 
-    n = 0
+    n = ngpt.install(model)
     for m in model.modules():
         if type(m) is RMSNorm:
             m.forward = types.MethodType(functools.partial(_rmsnorm_forward, _orig=m.forward), m)

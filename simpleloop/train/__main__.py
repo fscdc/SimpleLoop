@@ -59,7 +59,8 @@ def build_parser() -> argparse.ArgumentParser:
     a("--attention", default="auto", choices=["auto", "fa4", "fa3", "sdpa"])
     a("--deterministic", action="store_true", help="deterministic attention backward")
     a("--no-fsdp", action="store_true")
-    a("--no-fused-ops", action="store_true", help="reference PyTorch ops in training forwards (no torch.compile)")
+    a("--no-fused-ops", action="store_true",
+      help="reference PyTorch ops in training forwards (no torch.compile, no fused Dory nGPT ops)")
     a("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
     a("--max-loops", type=int, default=None)
     a("--kv-policy", default=None)
