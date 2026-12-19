@@ -188,6 +188,11 @@ full parameters. At 32k tokens per micro-batch a B200 keeps the first 52 visits 
 than 16k tokens with none recomputed (29.3k against 33.6k tokens/s); `--grad-accum 2` at 16k tokens runs at the 16k
 speed.
 
+Dory1.0-4B at depth 2 (112 layer visits, hidden size 2560): a visit's saved tensors take about 0.8 GB at 16k tokens,
+86 GB in all, with its fused nGPT ops (**Speed** below), against 2.4 GB (274 GB) with the reference ops; `auto` keeps
+every visit for LoRA (108 GB) and 105 of the 112 for full parameters (147 GB), where the reference ops had 64 and 91
+recomputed.
+
 **Speed.** Training forwards run the layers' PyTorch reference ops (the fused inference kernels are for
 inference); on CUDA the trainer compiles the norms, rope and SiLU-and-mul of the model it trains (`torch.compile`,
 the first steps take longer; `--no-fused-ops` turns it off). On one B200, Ouro-1.4B at depth 4 with the command of
@@ -197,6 +202,20 @@ tokens/s (39.6% MFU, 143 GB); with `--recompute layer` 23.1k (31.9%, 34 GB); wit
 tokens per micro-batch, the retrofit loss and a bf16 teacher: 31.5k tokens/s at depth 2 (31.5% MFU, 99 GB) without
 recomputation (measured before the host-side changes of the Ouro numbers). Each step logs `tok_s_gpu`, `mfu` and
 `mem_gb`.
+
+Dory's nGPT ops (the norms, slerp residuals, gated output norm and scaled MLP activation written inline in its model
+file, and the rope with its q / k norms) take autograd Functions instead (`train/ngpt.py`): each keeps only its inputs
+(mostly kept by the projections anyway) and computes the reference formula, with its bf16 roundings, and autograd's
+gradient of it in one or two kernels (compiled with Inductor's `emulate_precision_casts`; the rope + q / k norms as
+Triton kernels), so values differ from the reference ops only where a reduction order flips a rounding; the logits'
+fp32 column scale is applied inside the cross-entropy kernel. Under autograd the reference ops took three quarters of
+a Dory step's GPU time and kept their fp32 intermediates. On one B200, Dory1.0-4B at depth 2 on SFT data, 16k tokens
+per micro-batch, the command of [LoRA](#lora) with `--depth fixed:2 --lora-alpha 32`: 31.6k tokens/s (32.0% MFU, 108
+GB, no visit recomputed); full parameters (`--lr 2e-5`) 23.9k tokens/s (35.4% MFU, 147 GB, 7 visits recomputed);
+before these Functions 9.3k and 8.1k (9.4% and 12.0% MFU), with the same losses (within the run-to-run spread). GEMMs
+are now 61% of the LoRA step's GPU time, the nGPT kernels 24%, attention 10%. On Dory1.0-4B's weights the bf16
+training forward stays as close to the fp32 model as the reference ops do (40k labelled SFT tokens, mean KL 3.8e-4 /
+5.4e-4 at depths 2 / 4, against 3.6e-4 / 5.7e-4).
 
 `mfu` counts model FLOPs per micro-batch from the layer visits its forward made, with t its tokens and S the sum
 of its sequences' squared lengths: 6 x (parameters x t + attention width x S) per visit with gradients (width =

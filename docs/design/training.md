@@ -110,10 +110,15 @@ on sm90 / sm100; SDPA per sequence as the exact reference) and keeps a visit's K
 through `LossContext.exit_hidden(r)` (the coda on that loop's state). The built-in terms read only the labelled
 tokens: `LossContext.exit_rows(r)` gathers those rows before the LM head (prompt tokens, padding and documents'
 last tokens never reach it), and the cross-entropy's logits gradient is computed in its forward from one read of
-each chunk's logits (`_RowsCE`, compiled on CUDA), so the logits are neither kept nor recomputed. Checked: on
+each chunk's logits (`_RowsCE`, compiled on CUDA), so the logits are neither kept nor recomputed. On CUDA the trainer
+routes the layers' elementwise reference ops through fused versions of the same formulas, on the module instances it
+trains (inference is untouched): compiled norms, rope and SiLU-and-mul (`train/fused.py`), and for Dory's nGPT ops
+(norms, slerp residuals, the gated output norm, the scaled MLP activation, rope + q/k norms) autograd Functions that
+keep only their inputs and compute each op's output and gradient in one or two kernels (`train/ngpt.py`; Dory's
+fp32 logit scale is applied inside the cross-entropy kernel, `_ScaledRowsCE`). Checked: on
 tiny models the training forward equals the engine's prefill (fp32), gradients equal autograd through independent
-unrolled references (Ouro, Nanbeige, IQuest) and HF transformers (Dory), and a shared layer's gradient is the sum
-of its per-loop gradients; on real weights (Ouro-1.4B, Dory1.0-4B, Nanbeige4.2-3B, the Qwen3 retrofit) the bf16 training
+unrolled references (Ouro, Nanbeige, IQuest) and HF transformers (Dory, also with the fused Functions on CUDA), and a
+shared layer's gradient is the sum of its per-loop gradients; on real weights (Ouro-1.4B, Dory1.0-4B, Nanbeige4.2-3B, the Qwen3 retrofit) the bf16 training
 forward is inside the engine's bf16 envelope against the fp32 engine (`scripts/check_train_parity.py`).
 
 **Depth.** `train/depth.py`: `fixed`, `uniform`, `categorical`, `poisson_lognormal` (Huginn), `curriculum`,
