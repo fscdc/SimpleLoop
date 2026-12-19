@@ -317,6 +317,46 @@ def test_compiled_training_ops_match_the_reference_ops():
         assert err < 1e-2, (i, err)
 
 
+def test_triton_training_kernels_equal_the_compiled_ops_bit_for_bit():
+    """kernels/train_elementwise.py: the SiLU-and-mul's backward and the q / k rope (forward and backward) give the
+    compiled ops' bits (bf16, -0.0 told apart from +0.0), at several widths: GQA, head sizes 16 to 256, row counts
+    that fill no whole block, q / k as views of a qkv projection's output."""
+    from simpleloop.kernels.train_elementwise import RopeQK, rope_fits
+    from simpleloop.train import fused
+
+    def bits(u, v):
+        return u.shape == v.shape and torch.equal(u.view(torch.int16), v.view(torch.int16))
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    for t, i, scale in ((1000, 1408, 4.0), (37, 128, 8.0), (2048, 5632, 1.0)):
+        x0 = (torch.randn(t, 2 * i, device="cuda", generator=g) * scale).bfloat16()
+        gy = torch.randn(t, i, device="cuda", generator=g).bfloat16()
+        outs = []
+        for f in (fused._compiled().silu_mul, fused._SiluMul.apply):
+            x = x0.clone().requires_grad_(True)
+            y = f(x)
+            y.backward(gy)
+            outs.append((y, x.grad))
+        assert bits(outs[0][0], outs[1][0]) and bits(outs[0][1], outs[1][1]), (t, i)
+    for t, hq, hk, d, scale in ((999, 16, 4, 128, 3.0), (64, 8, 2, 64, 30.0), (300, 4, 2, 16, 1.0),
+                                (128, 8, 8, 256, 1.0)):
+        qkv0 = (torch.randn(t, (hq + 2 * hk) * d, device="cuda", generator=g) * scale).bfloat16()
+        inv = 1.0 / (10000.0 ** (torch.arange(0, d, 2, device="cuda", dtype=torch.float64) / d))
+        freqs = torch.randint(0, 4096, (t,), device="cuda", generator=g).float()[:, None] * inv.float()[None, :]
+        cos, sin = freqs.cos(), freqs.sin()
+        gq = torch.randn(t, hq * d, device="cuda", generator=g).bfloat16()
+        gk = torch.randn(t, hk * d, device="cuda", generator=g).bfloat16()
+        outs = []
+        for new in (False, True):
+            qkv = qkv0.clone().requires_grad_(True)
+            q, k, _ = qkv.split([hq * d, hk * d, hk * d], dim=1)
+            assert rope_fits(q, k, cos, sin, d, d, True)
+            oq, ok = RopeQK.apply(q, k, cos, sin, d) if new else fused._compiled().rope_qk(q, k, cos, sin, d, d, True)
+            torch.autograd.backward([oq, ok], [gq, gk])
+            outs.append((oq, ok, qkv.grad))
+        assert all(bits(u, v) for u, v in zip(*outs)), (t, hq, hk, d)
+
+
 def test_cuda_train_step_equals_the_manual_loop_and_refuses_a_non_finite_step(tmp_path):
     """On CUDA ``train_step`` makes the next micro-batch and all-gathers the FSDP units while the GPU still runs a step,
     and fused AdamW skips a non-finite step on the GPU (the host reads the norm after queueing AdamW): its losses,

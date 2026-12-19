@@ -13,6 +13,11 @@ looped model's forwards wait for the host: 96 layer visits per forward of Ouro-1
 formula per tensor. The sandwich norms of ``norm_add_norm`` stay two calls: one kernel for both would not round
 the inner norm's output to bf16 before the residual add, which the reference does.
 
+The SiLU-and-mul's backward and the q / k rope (neox style over the whole head) run Triton kernels instead of the
+compiled ones (``kernels/train_elementwise.py``): the compiled kernels' formulas and values bit for bit, without their
+masked loads of both halves of a ``cat`` per output element (B200, Ouro-1.4B at 16k tokens: 31 -> 15 ms and 15 -> 9 ms
+of a step).
+
 Dory's nGPT layers (normalisations, slerp residuals, the gated output norm and the scaled MLP activation, written
 inline in ``models/dory.py``) take autograd Functions with compiled forwards and backwards instead
 (``train/ngpt.py``): there the saved fp32 intermediates mattered as much as the kernel count.
@@ -69,6 +74,24 @@ def _training(x: torch.Tensor) -> bool:
     return torch.is_grad_enabled() and x.is_cuda
 
 
+class _SiluMul(torch.autograd.Function):
+    """The compiled SiLU-and-mul forward, and its gradient from ``kernels/train_elementwise.py``: the compiled backward's
+    values, without its masked ``cat`` over the gradient's two halves (B200, Ouro-1.4B at 16k tokens: ~31 ms of a
+    0.47 s LoRA step). Keeps its input, as the compiled function's backward does."""
+
+    @staticmethod
+    def forward(ctx, x):
+        ctx.save_for_backward(x)
+        return _compiled().silu_mul(x)
+
+    @staticmethod
+    def backward(ctx, g):
+        from simpleloop.kernels.train_elementwise import silu_mul_backward
+
+        (x,) = ctx.saved_tensors
+        return silu_mul_backward(x, g)
+
+
 def _rmsnorm_forward(self, x, residual=None, _orig=None, **kw):
     if type(x) is not torch.Tensor or not _training(x):
         return _orig(x, residual, **kw)  # (inference: ``RMSNorm.forward``'s ``residual_ready`` too)
@@ -81,6 +104,8 @@ def _rmsnorm_forward(self, x, residual=None, _orig=None, **kw):
 def _silu_forward(self, x, _orig=None):
     if not _training(x):
         return _orig(x)
+    if x.dim() == 2 and x.dtype in (torch.bfloat16, torch.float16) and x.shape[1] % 2 == 0:
+        return _SiluMul.apply(x)
     return _compiled().silu_mul(x)
 
 
@@ -93,7 +118,11 @@ def _rope_apply(self, x, cos, sin, _orig=None):
 def _rope_forward(self, positions, q, k, scratch=None, _orig=None):
     if not _training(q):
         return _orig(positions, q, k, scratch)
+    from simpleloop.kernels.train_elementwise import RopeQK, rope_fits
+
     cos, sin = self._cos_sin(positions, scratch)
+    if rope_fits(q, k, cos, sin, self.head_dim, self.rotary_dim, self.is_neox_style):
+        return RopeQK.apply(q, k, cos, sin, self.head_dim)  # (the compiled kernels' values, a third less time)
     return _compiled().rope_qk(q, k, cos, sin, self.head_dim, self.rotary_dim, self.is_neox_style)
 
 
