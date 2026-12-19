@@ -866,11 +866,16 @@ class LoopTrainer:
         Collective under FSDP (the rows are sharded)."""
         acc: dict[str, list] = defaultdict(list)
         if self._gates is None:  # (found once: a walk over every parameter cost the host a few ms per log step)
+            # the optimizer's parameters (under FSDP the sharded fp32 masters: after a step the units' registered
+            # parameters are the next step's gathered copies in the compute dtype), else the module's
+            masters = {n: p for (_, names), g in zip(sorted(self._group_names.items()), self.optimizer.param_groups)
+                       for n, p in zip(names, g["params"])}
             mods = dict(self.module.model.named_modules())
-            self._gates = [(name, mods[name.rpartition(".")[0]], name.rpartition(".")[2], _gate_stat_key(name))
+            self._gates = [(name, masters.get(name), mods[name.rpartition(".")[0]], name.rpartition(".")[2],
+                            _gate_stat_key(name))
                            for name, _ in self.module.model.named_parameters() if _gate_stat_key(name) is not None]
-        for name, mod, attr, key in self._gates:
-            t = mod._parameters[attr].detach()
+        for name, master, mod, attr, key in self._gates:
+            t = (master if master is not None else mod._parameters[attr]).detach()
             t = t.full_tensor() if hasattr(t, "full_tensor") else t
             if key.startswith("msg_"):
                 acc[key].append(t.float().flatten())

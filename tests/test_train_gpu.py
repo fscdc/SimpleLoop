@@ -386,16 +386,18 @@ def test_cuda_train_step_equals_the_manual_loop_and_refuses_a_non_finite_step(tm
                 gnorm, _ = b.optimizer_step()
                 want.append((float(loss), gnorm))
             assert got == want, (lora, got, want)
-            for (n, p), (_, q) in zip(a.model.named_parameters(), b.model.named_parameters()):
-                assert torch.equal(_local(p), _local(q)), (lora, n)
-            params = {n: _local(p).clone() for n, p in a.model.named_parameters()}
+
+            def masters(tr):  # (the sharded fp32 parameters AdamW steps: after train_step the units' registered
+                return [p for g in tr.optimizer.param_groups for p in g["params"]]  # ones are the next step's copies)
+
+            assert all(torch.equal(_local(p), _local(q)) for p, q in zip(masters(a), masters(b))), lora
+            params = [_local(p).clone() for p in masters(a)]
             state = [{k: _local(v).clone() for k, v in st.items()} for st in a.optimizer.state.values()]
             a.forward_backward(a.make_batch(a.data.micro_batch(4)), 2, float("inf"))
             with pytest.raises(FloatingPointError, match="step 5"):
                 a.optimizer_step()
             assert a.step == 4 and all(p.grad is None for p in a.model.parameters())
-            for n, p in a.model.named_parameters():
-                assert torch.equal(_local(p), params[n]), (lora, n)
+            assert all(torch.equal(_local(p), old) for p, old in zip(masters(a), params)), lora
             for st, old in zip(a.optimizer.state.values(), state):
                 assert all(torch.equal(_local(v), old[k]) for k, v in st.items()), lora
             m = a.train_step()

@@ -64,6 +64,8 @@ def main() -> None:
     grads: list[dict] = []
     step_fn = tr.optimizer.step
 
+    after_adamw = {}
+
     def recording_step(*a, **k):  # every step's reduced gradients, unsharded (collective: all ranks call)
         g = {}
         for name, p in tr.model.named_parameters():
@@ -71,14 +73,21 @@ def main() -> None:
                 t = p.grad.detach()
                 g[name] = (t.full_tensor() if hasattr(t, "full_tensor") else t).float().cpu()
         grads.append(g)
-        return step_fn(*a, **k)
+        out = step_fn(*a, **k)
+        after_adamw.update(COUNTS)
+        return out
 
     tr.optimizer.step = recording_step
     per_step = []
+    ahead = {k: 0 for k in COUNTS}
     for _ in range(args.steps):
         before = dict(COUNTS)
         m = tr.train_step()
-        per_step.append({k: COUNTS[k] - before[k] for k in COUNTS} | {"loss": m["loss"], "depths": m["depths"]})
+        # (collectives issued after AdamW gather the next step's parameters while the GPU finishes this step: the next
+        # step's)
+        own = {k: after_adamw[k] - before[k] + ahead[k] for k in COUNTS}
+        ahead = {k: COUNTS[k] - after_adamw[k] for k in COUNTS}
+        per_step.append(own | {"loss": m["loss"], "depths": m["depths"]})
     full = tr.full_state_dict()
     if tr.rank == 0:
         torch.save({k: v.float() for k, v in full.items()}, args.out)
