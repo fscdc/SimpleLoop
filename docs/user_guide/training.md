@@ -215,14 +215,16 @@ and `mem_gb`.
 Dory's nGPT ops (the norms, slerp residuals, gated output norm and scaled MLP activation written inline in its model
 file, and the rope with its q / k norms) take autograd Functions instead (`train/ngpt.py`): each keeps only its inputs
 (mostly kept by the projections anyway) and computes the reference formula, with its bf16 roundings, and autograd's
-gradient of it in one or two kernels (compiled with Inductor's `emulate_precision_casts`; the rope + q / k norms as
-Triton kernels), so values differ from the reference ops only where a reduction order flips a rounding; the logits'
-fp32 column scale is applied inside the cross-entropy kernel. Under autograd the reference ops took three quarters of
-a Dory step's GPU time and kept their fp32 intermediates. On one B200, Dory1.0-4B at depth 2 on SFT data, 16k tokens
-per micro-batch, the command of [LoRA](#lora) with `--depth fixed:2 --lora-alpha 32`: 31.6k tokens/s (32.0% MFU, 108
-GB, no visit recomputed); full parameters (`--lr 2e-5`) 23.9k tokens/s (35.4% MFU, 147 GB, 7 visits recomputed);
-before these Functions 9.3k and 8.1k (9.4% and 12.0% MFU), with the same losses (within the run-to-run spread). GEMMs
-are now 61% of the LoRA step's GPU time, the nGPT kernels 24%, attention 10%. On Dory1.0-4B's weights the bf16
+gradient of it in one or two kernels (Triton kernels for the rope + q / k norms, the slerp residuals, the gated output
+norm and the MLP activation's backward, which writes both halves' gradients in place; the norms and the activation's
+forward compiled with Inductor's `emulate_precision_casts`), so values differ from the reference ops only where a
+reduction order flips a rounding; the logits' fp32 column scale is applied inside the cross-entropy kernel. Under
+autograd the reference ops took three quarters of a Dory step's GPU time and kept their fp32 intermediates. On one
+B200, Dory1.0-4B at depth 2 on SFT data, 16k tokens per micro-batch, the command of [LoRA](#lora) with `--depth
+fixed:2 --lora-alpha 32`: 33.5k tokens/s (33.9% MFU, 108 GB, no visit recomputed); full parameters (`--lr 2e-5`)
+25.9k tokens/s (38.2% MFU, 147 GB, 7 visits recomputed); with the slerp, gated norm and activation backward compiled
+30.9k and 23.1k, before these Functions 9.3k and 8.1k (9.4% and 12.0% MFU), with the same losses (within the
+run-to-run spread). GEMMs are now 67% of the LoRA step's GPU time, the nGPT kernels 18%, attention 10%. On Dory1.0-4B's weights the bf16
 training forward stays as close to the fp32 model as the reference ops do (40k labelled SFT tokens, mean KL 3.8e-4 /
 5.4e-4 at depths 2 / 4, against 3.6e-4 / 5.7e-4).
 

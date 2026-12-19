@@ -114,7 +114,8 @@ each chunk's logits (`_RowsCE`, compiled on CUDA), so the logits are neither kep
 routes the layers' elementwise reference ops through fused versions of the same formulas, on the module instances it
 trains (inference is untouched): compiled norms, rope and SiLU-and-mul (`train/fused.py`), and for Dory's nGPT ops
 (norms, slerp residuals, the gated output norm, the scaled MLP activation, rope + q/k norms) autograd Functions that
-keep only their inputs and compute each op's output and gradient in one or two kernels (`train/ngpt.py`; Dory's
+keep only their inputs and compute each op's output and gradient in one or two kernels (`train/ngpt.py`, Triton
+kernels in `kernels/ngpt_train.py` for all but the norms and the activation's forward; Dory's
 fp32 logit scale is applied inside the cross-entropy kernel, `_ScaledRowsCE`). Checked: on
 tiny models the training forward equals the engine's prefill (fp32), gradients equal autograd through independent
 unrolled references (Ouro, Nanbeige, IQuest) and HF transformers (Dory, also with the fused Functions on CUDA), and a
@@ -159,7 +160,8 @@ one reduce-scatter per unit and step at depth 3 with two micro-batches, paramete
 and ranks at depths 1 and 3 in the same step neither hang nor diverge.
 
 **Optimizer and checkpoints.** AdamW over fp32 (sharded) parameters (the fused implementation on CUDA, FSDP's
-sharded parameters included) with groups for learning-rate multipliers and no-decay patterns; a shared parameter
+sharded parameters included: `LocalAdamW` gives the update their local tensors, the same kernel without DTensor's
+host-side dispatch of it) with groups for learning-rate multipliers and no-decay patterns; a shared parameter
 is one parameter, so it has one optimizer state whose step count is
 the number of optimizer steps (#8800, tested across a save / resume). Resumable checkpoints are
 `torch.distributed.checkpoint` directories (sharded model and optimizer state, reshardable) plus
