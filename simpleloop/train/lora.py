@@ -292,19 +292,27 @@ def _as_grads(g: torch.Tensor, params: tuple, parts) -> list[torch.Tensor]:
 
 class _LoraLinear(torch.autograd.Function):
     """``x W^T (+ bias) + scale (x A^T) B^T`` over 2-D ``x``, A the groups' A concatenated [n_groups x rank, in] and B
-    their block matrix (``_block``), with the delta's add inside GEMMs: forward adds ``(x A^T) B^T`` into the base
-    product (``addmm_``, beta 1, alpha scale: one GEMM for every group's A, one for every B), backward adds the delta's
-    input gradient into the base's (``g W``, then ``+= scale (g B) A``) and takes each group's gradients from the
-    blocks. One rounding of the sum instead of three (the delta, its scale, the add); the zero blocks add exact zeros.
-    The fixed base's weight gradient is computed only when ``weight`` trains."""
+    their block matrix (``_block``), with the delta's add inside GEMMs: forward writes ``scale (x A^T) B^T`` (one GEMM
+    for every group's A, one for every B, alpha scale) and the base GEMM adds its product to it (``addmm_``, beta 1);
+    backward likewise writes the delta's input gradient ``scale (g B) A`` and adds ``g W`` to it, and takes each
+    group's gradients from the blocks; the zero blocks add exact zeros. The small GEMM writes the output and the large
+    one, compute-bound, reads it in its epilogue: the other order made the small GEMM read and write the whole output
+    again (B200, Ouro-1.4B LoRA: 1.5% of a step). On B200 both orders give the same bits (cuBLAS 13: no output of
+    Ouro-1.4B's shapes differed); a projection with a bias keeps the base product (and its bias) first. The fixed
+    base's weight gradient is computed only when ``weight`` trains."""
 
     @staticmethod
     def forward(ctx, x, weight, bias, scale, layout, *ab):
         n = len(ab) // 2
         a, b = _stacked(ab, n, layout)
         mid = F.linear(x, a)  # [T, n_groups x rank]
-        y = F.linear(x, weight, bias)
-        y.addmm_(mid, b.t(), alpha=scale)
+        if bias is None:  # (the delta first, then the base product added in its GEMM)
+            y = x.new_empty(x.shape[0], weight.shape[0])
+            torch.addmm(y, mid, b.t(), beta=0, alpha=scale, out=y)
+            y.addmm_(x, weight.t())
+        else:  # (a bias joins the base product first, as without LoRA)
+            y = F.linear(x, weight, bias)
+            y.addmm_(mid, b.t(), alpha=scale)
         ctx.save_for_backward(x, weight, a, b, mid)
         ctx.scale, ctx.layout, ctx.n = scale, layout, n
         ctx.params = ab  # (their grad_dtype, read in backward: _as_grads)
@@ -321,7 +329,7 @@ class _LoraLinear(torch.autograd.Function):
         # (scale as the GEMMs' alpha; beta 0 ignores the addmm's first operand, which only gives the output's shape)
         gm = torch.mm(gy, b) if need_x or need_a else None  # [T, n_groups x rank]: the delta's gradient at A x / scale
         if need_x:
-            dx = torch.mm(gy, weight).addmm_(gm, a, alpha=s)
+            dx = torch.addmm(x, gm, a, beta=0, alpha=s).addmm_(gy, weight)
         if need_a:
             da = _as_grads(torch.addmm(a, gm.t(), x, beta=0, alpha=s), ctx.params[:n], lambda g: list(g.split(r)))
         if need_b:
