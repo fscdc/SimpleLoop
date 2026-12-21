@@ -833,6 +833,63 @@ def test_prompts_behind_hits_ride_beside_more_decoding_requests(tiny):
             assert abs(float(logp[row, tok]) - q.output_logprobs[t]) < ATOL
 
 
+def ride_whose_decoding_requests_end(path, short: bool = False, **kw):
+    """A prompt rides in mixed steps in chunks of 2 tokens (``prefill_mixed_tokens``) while three requests decode; they
+    all end during the ride, their rows go to the prefix cache, and the decode rows have used up the slack an
+    optimistic admission left (``schedule_conservativeness`` 0). Nothing can carry the rest of the prompt: it is a
+    prefill forward (``Scheduler._run_decode_overlap``). ``short``: even after the prefix cache is evicted the pool
+    does not hold the rest (the first room check fails), so it goes on as a prompt being chunked. Returns the
+    requests (the three, then the prompt's) and the engine."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    engine = _engine(path, max_loops=3, max_total_tokens=50, prefill_mixed_step=True, prefill_mixed_tokens=2,
+                     chunked_prefill_size=64, schedule_conservativeness=0.0, **kw)
+    sch, r = engine.scheduler, engine.runner
+
+    def mk(i, prompt, n):
+        return Req(rid=str(i), origin_input_ids=prompt, num_loops=2, kv_policy=r.runtime.kv_policy,
+                   sampling_params=SamplingParams.from_dict(dict(max_new_tokens=n, temperature=0.0, ignore_eos=True,
+                                                                 return_logprob=True)))
+
+    dec = [mk(i, [1 + i, 2, 3, 4], 8) for i in range(3)]
+    for q in dec:
+        sch.add_request(q)
+    for _ in range(3):
+        sch.step()
+    new = mk(9, list(range(10, 30)), 4)
+    if short:  # (the room check of the rest of a prompt that nothing carries fails once)
+        ensure, failed = sch._ensure, []
+
+        def once_short(needs):
+            if not failed and sch._ride is None and sch.chunked_req is None and new.kv_committed_len and not (
+                    new.output_ids or any(q is new for q in sch.running)):
+                failed.append(needs)
+                return False
+            return ensure(needs)
+
+        sch._ensure = once_short
+    sch.add_request(new)
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert sch.num_mixed_steps > 0 and (not short or failed)
+    return dec + [new], engine
+
+
+@pytest.mark.parametrize("short", [False, True])
+def test_a_riding_prompt_whose_decoding_requests_end_gets_room_for_its_rest(tiny_varloop, short):
+    """``ride_whose_decoding_requests_end``: the rest of the prompt gets room before its prefill forward (it was
+    launched without, and the engine stopped: "admission already reserved the tokens"), or goes on in chunks; every
+    request gets all its tokens, the prompt's the same either way, and every row comes back."""
+    reqs, engine = ride_whose_decoding_requests_end(tiny_varloop, short)
+    assert [len(q.output_ids) for q in reqs] == [8, 8, 8, 4]
+    _no_leak(engine)
+    if short:
+        ref, _ = ride_whose_decoding_requests_end(tiny_varloop)
+        assert [(q.output_ids, q.output_logprobs) for q in reqs] == [(q.output_ids, q.output_logprobs) for q in ref]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("tokens", [None, 64])
 @pytest.mark.parametrize("precision", ["dequantized", "checkpoint"])

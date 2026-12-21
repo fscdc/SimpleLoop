@@ -1813,9 +1813,17 @@ class Scheduler:
                         return finished + self._run_decode()
                     # nothing can carry it (a request joined that the graphs do not cover;
                     # without CUDA graphs: the decoding requests ended with the step in
-                    # flight): the rest of the prompt as a prefill forward
-                    self._prefilled_last, self._ride = True, None
-                    return finished + self._run_prefill([new], [new.fill_len - new.kv_committed_len])
+                    # flight): the rest of the prompt as a prefill forward, room made for it
+                    # first (the decode rows may have used what an optimistic admission left;
+                    # the rows of requests that ended went to the prefix cache); where even
+                    # that is short, it goes on in chunks as a long prompt does
+                    self._ride = None
+                    rest = new.fill_len - new.kv_committed_len
+                    if not self._ensure(kv_needs(self.runner, [new], [rest], sparse=True)):
+                        self.chunked_req = new
+                        return finished
+                    self._prefilled_last = True
+                    return finished + self._run_prefill([new], [rest])
             nxt = None
             if fresh is not None and not reqs:
                 # the decoding requests ended with the step in flight: the chunk goes on in the
