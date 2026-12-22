@@ -1104,6 +1104,22 @@ def tiny64(tmp_path_factory):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_checkpoint_precision_in_float32_matches_cpu_reference(tiny_routed):
+    """``dtype="float32"`` on the experts' packed weights, on a model whose bf16 engine runs the TRT-LLM-gen GEMMs: those
+    read a row as pairs of bf16 values, so another dtype keeps the Triton kernels (it ran them, on garbage); float16,
+    which no fused kernel of this model takes, is refused."""
+    from conftest import full_logits
+
+    prompt = random_prompts(1, 20, 20, seed=4)[0]
+    ref = full_logits(_engine(tiny_routed, expert_precision="checkpoint"), prompt)
+    got = full_logits(_engine(tiny_routed, device="cuda", dtype="float32", expert_precision="checkpoint"), prompt)
+    a, b = torch.log_softmax(ref, -1), torch.log_softmax(got, -1)
+    assert float((a.argmax(-1) == b.argmax(-1)).float().mean()) >= 0.9 and float((a - b).abs().median()) < 0.05
+    with pytest.raises(ValueError, match="float16"):
+        _engine(tiny_routed, device="cuda", dtype="float16", expert_precision="checkpoint")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_checkpoint_precision_64_cuda_matches_cpu_reference(tiny64):
     """As test_checkpoint_precision_cuda_matches_cpu_reference, with expert shapes the Hopper 4-bit
     GEMMs take: on H200 the NVFP4 layers' experts are kept only as the 4-bit stream (the

@@ -1168,7 +1168,8 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
                 ew.atoms = scale_atoms(ew.scale)  # for the sorted prefill GEMMs
                 from simpleloop.kernels import trtllm_moe
 
-                if trtllm_moe.available(dev.index or 0) and trtllm_moe.supports(ew):
+                # (its kernels read a row's activations as pairs of bf16 values: another dtype runs on the Triton ones)
+                if dtype == torch.bfloat16 and trtllm_moe.available(dev.index or 0) and trtllm_moe.supports(ew):
                     trtllm_moe.prepare_experts(ew)
         else:
             dense = dequantize_experts(parts, device, dtype)
@@ -1214,6 +1215,10 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
     def prepare_fused(self) -> None:
         """Pack weights for the fused CUDA path (views, no extra memory, except the split
         router / message weights of ``refresh_derived``); after loading."""
+        weight = self.model.llm.embed.weight
+        if weight.dtype == torch.float16 and use_triton(weight):
+            raise ValueError("dtype='float16' is not supported on this model's fused kernels: use 'bfloat16' (the "
+                             "checkpoint's), or disable_fused_kernels=True")
         for layer in self.model.llm.layers:
             layer._fused = None
             layer.prepare_fused()
