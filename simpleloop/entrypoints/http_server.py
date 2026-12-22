@@ -236,6 +236,10 @@ class _Stream:
         return (buf[:len(buf) - hold] if hold else buf), None
 
 
+def _closing() -> ApiError:
+    return ApiError(503, "the server is shutting down", "server_error")
+
+
 class _Call:
     """One HTTP request: its streams, and its response in the making."""
 
@@ -247,6 +251,7 @@ class _Call:
         self.left = 0  # streams not finished for the client yet
         self.out: list[bytes] = []  # framed events not written yet (stream)
         self.waiter: asyncio.Future | None = None
+        self.started = False  # the response's status and headers are sent (stream)
         self.done = False
         self.cancelled = False
         self.error: ApiError | None = None
@@ -565,7 +570,7 @@ class Server:
         if self._watchdog is not None:
             self._watchdog.cancel()
         for st in list(self.streams.values()):
-            st.call.fail(ApiError(503, "the server is shutting down", "server_error"))
+            st.call.fail(_closing())
         await asyncio.get_running_loop().run_in_executor(None, self.engine.shutdown)
 
     async def _watch_engine(self) -> None:
@@ -809,10 +814,14 @@ class Server:
         self.engine.submit(call.open())
         watcher = asyncio.ensure_future(self._watch(receive, call))
         try:
-            if p.stream:
-                await self._stream(call, send)
-            else:
-                await self._unary(call, send)
+            respond = self._stream if p.stream else self._unary
+            try:
+                await respond(call, send)
+            except asyncio.CancelledError:
+                # (uvicorn cancels the handlers that still run when the graceful time is up, then tells the app to shut
+                # down: the client gets the end ``shutdown`` gives the others)
+                call.fail(_closing())
+                await respond(call, send)
         finally:
             watcher.cancel()
             call.cancel()  # a handler that ends early (an exception, a cancelled task) leaves nothing running
@@ -838,24 +847,26 @@ class Server:
         await self._send_json(send, call.result())
 
     async def _stream(self, call: _Call, send) -> None:
-        await send({"type": "http.response.start", "status": 200, "headers": _SSE_HEADERS})
         out = call.out
-        if call.p.kind == "chat":
-            out.insert(0, call.role_events())
+        if not call.started:  # (else: called again to end the stream, see ``_run``)
+            await send({"type": "http.response.start", "status": 200, "headers": _SSE_HEADERS})
+            call.started = True
+            if call.p.kind == "chat":
+                out.insert(0, call.role_events())
         while True:
             if not out and not call.done:
                 call.waiter = fut = self.loop.create_future()
                 await fut
             if call.cancelled:
                 return
-            data = b"".join(out)
-            out.clear()
+            n, data = len(out), b"".join(out)
             final = call.done
             if final:
                 if call.error is not None:
                     data += b"data: " + _dump(call.error.payload()) + b"\n\n"
                 data += _DONE
             await send({"type": "http.response.body", "body": data, "more_body": not final})
+            del out[:n]  # (once sent: a cancelled ``send``, waiting for a slow reader, has written nothing)
             if final:
                 return
 

@@ -851,6 +851,161 @@ def test_engine_loop_reports_requests_that_cannot_run():
     assert_no_leak(engine)
 
 
+def test_engine_loop_answers_a_request_the_pool_never_has_room_for():
+    """A request that nothing can make room for (``CannotSchedule``; here rows somebody else holds) is answered with an
+    error, and the loop serves the next one."""
+    engine = tiny_engine(max_total_tokens=96)
+    alloc = engine.runner.token_allocator
+    taken, got, seen = alloc.alloc(80), {}, threading.Event()
+
+    def sink(batch):
+        got.update({rid: finish for rid, _, _, finish in batch if finish is not None})
+        if len(got) == 2:
+            seen.set()
+
+    loop = EngineLoop(engine, sink).start()
+    assert loop.ready.wait(30)
+    loop.submit([GenerateRequest("blocked", list(range(1, 31)), {"max_new_tokens": 4}),
+                 GenerateRequest("ok", [1, 2, 3], {"max_new_tokens": 4, "ignore_eos": True})])
+    assert seen.wait(30) and loop.error is None, (got, loop.error)
+    loop.shutdown()
+    assert got["blocked"][0] == "error" and "cannot schedule" in got["blocked"][1]["message"]
+    assert got["ok"][0] == "length" and loop.stats()["errors"] == 1
+    alloc.free(taken)
+    assert_no_leak(engine)
+
+
+def test_an_engine_loop_after_a_failed_one_starts_afresh():
+    """A loop on an engine whose last loop died in the middle of a step: prompts that go on from the dead loop's requests
+    get their own tokens (its prefix cache may hold rows that no forward wrote), and a client that leaves ends only its
+    own request."""
+    greedy = lambda n: {"max_new_tokens": n, "temperature": 0.0, "ignore_eos": True}  # noqa: E731
+    engine = tiny_engine(max_running_requests=4, chunked_prefill_size=32)
+    prompts = random_prompts(5, 6, 12, seed=1)
+    full = [o["output_ids"] for o in engine.generate(input_ids=prompts, sampling_params=greedy(24))]
+    longer = [p + o[:20] for p, o in zip(prompts, full)]
+    want = [o["output_ids"] for o in tiny_engine(disable_radix_cache=True).generate(
+        input_ids=longer, sampling_params=greedy(6))]
+    engine.scheduler.tree_cache.clear()
+
+    def serve(prompts, n, leaves=None):
+        got, ends, ended = {i: [] for i in range(len(prompts))}, {}, threading.Event()
+
+        def sink(batch):
+            for rid, ids, _, finish in batch:
+                got[int(rid)] += ids
+                if finish is not None:
+                    ends[int(rid)] = finish[0]
+                if leaves is not None and int(rid) == 0 and ids:
+                    loop.abort([str(leaves)])
+            if len(ends) == len(prompts):
+                ended.set()
+
+        loop = EngineLoop(engine, sink).start()
+        loop.submit([GenerateRequest(str(i), p, greedy(n)) for i, p in enumerate(prompts)])
+        assert ended.wait(60), ends
+        loop.shutdown()
+        return [got[i] for i in range(len(prompts))], ends, loop
+
+    for k in (3, 9, 14):
+        forward, left = engine.runner.forward, [k]
+
+        def failing(*args, **kw):
+            left[0] -= 1
+            if left[0] == 0:
+                raise RuntimeError("out of memory")
+            return forward(*args, **kw)
+
+        engine.runner.forward = failing
+        _, ends, loop = serve(prompts, 24)
+        engine.runner.forward = forward
+        assert "error" in ends.values() and isinstance(loop.error, RuntimeError)
+        outs, ends, loop = serve(longer, 6)
+        assert outs == want and set(ends.values()) == {"length"} and loop.error is None, k
+        long = random_prompts(1, 200, 201, seed=5)
+        _, ends, loop = serve([*prompts[:3], *long], 24, leaves=3)
+        assert [ends[i] for i in range(3)] == ["length"] * 3 and loop.error is None, ends
+        assert_no_leak(engine)
+
+
+def test_a_loop_that_dies_between_steps_leaves_no_request_behind():
+    """The sink raises (its event loop has closed): the scheduler is whole then, and still held the loop's requests, which
+    ran on beside the next loop's; the dead loop's arrival hook stayed too."""
+    engine = tiny_engine(max_running_requests=2)
+    prompts = random_prompts(4, 6, 12, seed=2)
+
+    def closed(batch):
+        raise RuntimeError("the event loop is closed")
+
+    loop = EngineLoop(engine, closed).start()
+    loop.submit([GenerateRequest(str(i), p, {"max_new_tokens": 200, "ignore_eos": True}) for i, p in enumerate(prompts)])
+    loop._thread.join(30)
+    assert isinstance(loop.error, RuntimeError) and not engine.scheduler.has_work() and engine.scheduler.arrival_hook is None
+    assert_no_leak(engine)
+
+
+def test_the_free_rows_gauge_follows_the_last_step():
+    """Requests that end on a stop token leave a step in flight whose tokens are dropped: it hands over nothing, and its
+    rows are free (or cached) once it is read back."""
+    engine = tiny_engine(max_total_tokens=512)
+    prompts = random_prompts(3, 6, 12, seed=2)
+    outs = engine.generate(input_ids=prompts, sampling_params={"max_new_tokens": 12, "temperature": 0.0, "ignore_eos": True})
+    ended = threading.Event()
+    for i, (p, o) in enumerate(zip(prompts, outs)):
+        ended.clear()
+        loop = EngineLoop(engine, lambda batch: any(x[3] is not None for x in batch) and ended.set()).start()
+        loop.submit([GenerateRequest(str(i), p, {"max_new_tokens": 12, "temperature": 0.0, "stop_token_ids": [o["output_ids"][3 + i]]})])
+        assert ended.wait(30)
+        loop.shutdown()
+        assert loop.stats()["kv_free_tokens"] == engine.runner.token_allocator.available_size()
+
+
+@pytest.mark.parametrize("slow_reader", ["", "stops", "resumes"])
+def test_a_shutdown_past_the_graceful_time_ends_streams_properly(slow_reader):
+    """uvicorn cancels the handlers that still run when the graceful time is up, and only then tells the app to shut down:
+    an open stream still ends with an ``error`` event and ``[DONE]``, every event before it whole and sent once (also those
+    that waited for a slow reader), and a unary request gets its 503."""
+    class Reader(Conn):
+        """A client whose connection takes no more once ``slow`` is set: uvicorn's ``send`` waits before it writes."""
+        slow, stalled = False, None
+
+        async def _send(self, msg):
+            if self.slow:
+                self.slow = False
+                self.stalled.set()
+                await asyncio.sleep(0.05 if slow_reader == "resumes" else 60)  # (more steps' events come meanwhile)
+            await super()._send(msg)
+
+    async def test(app, engine, tok):
+        body = {"prompt": "abc", "max_tokens": 450, "ignore_eos": True}
+        stream = await Reader(app, "POST", "/generate", {"input_ids": [5, 6, 7], "stream": True, "sampling_params": {
+            "max_new_tokens": 450, "ignore_eos": True, "temperature": 0}}).start()
+        unary = Conn(app, "POST", "/v1/completions", body)
+        events = stream.events()
+        first = [await anext(events) for _ in range(3)]
+        if slow_reader:
+            stream.stalled, stream.slow = asyncio.Event(), True
+            await stream.stalled.wait()
+            await asyncio.sleep(0.1)
+        stream.task.cancel()
+        unary.task.cancel()
+        rest = [e async for e in events]
+        await stream.task
+        assert rest[-1] == "[DONE]" and rest[-2]["error"]["message"] == "the server is shutting down"
+        ids = [t for e in first + rest[:-2] for t in e["output_ids"]]
+        want = engine_tokens(engine, len(ids))
+        assert ids == want
+        await unary.start()
+        assert unary.status == 503 and "shutting down" in json.loads(await unary.body())["error"]["message"]
+        await unary.task
+
+    def engine_tokens(engine, n):
+        return tiny_engine().generate(input_ids=[5, 6, 7], sampling_params={
+            "max_new_tokens": n, "ignore_eos": True, "temperature": 0.0})["output_ids"]
+
+    serve_tiny(test)
+
+
 def _tiny_checkpoint(tmp_path) -> ServerArgs:
     """A directory a fresh process can build the tiny engine from (random weights)."""
     import os
