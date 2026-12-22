@@ -2486,3 +2486,47 @@ def test_a_longer_engine_keeps_the_rope_tables_of_the_graphs_before_it(monkeypat
     del junk
     assert [o["output_ids"] for o in again] == [o["output_ids"] for o in first]
     assert [o["meta_info"]["output_token_logprobs"] for o in again] == [o["meta_info"]["output_token_logprobs"] for o in first]
+
+
+_THREAD_CAPTURE = r"""
+import threading
+import torch
+from simpleloop.model_executor.cuda_graph_runner import CudaGraphRunner
+
+a = torch.randn(64, 64, device="cuda")
+ref = a @ a  # (cuBLAS on the main thread only)
+out, err = {}, []
+
+
+def capture():
+    try:
+        graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+        with CudaGraphRunner._capturing(graph, None, stream):
+            out["c"] = a @ a
+        graph.replay()
+        torch.cuda.synchronize()
+    except BaseException as e:  # noqa: BLE001
+        err.append(repr(e))
+
+
+t = threading.Thread(target=capture)
+t.start()
+t.join()
+assert not err, err
+assert torch.equal(out["c"], ref)
+print("ok")
+"""
+
+
+def test_a_thread_that_never_ran_cublas_captures_a_graph():
+    """cuBLAS handles are per thread, and creating one fails while a stream captures: a graph captured without warm-up
+    on a thread that has not run cuBLAS (an ``EngineLoop`` given an ``Engine`` built on another thread, at its first
+    prefill graph captured on first use) failed with CUBLAS_STATUS_NOT_INITIALIZED. ``CudaGraphRunner._capturing``
+    makes the thread's handle first. In a fresh process (a thread that ends hands its handles to later ones)."""
+    import os
+    import subprocess
+    import sys
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    res = subprocess.run([sys.executable, "-c", _THREAD_CAPTURE], capture_output=True, text=True, timeout=300, cwd=root)
+    assert res.returncode == 0 and res.stdout.strip().endswith("ok"), res.stderr[-3000:]

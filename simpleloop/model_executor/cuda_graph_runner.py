@@ -319,6 +319,10 @@ class CudaGraphRunner:
 
     @staticmethod
     def _capturing(graph, pool, stream):
+        # A thread's first cuBLAS call on a device creates its handle, which fails while a stream captures
+        # (CUBLAS_STATUS_NOT_INITIALIZED): a graph captured without warm-up runs (on first use) on a thread that has
+        # not run cuBLAS yet, an EngineLoop's given an Engine built on another thread, needs it made first.
+        torch.cuda.current_blas_handle()
         if isinstance(graph, torch.cuda.CUDAGraph):
             return torch.cuda.graph(graph, pool=pool, stream=stream)
         return graph.capturing(pool, stream)
