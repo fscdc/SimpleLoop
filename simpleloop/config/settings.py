@@ -374,7 +374,7 @@ def split_loops_blocker(runner, args) -> str | None:
         return "one loop: no boundary to cut at"
     if getattr(getattr(runner, "model", None), "image_spec", None) is not None:
         return "a model that takes images"
-    if getattr(runner, "prefill_side_stream", False):
+    if getattr(runner, "prefill_side_stream", False) and side_stream_blocker(runner, args) is None:
         return "the side stream takes fresh prompts"
     return None
 

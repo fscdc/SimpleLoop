@@ -540,6 +540,23 @@ def test_router_balance_loss_in_the_trainer(tmp_path):
         LoopTrainer(TrainConfig(out_dir=str(tmp_path / "x"), **{**common, "model_path": dense_out}))
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_a_sparse_moe_on_its_reference_ops_runs_without_graphs(tmp_path):
+    """``disable_fused_kernels``: the reference loop over the experts syncs the host, which no CUDA graph can capture
+    (the engine died at its first capture)."""
+    from simpleloop.kernels import set_fused_kernels
+
+    path = _dense(tmp_path, "qwen3_moe")[-1]
+    try:
+        engine = Engine(ServerArgs(model_path=str(path), skip_tokenizer_init=True, device="cuda", dtype="bfloat16",
+                                   max_total_tokens=4096, max_running_requests=8, disable_fused_kernels=True))
+        assert engine.runner.graph_runner is None
+        out = engine.generate(input_ids=[3, 4, 5, 6], sampling_params={"max_new_tokens": 4, "temperature": 0.0})
+        assert len(out["output_ids"]) == 4
+    finally:
+        set_fused_kernels(True)
+
+
 def test_moe_blocks_refuse_expert_lora(tmp_path):
     cfg, _, _, dense = _dense(tmp_path, "qwen3_moe")
     with pytest.raises(ValueError, match="sparse-MoE"):

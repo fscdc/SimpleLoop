@@ -15,6 +15,7 @@ import multiprocessing
 import os
 import sys
 import tempfile
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -193,6 +194,55 @@ def test_gemm_choices_are_kept_and_reused_by_the_next_start(fake_gemm):
     # another shape is timed (and, outside a start-up, saved at once)
     gemm._choose(torch.randn(5, 16), w, 0)
     assert fake_gemm.timed[-1] == (5, 32, 16) and "5,32,16" in json.load(open(gemm._file(0).path))["records"]
+
+
+def test_a_timing_that_runs_out_of_memory_does_not_end_the_engine(fake_gemm):
+    """Beside a full KV pool a timing may find no memory (its captures cannot take back what earlier ones left cached):
+    it is done again with the cached memory released, and if that fails too the shape runs cuBLAS, unrecorded."""
+    x, w, tune, fails = torch.randn(3, 16), torch.randn(32, 16), gemm._tune, []
+
+    def short(n):
+        def run(*args):
+            assert all(copies() is None for copies in fails), "the failed timing's tensors are still held"
+            copies = torch.zeros(4)
+            fails.append(weakref.ref(copies))
+            if len(fails) <= n:
+                raise torch.cuda.OutOfMemoryError("no memory")
+            return tune(*args)
+        return run
+
+    fake_gemm.monkeypatch.setattr(gemm, "_tune", short(1))
+    assert gemm._choose(x, w, 0) == ("fake", None) and len(fails) == 2
+    fails.clear()
+    fake_gemm.monkeypatch.setattr(gemm, "_tune", short(2))
+    assert gemm._choose(torch.randn(5, 16), w, 0) == ("cublas", None) and len(fails) == 2
+    assert set(json.load(open(gemm._file(0).path))["records"]) == {"3,32,16"} and gemm.STATS["timed"] == 1
+
+
+def test_a_candidate_that_runs_out_of_memory_is_not_recorded_as_failed(monkeypatch):
+    """``_tune``: no memory for a candidate's timing says nothing of the kernel; the caller starts over (``_choose``)."""
+    monkeypatch.setattr(gemm, "_candidates", lambda index: ("fake",))
+    monkeypatch.setattr(gemm, "_lt", lambda index: False)
+
+    def run(backend, x, w):
+        raise error("no")
+
+    monkeypatch.setattr(gemm, "_run", run)
+    monkeypatch.setattr(gemm, "_graph_us", lambda fn, *a, **k: 5.0)
+    times, error = {}, RuntimeError
+    assert gemm._tune(torch.randn(3, 8), torch.randn(16, 8), times) == "cublas" and times["fake"] == "failed"
+    error = torch.cuda.OutOfMemoryError
+    with pytest.raises(torch.cuda.OutOfMemoryError):
+        gemm._tune(torch.randn(3, 8), torch.randn(16, 8), {})
+
+
+def test_warm_up_runs_before_a_capture():
+    """``CudaGraphRunner.warmups_for``: none where a graph of the size ran every kernel of this one."""
+    from simpleloop.model_executor.cuda_graph_runner import CudaGraphRunner
+
+    rule = CudaGraphRunner.warmups_for
+    assert [rule(3, c) for c in ([], [1], [2], [1, 2], [4])] == [2, 2, 0, 0, 0]
+    assert [rule(1, c) for c in ([], [1], [3])] == [2, 0, 0]
 
 
 VALIDATORS = (("PT_VERSION", "2.15.0"), ("CUBLASLT_VERSION", "130401"), ("CUDA_DEVICE", "10.0:NVIDIA B200"))
@@ -548,6 +598,9 @@ def test_split_loops_rule(gpu):
         assert ms.resolve_split_loops(r, r.args) is asked and r.settings["prefill_split_loops"].source == "argument"
     r = runner(state=True)
     assert ms.resolve_split_loops(r, r.args) is False and "state slots" in r.settings["prefill_split_loops"].reason
+    r = runner(tp=False, state=True, prefill_split_loops=True)  # (the side stream is on by rule, and never used: state slots)
+    r.prefill_side_stream = True
+    assert ms.resolve_split_loops(r, r.args) is True
     blockers = [(dict(disable_cuda_graph=True), "no CUDA graphs"), (dict(disable_prefill_graph=True), "no prefill graphs"),
                 (dict(speculative_algorithm="lflash"), "speculative decoding"),
                 (dict(disable_overlap_schedule=True), "no overlap scheduling"),
