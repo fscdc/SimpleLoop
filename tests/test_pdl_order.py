@@ -4,7 +4,7 @@ it did not write, or released before it let the kernel start (``triton_ops.relea
 A kernel launched with PDL can start as soon as the launch before it has let it, or has ended: before the end of that launch
 is ordered with its own loads. What it loads before its wait may then be stale, also behind a kernel without PDL of its own
 (B200, a second stream loading the memory: 0.2-1.5% of the launches behind a small writer; an idle GPU hides it). Older
-writes are safe: the launch in between has waited for them (``inkling_triton.active_rows``). The loads before the wait are the
+writes are safe: the launch in between has waited for them. The loads before the wait are the
 ``PRE`` / ``STACK`` / ``RPRE`` / ``XPRE`` variants' (``triton_ops.preload``), the CuTe norm's residual and the TRT-LLM-gen
 expert GEMM's tile metadata, so what matters is which launch comes right before each of them: here the launches of the
 engines' graph captures and of eager forwards are recorded, and checked. Not seen: what other C++ kernels load early."""
@@ -30,23 +30,18 @@ prewait_gpu = pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get
 # "": always). A prefetch into L2 changes no value and is not listed
 CONV = "Pos Ext Loc W Slots S"
 PRELOADS = {
-    "_attn_res_row_kernel": {"": "Active", "PRE": "Qry", "PRE WW": "NormW", "STACK": "Blk"},
-    "_gate_combine_row_kernel": {"": "Active", "PRE": "NormW Hx Msg"},
-    "_conv_res_kernel": {"": "Active", "PRE": CONV, "RPRE": "Res"},
-    "_conv_res_tile_kernel": {"": "Active", "PRE": CONV, "RPRE": "Res"},
-    "_attn_prologue_kernel": {"": "Active", "PRE": "Pos QScale RScale Ext Wk Wv Sk Sv Slots Loc KvLoc"},
+    "_attn_res_row_kernel": {"PRE": "Qry", "PRE WW": "NormW", "STACK": "Blk"},
+    "_gate_combine_row_kernel": {"PRE": "NormW Hx Msg"},
+    "_conv_res_kernel": {"PRE": CONV, "RPRE": "Res"},
+    "_conv_res_tile_kernel": {"PRE": CONV, "RPRE": "Res"},
+    "_attn_prologue_kernel": {"PRE": "Pos QScale RScale Ext Wk Wv Sk Sv Slots Loc KvLoc"},
     "_kv_conv_pre": {},  # (``_attn_prologue_kernel``'s)
-    "_rel_attn_decode_kernel": {"": "Active KvIndptr", "PF": "KvPos0 QPos0 KvIdx Sinks", "PW": "KvPos0 QPos0 KvIdx Sinks"},
-    "_rel_attn_combine_kernel": {"": "Active"},
+    "_rel_attn_decode_kernel": {"": "KvIndptr", "PF": "KvPos0 QPos0 KvIdx Sinks", "PW": "KvPos0 QPos0 KvIdx Sinks"},
     "_msg_up_kernel": {"PRE": "Up"},
     "_msg_down_kernel": {},  # (prefetches)
-    "_route_place_kernel": {"": "Active WR", "HAS_BIAS": "Bias", "XPRE": "Xw"},
-    "_route_count_kernel": {"": "Active"},
-    "_router_topk_kernel": {"": "Active"},
-    "_topk_quant_kernel": {"": "Active"},
+    "_route_place_kernel": {"": "WR", "HAS_BIAS": "Bias", "XPRE": "Xw"},
     "_router_gemv_kernel": {"PRE": "RW"},
     "_swiglu_nvfp4_rows_kernel": {"PRE": "WR"},
-    "_gemm_split3_kernel": {"": "Active"},
     # the dense models'
     "_rope_qk_store_kernel": {"PRE": "LOC POS CS", "PRE Q_NORM": "SQ"},
     "_rope_qk_store_heads_kernel": {"": "LOC POS CS"},
@@ -58,11 +53,10 @@ PRELOADS = {
 RELEASED = {"_route_place_kernel": "Tiles"}
 # kernel -> pointers it only reads (a launch right behind it may load them before its wait)
 READS = {
-    "_attn_res_row_kernel": "Blk Par Qry NormW Active",
-    "_attn_prologue_kernel": "Yq Yk Yv Active",
-    "_rel_attn_decode_kernel": "Active",
+    "_attn_res_row_kernel": "Blk Par Qry NormW",
+    "_attn_prologue_kernel": "Yq Yk Yv",
     "_router_gemv_kernel": "X RW",
-    "_gemm_split3_kernel": "A W Active",
+    "_gemm_split3_kernel": "A W",
     "_swiglu_nvfp4_rows_kernel": "GU Dst2Src Gam Tiles WA WR",
     "_swiglu_quant_kernel": "GU Dst2Src Gam Tiles WA WR",
     "_rope_qk_store_kernel": "LOC POS CS SQ",

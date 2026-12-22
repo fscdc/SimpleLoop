@@ -1182,8 +1182,12 @@ def test_cuda_two_engines_of_one_gpu_serve_at_once(tiny_routed):
     of nothing (an illegal memory access)."""
     from test_engine import _two_at_once
 
-    kw = dict(device="cuda", dtype="bfloat16", expert_precision="checkpoint", disable_radix_cache=True)
-    got, want = _two_at_once(_engine(tiny_routed, **kw), _engine(tiny_routed, **kw))
+    kw = dict(device="cuda", dtype="bfloat16", expert_precision="checkpoint", disable_radix_cache=True, max_loops=5,
+              max_total_tokens=30000, max_context_len=2048)
+    # (enough launches that the two threads' interleave: mixed depths and lengths, several calls)
+    sp = [{"max_new_tokens": 8 + 7 * i % 33, "temperature": 0.0, "ignore_eos": True, "num_loops": 1 + i % 5} for i in range(24)]
+    got, want = _two_at_once(_engine(tiny_routed, **kw), _engine(tiny_routed, **kw), random_prompts(24, 3, 200, seed=8), sp,
+                             rounds=12)
     assert got == want
 
 

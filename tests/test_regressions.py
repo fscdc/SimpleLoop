@@ -1,0 +1,308 @@
+"""One test per error found after 0.0.1 that a user could meet, by what the user sees: outputs, exceptions, memory (no
+internals, so that a rewrite of the code behind them keeps the tests). The errors whose test needs no more than that and
+lives with its subject: calls from several threads, engines that share a GPU, interrupted calls (``test_engine.py``); a
+server's shutdown and a dying loop (``test_http_server.py``); GEMMs timed while serving, cuBLAS on another thread
+(``test_cuda.py``, ``test_layer_split.py``); the dtypes of Inkling's kernels (``test_inkling.py``); Qwen3-MoE without
+fused kernels (``test_retrofit_arch.py``); what a kernel may load before its wait (``test_pdl_order.py``)."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import subprocess
+import sys
+import threading
+
+import pytest
+import torch
+
+from conftest import CONFIGS, interrupts, random_prompts, strong_engine
+
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+BF16 = dict(device="cuda", dtype="bfloat16")
+
+
+def greedy(n, **kw):
+    return {"max_new_tokens": n, "temperature": 0.0, "ignore_eos": True, **kw}
+
+
+def tokens(outs):
+    return [o["output_ids"] for o in outs]
+
+
+def agreement(got, want) -> float:
+    """The share of the outputs' tokens that are equal up to each output's first difference."""
+    same = sum(next((i for i, (a, b) in enumerate(zip(x, y)) if a != b), len(y)) for x, y in zip(got, want))
+    return same / sum(map(len, want))
+
+
+@pytest.mark.parametrize("kw", [{}, dict(disable_overlap_schedule=True), dict(page_size=4), dict(chunked_prefill_size=16)],
+                         ids=["overlap", "serial", "pages", "chunks"])
+def test_an_error_inside_a_step_does_not_reach_later_calls(kw):
+    """A forward that raises (out of memory) ends its call and nothing else: the engine lost the KV rows of that call, and
+    kept prompts in the prefix cache whose rows no forward had written, so later calls ran out of memory or continued
+    from garbage."""
+    prompts = random_prompts(5, 8, 20, seed=1)
+    ref = strong_engine("ouro", disable_radix_cache=True)
+    longer = [p + o[:6] for p, o in zip(prompts, tokens(ref.generate(input_ids=prompts, sampling_params=greedy(12))))]
+    want = tokens(ref.generate(input_ids=longer, sampling_params=greedy(8)))
+    engine = strong_engine("ouro", max_running_requests=4, max_total_tokens=256, **kw)
+    forward = engine.runner.forward
+    for k in range(1, 15):  # (the call's k-th forward: prefills, chunks, decode steps)
+        left = [k]
+
+        def failing(*args, **kwargs):
+            left[0] -= 1
+            if left[0] == 0:
+                raise RuntimeError("out of memory")
+            return forward(*args, **kwargs)
+
+        engine.runner.forward = failing
+        try:
+            with pytest.raises(RuntimeError, match="out of memory"):
+                engine.generate(input_ids=prompts, sampling_params=greedy(12))
+        finally:
+            engine.runner.forward = forward
+        assert tokens(engine.generate(input_ids=longer, sampling_params=greedy(8))) == want, k
+
+
+@pytest.mark.parametrize("stop_at", [0, 1, 4])
+def test_a_prompt_goes_on_from_a_request_that_stopped_early(stop_at):
+    """A stop token ends a request while later steps hold rows for it: a chat's next turn, which goes on from its prompt and
+    output in the prefix cache, gets its own tokens."""
+    prompts = random_prompts(6, 8, 20, seed=2)
+    ref = strong_engine("ouro", disable_radix_cache=True)
+    outs = tokens(ref.generate(input_ids=prompts, sampling_params=greedy(12)))
+    longer = [p + o[: o.index(o[stop_at]) + 1] + [5, 7, 9] for p, o in zip(prompts, outs)]
+    want = tokens(ref.generate(input_ids=longer, sampling_params=greedy(8)))
+    engine = strong_engine("ouro", max_running_requests=4)
+    got = engine.generate(input_ids=prompts, sampling_params=[greedy(12, stop_token_ids=[o[stop_at]]) for o in outs])
+    assert all(o["meta_info"]["finish_reason"] == "stop" for o in got)
+    got = engine.generate(input_ids=longer, sampling_params=greedy(8))
+    assert all(o["meta_info"]["cached_tokens"] for o in got) and tokens(got) == want
+
+
+def test_eager_forwards_of_an_engine_with_graphs_time_no_gemm(monkeypatch, tmp_path):
+    """Every GEMM of every eager forward of such an engine (prefills, prompts behind a cached prefix, prompts whose depth is
+    chosen on the way, decode steps past the graphs) runs where new shapes are not timed: timed while requests wait and
+    beside a full KV pool, they stalled the server and ran out of memory (Dory behind cached prefixes, TML with 512
+    requests of mixed depths)."""
+    from simpleloop.kernels import gemm
+    from simpleloop.model_executor.model_runner import ModelRunner
+    from test_depth_auto import auto_engine
+
+    engine, auto = strong_engine("dory", max_running_requests=8), auto_engine("dory", tmp_path)
+    # (this machine has no graphs: the engines take themselves for ones that have)
+    monkeypatch.setattr(ModelRunner, "_times_at_start_up_only", lambda self, graphs: True)
+    monkeypatch.setattr(gemm, "_BASE_ONLY", False)  # (set for good by a multi-device engine of an earlier test)
+    linear, timed = torch.nn.functional.linear, []
+
+    def recorded(*args, **kw):
+        timed.append(gemm._THREAD.pinning == 0)
+        return linear(*args, **kw)
+
+    monkeypatch.setattr(torch.nn.functional, "linear", recorded)
+    prompts = random_prompts(5, 8, 20, seed=3)
+    depths = [1 + i % engine.runner.max_loops for i in range(5)]
+    engine.generate(input_ids=prompts, sampling_params=[greedy(6, num_loops=d) for d in depths])
+    engine.generate(input_ids=[p + [7, 8] for p in prompts], sampling_params=[greedy(3, num_loops=d) for d in depths])
+    fixed = len(timed)
+    auto.generate(input_ids=prompts, sampling_params=greedy(3, num_loops="auto"))
+    assert fixed > 100 and len(timed) > fixed + 50 and not any(timed)
+
+
+@cuda
+def test_cuda_deeper_requests_of_an_engine_of_default_depth_one(tiny_varloop):
+    """``num_loops=1`` with ``max_loops`` above it: the requests that ask for more loops get the tokens they get from an
+    engine whose default is deeper (every other forward of theirs read a buffer that nothing had written)."""
+    from test_inkling import _engine
+
+    prompts, kw = random_prompts(12, 6, 40, seed=4), dict(**BF16, max_loops=3, max_context_len=512, disable_radix_cache=True)
+    params = [greedy(10, num_loops=1 + i % 3) for i in range(12)]
+    want = tokens(_engine(tiny_varloop, num_loops=3, **kw).generate(input_ids=prompts, sampling_params=params))
+    got = tokens(_engine(tiny_varloop, num_loops=1, **kw).generate(input_ids=prompts, sampling_params=params))
+    assert agreement(got, want) >= 0.9, (got, want)
+
+
+@cuda
+def test_cuda_a_moe_call_interrupted_between_its_launches(tiny_routed):
+    """A Ctrl-C between the launches of a MoE layer: the kernels count in scratch that each call leaves zeroed for the next,
+    and a count left half-way sent the next call's expert GEMMs to addresses of nothing."""
+    from test_inkling import _engine
+
+    engine = _engine(tiny_routed, **BF16, expert_precision="checkpoint", disable_radix_cache=True, disable_cuda_graph=True)
+    prompts, params = random_prompts(4, 6, 40, seed=5), greedy(6)
+    want = tokens(engine.generate(input_ids=prompts, sampling_params=params))
+    places = set()
+    for k in range(24):
+        with interrupts(300 + 211 * k) as hit:
+            try:
+                engine.generate(input_ids=prompts, sampling_params=params)
+            except KeyboardInterrupt:
+                pass
+        places.update(hit)
+        assert tokens(engine.generate(input_ids=prompts, sampling_params=params)) == want, hit
+    assert any(p.startswith("kernels/") for p in places), places
+
+
+@cuda
+def test_cuda_a_request_that_stops_at_the_token_of_its_prefill_on_the_side_stream():
+    """Such a request is in the decode steps behind its prefill by the time its first token is read, which take rows for it
+    (two of them, where the decode step in flight ends before the prefill: made so here): the prefix cache kept those with
+    its tokens, one row too many, and the next prompt that went on from it failed."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    cfg = CONFIGS["nanbeige"](hidden_size=256, head_dim=64, num_attention_heads=8, num_key_value_heads=2)
+    kw = dict(**BF16, attention_backend="flashinfer")
+    prompts, plain = random_prompts(24, 20, 90, seed=6), strong_engine("nanbeige", cfg, **kw, disable_radix_cache=True)
+    first = [o[0] for o in tokens(plain.generate(input_ids=prompts, sampling_params=greedy(1)))]
+    engine = strong_engine("nanbeige", cfg, **kw, prefill_side_stream=True, max_running_requests=6)
+    sch, r = engine.scheduler, engine.runner
+    poll = sch._poll_side  # (the prefill of a request that joined a step has not ended when the scheduler looks)
+    sch._poll_side = lambda: ([], 0) if sch._side_prefills and sch._side_prefills[0].joined else poll()
+    sch._decode_first = lambda step: True
+
+    def request(i, sp):
+        return Req(rid=str(i), origin_input_ids=list(prompts[i]), num_loops=r.default_loops, kv_policy=r.runtime.kv_policy,
+                   sampling_params=SamplingParams.from_dict(sp))
+
+    reqs = [request(i, greedy(120)) for i in range(2)]
+    reqs += [request(i, greedy(20, stop_token_ids=[first[i]])) for i in range(2, 24)]
+    for q in reqs:  # (one arrival per step, beside two that decode)
+        sch.add_request(q)
+        sch.step()
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    stopped = [i for i, q in enumerate(reqs) if len(q.output_ids) == 1]
+    assert sch.num_side_joins > 0 and len(stopped) >= 10
+    assert all(len(node.key) == len(node.value) for node in sch.tree_cache._iter_nodes())  # (a row per token)
+    longer = [prompts[i] + [first[i], 5, 7, 9] for i in stopped]
+    outs = engine.generate(input_ids=longer, sampling_params=greedy(8))
+    assert all(o["meta_info"]["cached_tokens"] >= len(p) - 5 for o, p in zip(outs, longer))
+    assert agreement(tokens(outs), tokens(plain.generate(input_ids=longer, sampling_params=greedy(8)))) >= 0.85
+    cached = sch.tree_cache.total_size()
+    assert r.token_allocator.available_size() + cached == r.max_total_tokens
+
+
+@cuda
+def test_cuda_split_prefill_graphs_of_a_model_with_state_slots(tiny_varloop):
+    """``prefill_split_loops=True`` on Inkling where the side stream is on by the GPU's rule (B200): the model never uses that
+    stream, so the option gives what it says (it was refused, or gave no split graph)."""
+    from test_inkling import _engine
+
+    engine = _engine(tiny_varloop, **BF16, max_loops=3, max_context_len=1024, chunked_prefill_size=1024, prefill_split_loops=True)
+    assert engine.settings["prefill_split_loops"].value and engine.runner.graph_runner.split_graphs
+    prompts, plain = random_prompts(1, 600, 600, seed=8), _engine(tiny_varloop, **BF16, max_loops=3, max_context_len=1024,
+                                                                  chunked_prefill_size=1024)
+    got, want = (tokens(e.generate(input_ids=prompts, sampling_params=greedy(8))) for e in (engine, plain))
+    assert got == want
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_cuda_an_engine_stays_on_the_gpu_that_was_current_when_it_was_built():
+    """``device="cuda"`` names no index: the engine is on the GPU its caller had current then, also when another thread, whose
+    current GPU is the first, serves it, and when a recovery clears the kernels' scratch."""
+    from simpleloop.entrypoints.engine_loop import EngineLoop, GenerateRequest
+
+    cfg = CONFIGS["ouro"](hidden_size=256, head_dim=64, num_attention_heads=4, num_key_value_heads=2)
+    prompt, before = random_prompts(1, 12, 12, seed=9)[0], torch.cuda.current_device()
+    torch.cuda.set_device(1)
+    try:
+        engine = strong_engine("ouro", cfg, **BF16)
+        want = engine.generate(input_ids=prompt, sampling_params=greedy(8))["output_ids"]
+    finally:
+        torch.cuda.set_device(before)
+    assert str(engine.runner.device) == "cuda:1" and {str(p.device) for p in engine.runner.model.parameters()} == {"cuda:1"}
+    got, ended = [], threading.Event()
+
+    def sink(batch):
+        for _, ids, _, finish in batch:
+            got.extend(ids)
+            if finish is not None:
+                ended.set()
+
+    loop = EngineLoop(engine, sink).start()
+    loop.submit([GenerateRequest("r", prompt, greedy(8))])
+    assert ended.wait(60) and got == want
+    loop.shutdown()
+    with interrupts(1500), contextlib.suppress(KeyboardInterrupt):
+        engine.generate(input_ids=prompt, sampling_params=greedy(8))
+    assert engine.generate(input_ids=prompt, sampling_params=greedy(8))["output_ids"] == want
+
+
+REBUILD = """
+import inspect, sys
+from simpleloop import Engine
+from simpleloop.kernels import trtllm_moe
+
+def make():
+    return Engine(model_path=sys.argv[1], device="cuda:0", skip_tokenizer_init=True, max_loops=5, max_running_requests=4,
+                  max_total_tokens=8192)
+
+lines, first = inspect.getsourcelines(trtllm_moe.route)
+stop = next(first + i for i, line in enumerate(lines) if "_bmm_offsets_kernel[" in line)
+
+def trace(frame, event, arg):
+    if frame.f_code is trtllm_moe.route.__code__ and event == "line" and frame.f_lineno == stop:
+        raise KeyboardInterrupt
+    return trace
+
+sys.settrace(trace)
+try:
+    make()
+except KeyboardInterrupt:
+    print("interrupted")
+sys.settrace(None)
+make().generate(input_ids=[[5, 6, 7]] * 4, sampling_params={"max_new_tokens": 8})
+print("served")
+"""
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10,
+                    reason="the TRT-LLM-gen MoE: sm_100")
+def test_cuda_an_engine_built_after_an_interrupted_start(tiny_routed):
+    """One Ctrl-C between the MoE routing's two launches while an engine is built, then the engine built again in the same
+    process: an illegal memory access, the process lost."""
+    out = subprocess.run([sys.executable, "-c", REBUILD, str(tiny_routed)], capture_output=True, text=True, timeout=600,
+                         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+    assert "interrupted" in out.stdout and "served" in out.stdout, out.stderr[-600:]
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_cuda_an_engine_serves_while_others_are_built_on_another_gpu(tiny_routed):
+    """Two GPUs, a thread each: the graph captures of one engine's start-up made the CUDA calls of the other's thread fail, and
+    both died; so did two engines built at once (PyTorch's default dtype is the process's)."""
+    from test_inkling import _engine
+
+    kw = dict(dtype="bfloat16", expert_precision="checkpoint", max_loops=3, disable_radix_cache=True)
+    prompts, stop, outs, errors = random_prompts(4, 6, 40, seed=10), threading.Event(), [], []
+    engine = _engine(tiny_routed, device="cuda:0", **kw)
+    want = tokens(engine.generate(input_ids=prompts, sampling_params=greedy(8)))
+
+    def serve():
+        while not stop.is_set():
+            outs.append(tokens(engine.generate(input_ids=prompts, sampling_params=greedy(8))))
+
+    def build():
+        outs.append(tokens(_engine(tiny_routed, device="cuda:1", **kw).generate(input_ids=prompts, sampling_params=greedy(8))))
+
+    def guarded(call):
+        try:
+            call()
+        except Exception as e:  # noqa: BLE001
+            errors.append(repr(e)[:300])
+
+    server, builders = threading.Thread(target=guarded, args=(serve,)), [threading.Thread(target=guarded, args=(build,)) for _ in range(2)]
+    for thread in (server, *builders):
+        thread.start()
+    for thread in builders:
+        thread.join()
+    stop.set()
+    server.join()
+    assert not errors, errors
+    assert len(outs) > 3 and all(o == want for o in outs)
+
+
+from test_inkling import tiny, tiny_routed, tiny_varloop  # noqa: E402,F401 (fixtures)

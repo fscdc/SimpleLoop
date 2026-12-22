@@ -8,6 +8,8 @@ Two oracles:
   retraction and speculative decoding must reproduce its tokens and logprobs
 """
 
+import contextlib
+
 import pytest
 import torch
 
@@ -506,12 +508,13 @@ def test_a_hard_abort_ends_a_prompt_that_rides_in_mixed_steps():
     _assert_no_leak(engine)
 
 
-def _two_at_once(a, b, rounds=3):
+def _two_at_once(a, b, prompts=None, sp=None, rounds=3):
     """Two engines, each serving calls from a thread of its own at the same time: their outputs, and those of the calls
     alone before."""
     import threading
 
-    prompts, sp = random_prompts(6, 5, 40, seed=8), {"max_new_tokens": 12, "temperature": 0.0, "ignore_eos": True}
+    prompts = prompts or random_prompts(6, 5, 40, seed=8)
+    sp = sp or {"max_new_tokens": 12, "temperature": 0.0, "ignore_eos": True}
 
     def serve(engine, out):
         for _ in range(rounds):
@@ -536,7 +539,17 @@ def test_two_engines_of_one_gpu_take_turns():
     from simpleloop.entrypoints.engine_loop import EngineLoop, GenerateRequest
 
     a, b = strong_engine("ouro", disable_radix_cache=True), strong_engine("ouro", disable_radix_cache=True)
-    a._turns = b._turns = [threading.RLock()]
+    class Turn:  # (an engine that waits for a turn it never gets fails, where the engine's own lock would wait for ever)
+        def __init__(self):
+            self.lock = threading.RLock()
+
+        def __enter__(self):
+            assert self.lock.acquire(timeout=30), "the other engine keeps the GPU"
+
+        def __exit__(self, *exc):
+            self.lock.release()
+
+    a._turns = b._turns = [Turn()]
     steps = []  # (the engines' steps in the order they ran)
     for name, engine in (("a", a), ("b", b)):
         engine.scheduler.step = lambda step=engine.scheduler.step, name=name: (steps.append(name), step())[1]
@@ -555,8 +568,165 @@ def test_two_engines_of_one_gpu_take_turns():
         assert not ended.wait(0.3) and not steps
     assert ended.wait(30) and set(steps) == {"a"}
     loop.shutdown()
-    assert loop.error is None and a._turns[0].acquire(blocking=False)
-    a._turns[0].release()
+    assert loop.error is None and a._turns[0].lock.acquire(blocking=False)
+    a._turns[0].lock.release()
+
+
+def _shared_turn(n=2):
+    """A lock and ``n`` engines that take turns by it, as engines of one GPU do (the CPU has no turns)."""
+    import threading
+
+    turn, engines = threading.RLock(), [strong_engine("ouro", disable_radix_cache=True) for _ in range(n)]
+    for engine in engines:
+        engine._turns = [turn]
+    return turn, engines
+
+
+def test_an_interrupted_call_gives_its_turn_back():
+    """A Ctrl-C wherever CPython runs signal handlers (at a call, behind the call of a C function) while a call takes the GPU
+    or gives it back: the turn does not stay with the thread, or every other thread's engine there would wait for ever."""
+    import sys
+    import threading
+
+    turn, (engine,) = _shared_turn(1)
+    files, seen, kept = (contextlib.__file__, sys.modules[type(engine).__module__].__file__), set(), []
+
+    def free():
+        got = []
+        thread = threading.Thread(target=lambda: got.append(turn.acquire(timeout=1)) or (got[0] and turn.release()))
+        thread.start()
+        thread.join()
+        return got[0]
+
+    while True:
+        hit = []
+
+        def profile(frame, event, arg):
+            key = (frame.f_code.co_name, frame.f_lineno, event)
+            if not hit and event in ("call", "c_return") and frame.f_code.co_filename in files and key not in seen:
+                seen.add(key)
+                hit.append(key)
+                raise KeyboardInterrupt
+
+        sys.setprofile(profile)
+        try:
+            engine.generate(input_ids=[5, 6, 7], sampling_params=_greedy(4))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sys.setprofile(None)
+        if not hit:
+            break
+        if not free():
+            kept.append(hit[0])
+            with contextlib.suppress(RuntimeError):
+                while True:
+                    turn.release()
+    assert len(seen) > 20 and not kept, kept
+
+
+def test_a_loop_that_waits_for_its_turn_can_be_told_to_stop():
+    """``EngineLoop.shutdown`` while another engine has the GPU: a loop without requests needs no turn to end."""
+    from simpleloop.entrypoints.engine_loop import EngineLoop
+
+    _, (a, b) = _shared_turn()
+    loop = EngineLoop(a, lambda batch: None).start()
+    assert loop.ready.wait(30)
+    with b.hold_devices():
+        loop.shutdown(timeout=10)
+        assert not loop.alive and loop.error is None
+
+
+def test_a_loops_sink_may_call_another_engine_of_its_gpu():
+    """The sink of ``b``'s loop, whose thread has the turn, calls ``a.generate`` while another thread is in ``a.generate`` and
+    waits for the turn: both take the call lock and the turn in one order, so both come back."""
+    import threading
+
+    from simpleloop.entrypoints.engine_loop import EngineLoop, GenerateRequest
+
+    _, (a, b) = _shared_turn()
+    in_sink, waits, back = threading.Event(), threading.Event(), []
+
+    def call(name):
+        a.generate(input_ids=[5, 6, 7], sampling_params=_greedy(4))
+        back.append(name)
+
+    def sink(batch):
+        if any(o[3] is not None for o in batch):
+            in_sink.set()
+            waits.wait(10)
+            call("sink")
+
+    loop = EngineLoop(b, sink).start()
+    assert loop.ready.wait(30)
+    loop.submit([GenerateRequest("r", [5, 6, 7], {"max_new_tokens": 2, "ignore_eos": True})])
+    assert in_sink.wait(30)
+    thread = threading.Thread(target=call, args=("call",), daemon=True)
+    thread.start()
+    thread.join(0.5)  # (it waits for the turn)
+    waits.set()
+    thread.join(15)
+    assert sorted(back) == ["call", "sink"]
+    loop.shutdown()
+
+
+def test_an_engine_runs_on_clean_scratch_behind_one_that_stopped_half_way():
+    """The kernels' scratch, zero between launches, after a start-up or a call that was interrupted (twice: its cleanup too):
+    the next engine on the device zeroes it before its own launches."""
+    from simpleloop import kernels
+
+    a, b = (strong_engine("ouro", disable_radix_cache=True) for _ in range(2))
+    scratch = torch.zeros(4, dtype=torch.int32)
+    kernels._SCRATCH.append({"test_turns": scratch})
+    try:
+        a.generate(input_ids=[5, 6, 7], sampling_params=_greedy(2))
+        a.scheduler._torn = True
+        scratch.fill_(3)
+        b.generate(input_ids=[5, 6, 7], sampling_params=_greedy(2))
+        assert not scratch.any()
+        scratch.fill_(3)
+        a.scheduler.recover()
+        del a.scheduler  # (as an engine whose start-up did not end)
+        a._take_over()
+        strong_engine("ouro")
+        assert not scratch.any()
+    finally:
+        kernels._SCRATCH.pop()
+
+
+def test_which_gpus_an_engine_holds(monkeypatch):
+    """``device_turns``: a lock per CUDA device, the same for every engine, always in one order (two engines on two GPUs that
+    took them in different orders would wait for each other). An engine holds those of every device it runs on
+    (``engine_devices``), and holds them while it is built."""
+    from simpleloop import Engine, ServerArgs
+    from simpleloop.model_executor.model_runner import engine_devices
+    from simpleloop.utils.device import device_turns
+
+    first, second = device_turns(["cuda:0"]), device_turns(["cuda:1"])
+    assert device_turns(["cuda:1", "cpu", "cuda:0", "cuda:1"]) == first + second and device_turns(["cpu"]) == []
+    # (no index: the caller's current device at start-up, by its index from then on)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for name in ("cuda", "auto"):
+        assert [str(d) for d in engine_devices(ServerArgs(model_path="m", device=name))] == ["cuda:1"]
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    for kw in (dict(device_map="cuda:0,cuda:1"), dict(device="cuda:0", tp_size=2, tp_devices="cuda:0,cuda:1")):
+        assert [str(d) for d in engine_devices(ServerArgs(model_path="m", **kw))] == ["cuda:0", "cuda:1"], kw
+
+    held, built = [], []
+    monkeypatch.setattr("simpleloop.entrypoints.engine.device_turns", lambda devices: [turn()])
+    monkeypatch.setattr(Engine, "_start", lambda self, hf_config: built.append(list(held)))
+
+    @contextlib.contextmanager
+    def turn():
+        held.append("turn")
+        yield
+        held.remove("turn")
+
+    from conftest import CONFIGS
+
+    Engine(ServerArgs(model_path="m", device="cpu"), hf_config=CONFIGS["ouro"]())
+    assert built == [["turn"]] and not held
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

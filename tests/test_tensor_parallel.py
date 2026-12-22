@@ -15,7 +15,7 @@ process, the partial projections all-reduced.
 import pytest
 import torch
 
-from conftest import CONFIGS, checkpoint_for, full_logits, random_prompts, strong_engine
+from conftest import CONFIGS, checkpoint_for, full_logits, interrupts, random_prompts, strong_engine
 
 from simpleloop.kernels import gemm
 from test_layer_split import BACKENDS, BF16, _trtllm, KERNEL_SHAPES, _greedy, _ids_and_logprobs, _serve, _tables_mirrored, cuda, two_gpus
@@ -701,6 +701,76 @@ def test_tp_mixed_graphs(arch, backend):
     assert calls[0] == calls[1] > 0
     err, agree = _oracle(engine, prompts + late, out)
     assert err <= 1.5 * err_one + 0.01 and agree >= agree_one - 0.1, (err, err_one, agree, agree_one)
+
+
+def _in_time(call, seconds=60):
+    """``call`` on a thread of its own: its result or its exception, or "hangs" (the thread is left behind)."""
+    import threading
+
+    out = []
+
+    def run():
+        try:
+            out.append(call())
+        except BaseException as e:  # noqa: BLE001
+            out.append(e)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return out[0] if out else "hangs"
+
+
+@pytest.mark.parametrize("within", ["_in_turns", "work", "pass_on", "wait"])
+def test_an_interrupt_between_the_ranks_turns_leaves_an_engine_that_serves(within):
+    """A KeyboardInterrupt at each line of rank 0's part of an eager forward (on the CPU, two ranks): the call ends, and the
+    next one gives its tokens (the other rank's thread waited for a turn that never came, and the next call for it)."""
+    engine = strong_engine("ouro", tp_size=2, disable_radix_cache=True)
+    prompts = random_prompts(3, 6, 12, seed=1)
+    ref = _ids_and_logprobs(engine.generate(input_ids=prompts, sampling_params=_greedy(4)))
+
+    def interrupted(line):
+        with interrupts(line, within=within) as hit:
+            try:
+                engine.generate(input_ids=prompts, sampling_params=_greedy(4))
+            except KeyboardInterrupt:
+                pass
+        return hit
+
+    lines = range(1, 200, 1 if within == "_in_turns" else 3)
+    for line in lines[:45]:
+        hit = _in_time(lambda: interrupted(line))
+        assert isinstance(hit, list), (line, hit)
+        out = _in_time(lambda: engine.generate(input_ids=prompts, sampling_params=_greedy(4)))
+        assert isinstance(out, list) and _ids_and_logprobs(out) == ref, (line, hit, out)
+        if not hit:
+            break
+
+
+@two_gpus
+def test_an_interrupt_between_the_ranks_graphs_leaves_an_engine_that_serves():
+    """Rank 0's decode graph is launched and rank 1's is not (an interrupt in between): the many all-reduces of the graph
+    are let go one after the other, the call ends, and the next one gives its tokens."""
+    cfg = _kcfg("nanbeige")
+    engine = strong_engine("nanbeige", cfg, tp_size=2, tp_devices="cuda:0,cuda:1", disable_radix_cache=True, **BF16)
+    prompts, tp = random_prompts(2, 8, 20, seed=4), engine.runner.tp
+    ref = engine.generate(input_ids=prompts, sampling_params=_greedy(6))
+    replayed = tp.replayed
+    for nth in (1, 3):
+        left = [nth]
+
+        def stopped(rank):
+            if rank == 0:
+                left[0] -= 1
+                if left[0] == 0:
+                    raise KeyboardInterrupt
+            replayed(rank)
+
+        tp.replayed = stopped
+        assert isinstance(_in_time(lambda: engine.generate(input_ids=prompts, sampling_params=_greedy(6))), KeyboardInterrupt)
+        tp.replayed = replayed
+        out = _in_time(lambda: engine.generate(input_ids=prompts, sampling_params=_greedy(6)))
+        assert isinstance(out, list) and _close(out, ref, 1e-6), out
 
 
 @two_gpus

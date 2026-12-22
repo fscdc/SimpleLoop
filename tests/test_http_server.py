@@ -882,11 +882,10 @@ def test_an_engine_loop_after_a_failed_one_starts_afresh():
     greedy = lambda n: {"max_new_tokens": n, "temperature": 0.0, "ignore_eos": True}  # noqa: E731
     engine = tiny_engine(max_running_requests=4, chunked_prefill_size=32)
     prompts = random_prompts(5, 6, 12, seed=1)
-    full = [o["output_ids"] for o in engine.generate(input_ids=prompts, sampling_params=greedy(24))]
+    full = [o["output_ids"] for o in tiny_engine().generate(input_ids=prompts, sampling_params=greedy(24))]
     longer = [p + o[:20] for p, o in zip(prompts, full)]
     want = [o["output_ids"] for o in tiny_engine(disable_radix_cache=True).generate(
         input_ids=longer, sampling_params=greedy(6))]
-    engine.scheduler.tree_cache.clear()
 
     def serve(prompts, n, leaves=None):
         got, ends, ended = {i: [] for i in range(len(prompts))}, {}, threading.Event()
@@ -1138,7 +1137,7 @@ def test_engine_process_start_failure_idle_counters_and_a_failing_loop(tmp_path)
 class _Live:
     """The app behind a real socket: uvicorn on a thread, as ``launch_server`` runs it."""
 
-    def __init__(self, **engine_kw):
+    def __init__(self, graceful: int | None = None, **engine_kw):
         import socket
 
         import uvicorn
@@ -1148,7 +1147,8 @@ class _Live:
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
-        self.server = uvicorn.Server(uvicorn.Config(self.app, host="127.0.0.1", port=self.port, log_level="warning", lifespan="on"))
+        self.server = uvicorn.Server(uvicorn.Config(self.app, host="127.0.0.1", port=self.port, log_level="warning", lifespan="on",
+                                                  timeout_graceful_shutdown=graceful))
         self.thread = threading.Thread(target=self.server.run, daemon=True)
 
     def __enter__(self):
@@ -1209,6 +1209,27 @@ def test_over_a_socket_with_uvicorn():
                 break
             time.sleep(0.025)
         assert app.engine.stats()["aborted"] == 1 and app.http["disconnects"] == 1
+        c.close()
+
+
+def test_a_late_shutdown_over_a_socket_ends_the_stream():
+    """uvicorn told to stop while a stream runs on past the graceful time: the client reads the ``error`` event and
+    ``[DONE]``, not a connection cut in the middle (what uvicorn cancels, and when, is its own)."""
+    pytest.importorskip("uvicorn")
+    import http.client
+    import time
+
+    with _Live(graceful=1) as live:
+        sch, step = live.engine.scheduler, live.engine.scheduler.step
+        sch.step = lambda: (time.sleep(0.01), step())[1]  # (450 tokens take longer than the graceful second)
+        c = http.client.HTTPConnection("127.0.0.1", live.port, timeout=20)
+        c.request("POST", "/generate", json.dumps({"input_ids": [5, 6, 7], "stream": True, "sampling_params": {
+            "max_new_tokens": 450, "ignore_eos": True, "temperature": 0}}))
+        r = c.getresponse()
+        assert r.status == 200 and r.read1(64)
+        live.server.should_exit = True
+        rest = r.read()
+        assert rest.endswith(b"data: [DONE]\n\n") and b"the server is shutting down" in rest.split(b"\n\n")[-3]
         c.close()
 
 
