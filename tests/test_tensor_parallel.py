@@ -882,6 +882,40 @@ def test_a_start_up_interrupted_between_the_ranks_launches_leaves_no_kernel_wait
 
 
 @two_gpus
+def test_a_second_interrupt_while_waiting_kernels_are_let_go(monkeypatch):
+    """A Ctrl-C between the ranks' launches at start-up, and one more in the release that lets the first rank's kernel go: it is let
+    go all the same (nothing else ever would: the next engine on these devices waited for it)."""
+    import threading
+
+    from simpleloop.kernels.tp_allreduce import AllReduce
+
+    cfg, prompts = _kcfg("nanbeige"), random_prompts(2, 8, 20, seed=4)
+    build = lambda: strong_engine("nanbeige", cfg, tp_size=2, tp_devices="cuda:0,cuda:1", disable_cuda_graph=True, **BF16)  # noqa: E731
+    ref = build().generate(input_ids=prompts, sampling_params=_greedy(6))
+    reduce, join, hits = AllReduce.reduce, threading.Thread.join, []
+
+    def launched(self, r, *args, **kw):
+        out = reduce(self, r, *args, **kw)
+        if not hits:
+            hits.append("launch")
+            raise KeyboardInterrupt
+        return out
+
+    def joined(self, timeout=None):
+        if self.name == "tp-release" and hits == ["launch"]:
+            hits.append("release")
+            raise KeyboardInterrupt
+        return join(self, timeout)
+
+    monkeypatch.setattr(AllReduce, "reduce", launched)
+    monkeypatch.setattr(threading.Thread, "join", joined)
+    assert isinstance(_in_time(build), KeyboardInterrupt) and hits == ["launch", "release"]
+    engine = _in_time(build)
+    out = _in_time(lambda: engine.generate(input_ids=prompts, sampling_params=_greedy(6)))
+    assert isinstance(out, list) and _close(out, ref, 1e-6), (engine, out)
+
+
+@two_gpus
 def test_a_failing_rank_does_not_leave_its_peer_waiting():
     """A rank that raises in an eager forward leaves its peer's all-reduce kernel waiting on the
     device: the error comes back, the kernel is let go, and the engine serves again."""

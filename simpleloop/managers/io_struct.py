@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Collection
 from dataclasses import dataclass
 from numbers import Integral, Real
 
@@ -47,7 +48,7 @@ class SamplingParams:
             raise ValueError(f"top_p must be in (0, 1], got {self.top_p}")
         if not 0 <= self.min_p <= 1:
             raise ValueError(f"min_p must be in [0, 1], got {self.min_p}")
-        if self.stop_token_ids is not None and not (isinstance(self.stop_token_ids, (list, tuple, set)) and all(
+        if self.stop_token_ids is not None and not (isinstance(self.stop_token_ids, Collection) and all(
                 isinstance(t, Integral) and not isinstance(t, bool) for t in self.stop_token_ids)):
             raise ValueError(f"stop_token_ids must be a list of token ids, got {self.stop_token_ids!r}")
         if isinstance(self.top_k, float) and self.top_k.is_integer():

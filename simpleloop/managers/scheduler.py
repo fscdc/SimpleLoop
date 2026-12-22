@@ -1546,7 +1546,11 @@ class Scheduler:
         run beside it). When more requests wait for their first token (queued, or in flight)
         than ``prefill_interleave_waiting``, the step waits for every prompt in flight, up to
         ``prefill_drain_tokens``: beside decode steps the queue would drain no faster than
-        through slots, and a queue this deep keeps growing the time to first token."""
+        through slots, and a queue this deep keeps growing the time to first token.
+
+        The current stream waits for them from here on, before anything else of the step is queued: what the step frees,
+        reads and writes for a request that joins it (``_join_side``: the prefix cache takes the request's rows from its
+        table row, which its prefill writes) must not run beside that request's prefill."""
         ahead = [p for p in self._side_prefills if not p.gated]
         if not ahead:
             return []
@@ -1561,6 +1565,7 @@ class Scheduler:
             return []
         for p in ahead[:n]:
             p.gated = True
+        torch.cuda.current_stream().wait_event(ahead[n - 1].done)
         return ahead[:n]
 
     def _step_time(self, rows: int) -> float | None:
@@ -1919,16 +1924,12 @@ class Scheduler:
         """Launch a decode step of ``reqs`` and its sampling. ``fresh``: an admitted prefill
         batch of one fresh prompt (``_mixed_fits``); its tokens come first in the forward (a
         mixed step), its request is row 0 of the step and decodes from the next step on.
-        ``gated``: the side-stream prefills the step waits for on the device (None: decided
+        ``gated``: the side-stream prefills the step waits for on the device (``_decode_gate``; None: decided
         here); ``join``: those of them whose requests are in ``reqs`` (``_join_side``)."""
         runner = self.runner
         t_launch = time.perf_counter()
         if gated is None:
             gated = self._decode_gate(prev, len(reqs)) if self._side_prefills else []
-        if gated:
-            # (before anything of this step is queued: what it frees and writes for a request
-            # that joins must not run beside that request's prefill)
-            torch.cuda.current_stream().wait_event(gated[-1].done)
         self._drop_stale_window_locks(reqs)
         joining = {id(p.reqs[0]): p for p in join}
         last = [[0 if id(r) in slot_in_prev or id(r) in joining else r.output_ids[-1]] for r in reqs]

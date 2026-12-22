@@ -520,6 +520,8 @@ class CudaGraphRunner:
         """The prompt bucket that ``tokens`` (at most the largest) pad to."""
         return self.p_buckets[bisect.bisect_left(self.p_buckets, tokens)]
 
+    _prefill_replay = None  # with a side stream: the last replay's (stream, event behind it)
+
     def replay_prefill(self, fb: ForwardBatch) -> torch.Tensor:
         t = fb.num_tokens
         n = self._p_bucket(t)
@@ -529,11 +531,21 @@ class CudaGraphRunner:
             torch.cuda.synchronize()  # (a side-stream prefill may still read the static inputs a capture resets)
             self._capture_prefill(n, depth)
             logger.info("captured prefill graph (%d tokens, depth %d) on first use in %.2fs", n, depth, time.perf_counter() - t0)
+        stream = last = None
+        if self.side_stream is not None:
+            # the inputs, the pool and the workspaces are one replay's at a time. Beside one on the side stream runs a prompt
+            # that takes a slot on the main one: a long prompt's chunk, or any while many requests decode.
+            stream, last = torch.cuda.current_stream(self.side_stream.device), self._prefill_replay
+            if last is not None and last[0] != stream:
+                stream.wait_event(last[1])
         self._write_prefill(fb, t, n)
         graph, hidden = self.prefill_graphs[(n, depth)]
         graph.replay()
         self.prefill_replays += 1
-        return self.runner.model.compute_logits(hidden[t - 1 : t]).float()
+        logits = self.runner.model.compute_logits(hidden[t - 1 : t]).float()
+        if stream is not None:
+            self._prefill_replay = stream, stream.record_event()
+        return logits
 
     def _write_prefill(self, fb: ForwardBatch, t: int, n: int) -> None:
         """A prefill graph's static inputs and attention metadata for ``fb`` (``t`` tokens padded to ``n``)."""

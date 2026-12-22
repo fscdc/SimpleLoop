@@ -284,6 +284,13 @@ class ModelRunner:
         dims = {d for slot in self.cache_layout.slots for d in (slot.head_dim, slot.v_dim)}
         self.attn_backend_name = resolve_attention_backend(args.attention_backend, self.device, self.dtype, own, dims)
         self._record_backend(own)
+        if self.attn_backend_name == "trtllm" and self.device.index and not (self.split or self.tp):
+            # (FlashInfer's TRT-LLM-gen library keeps a kernel for the device that used it first: an engine on another device
+            # than device 0 launches a copy of its own, from its first check on. Loaded here from the shared library, a kernel
+            # gave the engines on device 0 garbage, without an error. Several devices: ``DeviceSet.create_backends``)
+            from simpleloop.distributed.layer_split import trtllm_per_device
+
+            trtllm_per_device([self.device])
         self.page_size = args.page_size or PAGED_BACKENDS.get(self.attn_backend_name, 1)
         if self.attn_backend_name in PAGED_BACKENDS and self.page_size not in (16, 32, 64, 128):
             raise ValueError(f"attention backend {self.attn_backend_name!r} needs page_size in 16/32/64/128")
@@ -370,12 +377,6 @@ class ModelRunner:
             self.tp.create_pools(self, pool_rows)
             self.attn_backend = self.tp.create_rank_backends(self, self.attn_backend_name)
         else:
-            if self.attn_backend_name == "trtllm" and self.device.index:
-                # (FlashInfer's TRT-LLM-gen library binds to the first device that uses it: an engine on another
-                # device, beside one on device 0 in this process, launches a copy of its own)
-                from simpleloop.distributed.layer_split import trtllm_per_device
-
-                trtllm_per_device([self.device])
             self.attn_backend = create_attention_backend(self.attn_backend_name, self)
             # (the pruned layer's attention on the kept rows' queries: checked with ``prune_final``)
             self.attn_backend.kept_rows_attention = self.prune_attention

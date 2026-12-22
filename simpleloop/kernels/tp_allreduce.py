@@ -236,6 +236,7 @@ class AllReduce:
         self.max_grid = min(MAX_CTAS, max(1, min(ctas_per_sm, 7 // share) * sms))
         # the fused kernel's CTA per row, for every rank on a device at once (two of its CTAs per SM)
         self.max_fused_rows = max(1, min(MAX_CTAS, 2 * sms // share))
+        self._releasing = threading.Lock()
         self._side = [torch.cuda.Stream(device=d) for d in devices]  # for release(): no all-reduce runs on them
         # Lamport: three stages of a slot per sender on every rank, empty (-0.0), and a state per rank
         lcap = min(max_elements if lamport_elements is None else lamport_elements, LAMPORT_MAX_ELEMENTS)
@@ -607,6 +608,24 @@ class AllReduce:
                 for r, s in enumerate(self.state)]
 
     def release(self) -> None:
+        """Let the kernels go that wait for a peer (``_release``), on a thread of its own: a Ctrl-C that comes meanwhile is
+        raised here, and they are let go all the same."""
+        errors = []
+
+        def run() -> None:
+            try:
+                with self._releasing:
+                    self._release()
+            except BaseException as e:  # noqa: BLE001 - raised below
+                errors.append(e)
+
+        thread = threading.Thread(target=run, name="tp-release", daemon=True)
+        thread.start()
+        thread.join()
+        if errors:
+            raise errors[0]
+
+    def _release(self) -> None:
         """A rank failed on the host: kernels of its peers may wait for calls that will never be
         launched. Let them go (their sums are void), wait for the devices and start the ranks'
         call sequences again. The flags are raised from a stream of their own: the streams the
@@ -619,7 +638,7 @@ class AllReduce:
             for d in self.devices:
                 torch.cuda.synchronize(d)
 
-        idle = threading.Thread(target=wait, name="tp-release")
+        idle = threading.Thread(target=wait, name="tp-idle", daemon=True)
         while True:
             for r, (d, st, side) in enumerate(zip(self.devices, self.state, self._side)):
                 if side.query():  # (the copies before have run: they do not pile up)

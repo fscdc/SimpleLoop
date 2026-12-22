@@ -186,6 +186,121 @@ def test_cuda_a_request_that_stops_at_the_token_of_its_prefill_on_the_side_strea
     assert r.token_allocator.available_size() + cached == r.max_total_tokens
 
 
+def _late_side_stream(engine, between=False):
+    """The engine's side stream runs far behind the main one: each of its prefills waits (about 50 ms), ``between``: with its
+    inputs written and its graph not started. Returns how often."""
+    sch, backend = engine.scheduler, engine.runner.graph_runner.backend
+    name, of, waits = ("init_forward_metadata_replay_prefill_graph", backend, []) if between else ("_launch_prefill", sch, [])
+    call = getattr(of, name)
+
+    def late(*args, **kw):
+        out = call(*args, **kw) if between else None
+        if torch.cuda.current_stream() == sch._side:
+            torch.cuda._sleep(100_000_000)
+            waits.append(1)
+        return out if between else call(*args, **kw)
+
+    setattr(of, name, late)
+    return waits
+
+
+def _beside_a_decoding_request(engine, prompts, new, last=None):
+    """``prompts`` arrive together while one request decodes, ``last`` once one of them decodes too and another still runs on the
+    side stream: their tokens."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    sch, r = engine.scheduler, engine.runner
+    reqs = [Req(rid=str(i), origin_input_ids=list(p), num_loops=r.default_loops, kv_policy=r.runtime.kv_policy,
+                sampling_params=SamplingParams.from_dict(greedy(n)))
+            for i, (p, n) in enumerate([(random_prompts(1, 30, 30, seed=21)[0], 200), *((p, new) for p in prompts + [last or []])])]
+    sch.add_request(reqs[0])
+    for _ in range(4):
+        sch.step()
+    for q in reqs[1:-1]:
+        sch.add_request(q)
+    while sch.has_work():
+        if last and len(sch.running) > 1 and sch._side_prefills:
+            sch.add_request(reqs[-1])
+            last = None
+        sch.step()
+    sch.flush()
+    return [q.output_ids for q in reqs[1:]]
+
+
+SIDE_CFG = dict(hidden_size=256, head_dim=64, num_attention_heads=8, num_key_value_heads=2)
+
+
+@cuda
+def test_cuda_a_prompt_that_joins_the_batch_from_the_side_stream_is_cached_with_its_own_rows():
+    """The request's table row was read, for the prefix cache, on the main stream before the side stream had written it: the
+    next prompt that went on from the request continued from KV rows of other requests, or of none."""
+    cfg, kw = CONFIGS["nanbeige"](**SIDE_CFG), dict(**BF16, max_running_requests=8, max_total_tokens=8192)
+    prompts, plain = random_prompts(5, 150, 200, seed=22), strong_engine("nanbeige", cfg, **kw, disable_radix_cache=True)
+    engine = strong_engine("nanbeige", cfg, **kw, prefill_side_stream=True, prefill_side_gate=None)
+    waits = _late_side_stream(engine)
+    outs = _beside_a_decoding_request(engine, prompts, 12)[:-1]
+    assert len(waits) >= 5 and engine.scheduler.num_side_joins >= 1
+    longer = [p + o + [5, 7, 9] for p, o in zip(prompts, outs)]
+    got = engine.generate(input_ids=longer, sampling_params=greedy(12))
+    assert all(o["meta_info"]["cached_tokens"] >= 128 for o in got)
+    assert agreement(tokens(got), tokens(plain.generate(input_ids=longer, sampling_params=greedy(12)))) >= 0.85
+
+
+@cuda
+@pytest.mark.parametrize("why", ["chunk", "many_decode"])
+def test_cuda_a_prefill_graph_on_the_main_stream_beside_one_on_the_side_stream(why):
+    """A long prompt's chunk, and any prompt once more than ``prefill_side_max_running`` requests decode, take a slot on the main
+    stream. Their graph is the one that a prompt before them may still run on the side stream: they wrote their tokens over that
+    prompt's, and both went on from garbage."""
+    cfg, kw = CONFIGS["nanbeige"](**SIDE_CFG), dict(**BF16, max_running_requests=8, max_total_tokens=8192, disable_radix_cache=True)
+    prompts, plain = [random_prompts(1, n, n, seed=n)[0] for n in (100, 110, 300)], strong_engine("nanbeige", cfg, **kw)
+    if why == "chunk":
+        kw.update(chunked_prefill_size=128)
+    else:
+        kw.update(prefill_side_max_running=1, prefill_side_gate=None)
+    engine = strong_engine("nanbeige", cfg, **kw, prefill_side_stream=True)
+    sch, gr = engine.scheduler, engine.runner.graph_runner
+    waits, replay, beside = _late_side_stream(engine, between=True), gr.replay_prefill, []
+
+    def replayed(fb):
+        if torch.cuda.current_stream() != sch._side:
+            beside.append(any(not p.done.query() for p in sch._side_prefills))
+        return replay(fb)
+
+    gr.replay_prefill = replayed
+    got = _beside_a_decoding_request(engine, prompts, 12) if why == "chunk" else _beside_a_decoding_request(engine, prompts[:2], 12, prompts[2])
+    assert waits and any(beside), (waits, beside)
+    want = tokens(plain.generate(input_ids=prompts, sampling_params=greedy(12)))
+    assert agreement([o for o in got if o], want) >= 0.85, (got, want)
+
+
+@cuda
+def test_cuda_pages_freed_behind_a_running_step_are_not_handed_to_another_stream_before_it_ends():
+    """The launch of a decode step frees the windowed pages it no longer reads, which the step before still reads: a prompt on the
+    side stream wrote its KV there. Such pages go last, and to another stream behind that step."""
+    from simpleloop.mem_cache.memory_pool import PagedTokenToKVPoolAllocator
+
+    device, page = torch.device("cuda", torch.cuda.current_device()), 64
+    pool, side = PagedTokenToKVPoolAllocator(8 * page, page, device), torch.cuda.Stream(device)
+    pool.track_releases = True  # (as the scheduler sets it with side-stream prefill)
+    pages = pool.alloc_pages(6)
+    torch.cuda._sleep(400_000_000)  # the step that reads them
+    pool.free_pages(pages[:4])
+    step = torch.cuda.current_stream().record_event()
+    assert pool.available_size() == 6 * page
+    with torch.cuda.stream(side):
+        settled = pool.alloc_pages(2)
+        side.record_event().synchronize()
+        assert not step.query() and not set(settled) & set(pages), "waited for the step, or did not go first"
+        fresh = pool.alloc_pages(3)
+        side.record_event().synchronize()
+        assert step.query() and set(fresh) <= set(pages[:4]) and pool.available_size() == page
+    assert pool.alloc_pages(2) is None and set(pool.alloc_pages(1) + fresh) == set(pages[:4])
+    pool.free_pages(pages)
+    assert pool.available_size() == 6 * page
+
+
 def _split_beside_a_first_capture(engine):
     """A prompt of 600 tokens at the default depth that arrives while one request decodes at depth 1, its slot in two halves, and
     the decode step between them the first of its size at that depth: its graph is captured there. The prompt's tokens then,
@@ -294,8 +409,9 @@ def test_a_sampling_value_out_of_range_is_refused(bad):
     engine = strong_engine("ouro")
     with pytest.raises(ValueError, match=next(iter(bad))):
         engine.generate(input_ids=[5, 6, 7], sampling_params={"max_new_tokens": 3, "temperature": 0.8, **bad})
-    assert len(engine.generate(input_ids=[5, 6, 7], sampling_params={"max_new_tokens": 3, "temperature": 0.8, "top_p": 1.0,
-                                                                     "min_p": 1.0, "stop_token_ids": [1]})["output_ids"]) <= 3
+    for ids in ([1], {1}, frozenset([1]), range(1, 3), {1: "end"}.keys()):
+        assert len(engine.generate(input_ids=[5, 6, 7], sampling_params={"max_new_tokens": 3, "temperature": 0.8, "top_p": 1.0,
+                                                                         "min_p": 1.0, "stop_token_ids": ids})["output_ids"]) <= 3
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
@@ -337,6 +453,52 @@ def test_cuda_the_vision_tower_of_an_engine_on_a_second_gpu_has_its_graphs(tmp_p
                         max_running_requests=4, max_total_tokens=2048, max_context_len=256)
         on += [m.graphs_on() for m in engine.runner.model.modules() if type(m).__name__ == "InklingVisionTower"]
     assert on == [True, True]
+
+
+SECOND_GPU_FIRST = """
+import json, random, sys
+sys.path[:0] = {path!r}
+from conftest import strong_engine
+from test_layer_split import KERNEL_SHAPES, _cfg
+
+kw = dict(dtype="bfloat16", max_total_tokens=6000, max_context_len=512, max_running_requests=4, cuda_graph_max_bs=4, disable_radix_cache=True)
+rng = random.Random(7)
+prompts = [[rng.randrange(80) for _ in range(n)] for n in (5, 40, 60, 300)]
+
+
+def engine(arch, **more):
+    return strong_engine(arch, _cfg(arch, **KERNEL_SHAPES[arch]), **kw, **more)
+
+
+def tokens(e):
+    return [e.generate(input_ids=[p], sampling_params=dict(max_new_tokens=8, temperature=0.0, ignore_eos=True))[0]["output_ids"] for p in prompts]
+
+
+built = [engine(*a[:1], **a[1]) for a in {engines!r}]
+print(json.dumps([tokens(built[{which}]), tokens(built[{which}])]))
+"""
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2 or torch.cuda.get_device_capability()[0] != 10, reason="two GPUs, the TRT-LLM-gen kernels")
+@pytest.mark.parametrize("engines,which", [
+    ([("nanbeige", dict(device="cuda:1")), ("nanbeige", dict(device="cuda:0"))], 1),
+    ([("nanbeige", dict(device="cuda:1")), ("nanbeige", dict(tp_size=2, tp_devices="cuda:0,cuda:1"))], 1),
+    ([("ouro", dict(device="cuda:0", disable_cuda_graph=True)), ("nanbeige", dict(device="cuda:1"))], 0)],
+    ids=["second_gpu_first", "tensor_parallel_after", "one_that_serves"])
+def test_cuda_an_engine_on_the_second_gpu_leaves_those_on_the_first_right(engines, which):
+    """A start-up check ran FlashInfer's attention kernels on cuda:1 before that GPU had its own copy of the library: the engines
+    on cuda:0 launched kernels loaded for the other GPU, without an error, and gave other tokens at every call."""
+    def child(engines, which):
+        code = SECOND_GPU_FIRST.format(path=sys.path, engines=engines, which=which)
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=600)
+        lines = [x for x in out.stdout.splitlines() if x.startswith("[[")]
+        assert lines, out.stderr[-800:]
+        import json
+
+        return json.loads(lines[-1])
+
+    alone = child(engines[which : which + 1], 0)
+    assert alone[0] == alone[1] and child(engines, which) == alone
 
 
 REBUILD = """

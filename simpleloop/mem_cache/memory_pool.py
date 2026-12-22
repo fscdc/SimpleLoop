@@ -16,6 +16,8 @@ may write there and it is never read.
 
 from __future__ import annotations
 
+from collections import deque
+
 import torch
 
 from simpleloop.kernels import use_triton
@@ -113,7 +115,13 @@ class PagedTokenToKVPoolAllocator:
     every page holds consecutive positions of one request: the layout paged kernels
     (FlashInfer trtllm-gen) read through a page table. Token-level backends keep reading
     ``req_to_token`` and do not notice the paging.
+
+    The device may still work on pages the host has freed (a decode step in flight reads the windowed rows that the
+    launch of the next one trims). With ``track_releases`` (work on two streams) such pages are handed out last, and
+    another stream than the one they were freed on waits for that work first.
     """
+
+    track_releases = False
 
     def __init__(self, size: int, page_size: int, device: torch.device):
         assert page_size > 1
@@ -125,22 +133,44 @@ class PagedTokenToKVPoolAllocator:
 
     def clear(self) -> None:
         self.free_list = list(range(self.num_pages, 0, -1))  # pop order: page 1 first
+        self.behind: deque = deque()  # (stream, event, pages) freed behind work of that stream, oldest first
+        self.num_behind = 0
 
     def available_size(self) -> int:
-        return len(self.free_list) * self.page_size
+        return (len(self.free_list) + self.num_behind) * self.page_size
 
     def alloc_pages(self, n: int) -> list[int] | None:
-        if n > len(self.free_list):
+        if n > len(self.free_list) + self.num_behind:
             return None
         if n <= 0:
             return []
+        while self.behind and self.behind[0][1].query():
+            pages = self.behind.popleft()[2]
+            self.num_behind -= len(pages)
+            self.free_list.extend(pages)
         out = self.free_list[-n:]
         del self.free_list[-n:]
         out.reverse()
+        while len(out) < n:
+            stream, event, pages = self.behind.popleft()
+            current = torch.cuda.current_stream(self.device)
+            if current != stream:
+                current.wait_event(event)
+            taken, left = pages[: n - len(out)], pages[n - len(out) :]
+            if left:
+                self.behind.appendleft((stream, event, left))
+            self.num_behind -= len(taken)
+            out += taken
         return out
 
     def free_pages(self, pages) -> None:
-        self.free_list.extend(pages)
+        pages = list(pages)
+        if not (pages and self.track_releases and self.device.type == "cuda"):
+            self.free_list.extend(pages)
+            return
+        stream = torch.cuda.current_stream(self.device)
+        self.behind.append((stream, stream.record_event(), pages))
+        self.num_behind += len(pages)
 
 
 class LoopKVPool:
