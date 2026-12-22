@@ -58,6 +58,7 @@ from simpleloop.distributed.layer_split import DeviceSet, _move
 from simpleloop.layers.linear import PendingSum
 from simpleloop.loop.runner import LoopRunner
 from simpleloop.model_executor.forward_batch import ForwardBatch
+from simpleloop.utils.device import make_blas_handles
 
 logger = logging.getLogger(__name__)
 
@@ -183,6 +184,7 @@ class ParallelGraph:
         tp = self.tp
         assert tp.capture is None, "nested graph capture"
         pools = list(pool) if pool is not None else [None] * tp.size
+        make_blas_handles(tp.devices)  # (every rank's graph is captured by this thread)
         for dev in tp.devices:
             torch.cuda.synchronize(dev)
         tp.capture = self

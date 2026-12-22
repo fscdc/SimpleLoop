@@ -81,6 +81,7 @@ import torch
 
 from simpleloop.model_executor.forward_batch import ForwardBatch, ForwardMode
 from simpleloop.multimodal import PAD_BASE, ImageOverlay
+from simpleloop.utils.device import h2d, make_blas_handles
 
 logger = logging.getLogger(__name__)
 
@@ -319,13 +320,10 @@ class CudaGraphRunner:
 
     @staticmethod
     def _capturing(graph, pool, stream):
-        # A thread's first cuBLAS call on a device creates its handle, which fails while a stream captures
-        # (CUBLAS_STATUS_NOT_INITIALIZED): a graph captured without warm-up runs (on first use) on a thread that has
-        # not run cuBLAS yet, an EngineLoop's given an Engine built on another thread, needs it made first.
-        torch.cuda.current_blas_handle()
         if isinstance(graph, torch.cuda.CUDAGraph):
+            make_blas_handles([torch.device("cuda", torch.cuda.current_device())])
             return torch.cuda.graph(graph, pool=pool, stream=stream)
-        return graph.capturing(pool, stream)
+        return graph.capturing(pool, stream)  # (several devices: each one's handle made there)
 
     def _static_batch(self, bs: int, depth: int) -> ForwardBatch:
         r = self.runner
@@ -978,7 +976,6 @@ class CudaGraphRunner:
         """Loops ``[start, stop)`` over ``fb`` (``LoopRunner.run_loops``) from a graph; returns
         the state of ``fb``'s tokens (copies: the graph's outputs are rewritten by its next
         replay)."""
-        from simpleloop.utils.device import h2d
 
         bs, n = shape or self.extend_shape(fb)
         key = (bs, n, start, stop)

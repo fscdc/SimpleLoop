@@ -47,6 +47,7 @@ from torch import nn
 
 from simpleloop.layers.basic import RMSNorm
 from simpleloop.model_executor.forward_batch import ForwardBatch
+from simpleloop.utils.device import make_blas_handles
 
 logger = logging.getLogger(__name__)
 
@@ -447,6 +448,7 @@ class SegmentedGraph:
         if pool is not None:
             self._pools = list(pool)
         self._streams = [stream or split.streams[0], *split.streams[1:]]
+        make_blas_handles(split.devices)
         for dev in split.devices:
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)

@@ -659,3 +659,42 @@ def test_auto_map_balances_by_free_memory():
     assert engine.runner.max_total_tokens >= 1024
     out = engine.generate(input_ids=random_prompts(2, 8, 20, seed=1), sampling_params=_greedy(4))
     assert all(len(o["output_ids"]) == 4 for o in out)
+
+
+_SERVED_FROM_ANOTHER_THREAD = r"""
+import json, sys, threading
+sys.path.insert(0, "tests")
+from conftest import random_prompts, strong_engine
+from test_layer_split import BF16, KERNEL_SHAPES, _cfg, _greedy
+
+eng = strong_engine("ouro", _cfg("ouro", **KERNEL_SHAPES["ouro"]), prefill_side_stream=False, prefill_mixed_step=False,
+                    cuda_graph_other_depths=False, **BF16, **json.loads(sys.argv[1]))
+graphs, prompts, got = eng.runner.graph_runner.prefill_graphs, random_prompts(3, 40, 60, seed=3), {}
+before = set(graphs)
+
+
+def serve(key, depth):  # (a depth the start-up captured no graph of: its first prompt captures one)
+    got[key] = [eng.generate(input_ids=p, sampling_params=_greedy(6, num_loops=depth))["output_ids"] for p in prompts]
+
+
+t = threading.Thread(target=serve, args=("other", 2))
+t.start()
+t.join()
+assert "other" in got and set(graphs) > before, sorted(graphs)
+serve("same", 2)
+assert got["same"] == got["other"]
+print("ok")
+"""
+
+
+@two_gpus
+@pytest.mark.parametrize("kw", [dict(device_map="cuda:0,cuda:1"), dict(tp_size=2, tp_devices="cuda:0,cuda:1")],
+                         ids=["layer_split", "tensor_parallel"])
+def test_an_engine_on_two_devices_is_served_from_another_thread(kw):
+    """An engine built on one thread whose first request at a depth without start-up graphs comes from another: its
+    prefill graph is captured on that thread, on both devices, where the thread has no cuBLAS handle yet
+    (``utils.device.make_blas_handles``: CUBLAS_STATUS_NOT_INITIALIZED without it). In a fresh process (a thread that ends
+    hands its handles to later ones)."""
+    res = subprocess.run([sys.executable, "-c", _SERVED_FROM_ANOTHER_THREAD, json.dumps(kw)], capture_output=True,
+                         text=True, timeout=900, cwd=ROOT)
+    assert res.returncode == 0 and res.stdout.strip().endswith("ok"), res.stderr[-3000:]

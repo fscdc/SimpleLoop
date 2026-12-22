@@ -46,6 +46,17 @@ def h2d(data, dtype: torch.dtype, device) -> torch.Tensor:
     return pinned(data, dtype).to(device, non_blocking=True)
 
 
+def make_blas_handles(devices) -> None:
+    """The calling thread's cuBLAS handle on each CUDA device of ``devices``: before a graph is captured there. A
+    handle is per thread and device, made by the thread's first cuBLAS call on it, which fails while a stream captures
+    (CUBLAS_STATUS_NOT_INITIALIZED): a graph captured without warm-up runs by a thread that has not run cuBLAS yet (the
+    engine built on one thread and served from another, its first graph captured on first use)."""
+    for d in devices:
+        if _cuda(d):
+            with torch.cuda.device(d):
+                torch.cuda.current_blas_handle()
+
+
 def copy_h2d(dst: torch.Tensor, data, dtype: torch.dtype) -> torch.Tensor:
     """``dst.copy_(host data)`` without a stream synchronization on CUDA."""
     if not dst.is_cuda:
