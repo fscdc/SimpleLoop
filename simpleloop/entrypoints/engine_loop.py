@@ -286,6 +286,8 @@ class EngineLoop:
                 self._held.close()
             t_in = self._take(block)
             if block:
+                if self._stop and not sch.has_work():  # (nothing to end: no wait for another engine's requests)
+                    return
                 self._held = self.engine.hold_devices()
             stop, aborts = self._stop, self._aborts
             self._aborts = []

@@ -50,7 +50,8 @@ error or a Ctrl-C in the middle of a step the engine starts afresh: every reques
 cache is empty; the next call is served as usual.
 
 An engine serves one call at a time: calls from several threads take turns. So do the engines of one process on one GPU:
-a call, or building an engine, waits until no other engine there has requests. For requests that arrive while others run,
+a call, or building an engine, waits until no other engine there has requests. Engines on different GPUs, each called from
+a thread of its own, run at the same time; they are built one after another. For requests that arrive while others run,
 use the [HTTP server](../user_guide/http_server.md).
 
 ## Result

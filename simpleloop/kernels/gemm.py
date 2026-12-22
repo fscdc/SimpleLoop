@@ -56,6 +56,7 @@ import logging
 import math
 import os
 import tempfile
+import threading
 import time
 import warnings
 
@@ -63,6 +64,7 @@ import torch
 import torch.nn.functional as F
 
 from simpleloop.kernels import fused_kernels_enabled
+from simpleloop.utils.device import CAPTURE_MODE
 
 logger = logging.getLogger(__name__)
 
@@ -73,7 +75,13 @@ UNTIMED_IN_CAPTURE: set[tuple] = set()  # shapes first met inside a graph captur
 _GROUP: dict[int, int] = {}  # device index -> the device whose choices it shares
 _ENABLED = os.environ.get("SIMPLELOOP_SMALL_M_GEMM", "1") == "1"
 _LT_ENV = os.environ.get("SIMPLELOOP_CUBLASLT_ALGOS")  # unset: by GPU (``_lt``)
-_PINNING = 0  # > 0: inside ``no_tuning``
+
+
+class _Thread(threading.local):
+    pinning = 0  # > 0: inside ``no_tuning`` (per thread: another engine's start-up times its shapes meanwhile)
+
+
+_THREAD = _Thread()
 _BASE_ONLY = False  # a multi-device engine exists in this process (``base_choices_only``)
 # TunableOp's tuning of one shape: candidates requested from cuBLASLt's heuristic, the rotating
 # buffer that keeps operands out of L2 (MB), its time limit per candidate (ms), and its timed calls per
@@ -112,13 +120,12 @@ def no_tuning():
     B200, Dory, 1024 requests of variable lengths offline: five timings of the LM head at M = 3 / 6 / 7 /
     9 / 11, 0.09-0.20 s each, 0.76 s of a 16.4 s run. One GEMM per forward of thousands of tokens gains
     nothing measurable from a faster kernel."""
-    global _PINNING
     on = not _BASE_ONLY  # (a multi-device engine: base-r4's timing at first use, see base_choices_only)
-    _PINNING += on
+    _THREAD.pinning += on
     try:
         yield
     finally:
-        _PINNING -= on
+        _THREAD.pinning -= on
 
 
 @functools.cache
@@ -313,7 +320,7 @@ def _graph_us(fn, reps: int = 10, iters: int = 20, weights: list | None = None) 
     # capture, so the next shape's copies and products were allocated from the driver again:
     # B200, a first start's ~370 timings 1.1 s faster with the same timings)
     with torch.cuda.stream(stream):
-        graph.capture_begin()
+        graph.capture_begin(capture_error_mode=CAPTURE_MODE)
         try:
             for c in calls:
                 c()
@@ -1104,7 +1111,7 @@ def linear(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None = None) -
             # (a listed shape measured against TunableOp's pick as well as the default: its entry without timing; it
             # still runs only once its first product equals cuBLAS's, see _decode_algo)
             backend = _CHOICE[key] = "cublas"
-        elif _PINNING:
+        elif _THREAD.pinning:
             return F.linear(x, w)  # (not recorded: met outside, the shape is still chosen)
         else:
             backend, out = _choose(x, w, group or 0)

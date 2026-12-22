@@ -58,7 +58,7 @@ from simpleloop.distributed.layer_split import DeviceSet, _move
 from simpleloop.layers.linear import PendingSum
 from simpleloop.loop.runner import LoopRunner
 from simpleloop.model_executor.forward_batch import ForwardBatch
-from simpleloop.utils.device import make_blas_handles
+from simpleloop.utils.device import CAPTURE_MODE, make_blas_handles
 
 logger = logging.getLogger(__name__)
 
@@ -190,7 +190,8 @@ class ParallelGraph:
         tp.capture = self
         try:
             graph = torch.cuda.CUDAGraph()
-            with tp._on(0), torch.cuda.graph(graph, pool=pools[0], stream=stream or tp.streams[0]):
+            with tp._on(0), torch.cuda.graph(graph, pool=pools[0], stream=stream or tp.streams[0],
+                                             capture_error_mode=CAPTURE_MODE):
                 yield self
             self.graphs, pools[0] = [graph], graph.pool()
             for r in range(1, tp.size):
@@ -199,7 +200,8 @@ class ParallelGraph:
                 views = [tp.view(fb, r) for _program, fb in self.programs]
                 torch.cuda.synchronize(tp.devices[r])
                 graph = torch.cuda.CUDAGraph()
-                with tp._on(r), torch.cuda.graph(graph, pool=pools[r], stream=tp.streams[r]):
+                with tp._on(r), torch.cuda.graph(graph, pool=pools[r], stream=tp.streams[r],
+                                                 capture_error_mode=CAPTURE_MODE):
                     for (program, _fb), view in zip(self.programs, views):
                         program(tp.models[r], view)
                 self.graphs.append(graph)
@@ -219,8 +221,8 @@ class ParallelGraph:
             for r, graph in enumerate(self.graphs):
                 graph.replay()
                 tp.replayed(r)
-        except BaseException:  # a rank's graph is out, another's is not: let its kernels go
-            tp.kernel.release()
+        except BaseException:  # a rank's graph is out, another's may not be: let its kernels go
+            tp.release()
             raise
 
 
@@ -426,19 +428,34 @@ class TensorParallel(DeviceSet):
 
         if self._workers is None:
             self._workers = [ThreadPoolExecutor(1, thread_name_prefix=f"tp-rank{r}") for r in range(1, self.size)]
-        futures = [w.submit(work, r) for r, w in zip(range(1, self.size), self._workers)]
-        work(0)
-        for f in futures:
-            f.result()
+        try:
+            futures = [w.submit(work, r) for r, w in zip(range(1, self.size), self._workers)]
+            work(0)
+            for f in futures:
+                f.result()
+        except BaseException:  # (an interrupt outside this rank's own ``try``)
+            self.release()
+            raise
         self._turns = None
         if not errors and len(set(turns.calls)) > 1:
             errors.append(RuntimeError(f"tensor-parallel ranks ran different programs: {turns.calls} all-reduces"))
         if errors:
             # all-reduce kernels of this forward may be waiting for peers that will not come
-            if self.kernel is not None:
-                self.kernel.release()
+            self.release()
             raise errors[0]
         return out
+
+    def release(self) -> None:
+        """After a forward that did not end on every rank: the ranks' threads stop at their next turn and are waited for (one
+        that waits for a turn that never comes would keep the next forward from starting), and the all-reduce kernels that
+        wait for a peer's go (``AllReduce.release``)."""
+        turns, self._turns = self._turns, None
+        if turns is not None:
+            turns.fail()
+        for w in self._workers or ():
+            w.submit(int).result()
+        if self.kernel is not None:
+            self.kernel.release()
 
     # ------------------------------------------------- all-reduce + residual + RMSNorm
     def create_fusion(self, runner) -> bool:

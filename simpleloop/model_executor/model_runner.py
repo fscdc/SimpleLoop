@@ -162,11 +162,12 @@ _DTYPES = {
 
 
 def _pick_device(name: str) -> torch.device:
-    if name != "auto":
-        return torch.device(name)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    return torch.device("cpu")
+    """The device ``name`` ("auto": a GPU if there is one). A GPU without an index is the thread's current one, by its index:
+    the engine stays there whatever another thread, or the caller later, has current."""
+    device = torch.device(name if name != "auto" else "cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
 
 
 def engine_devices(args) -> list[torch.device]:
@@ -697,8 +698,9 @@ class ModelRunner:
                                       "dense (build_forward_batch without sparse)")
         if fb.attn_metadata is None:
             self.attn_backend.init_forward_metadata(fb)
-        state = self.loop_runner.run_loops(self.model, fb, 0, head.cfg.decision_pass)
-        scores = head.scores(self.model.loop_output(state), fb.extend_lens)
+        with self.eager_gemms():
+            state = self.loop_runner.run_loops(self.model, fb, 0, head.cfg.decision_pass)
+            scores = head.scores(self.model.loop_output(state), fb.extend_lens)
         return state, scores.cpu()
 
     @torch.no_grad()
@@ -713,9 +715,9 @@ class ModelRunner:
             state = {k: v if v is None else v.index_select(0, idx) for k, v in state.items()}
         if sub.attn_metadata is None:
             self.attn_backend.init_forward_metadata(sub)
-        hidden = self.loop_runner.run_from(self.model, sub, state, start)
-        last = h2d([s + n - 1 for s, n in zip(sub.extend_start_loc, sub.extend_lens)], torch.int64, hidden.device)
-        with self.eager_gemms():  # (the logits of M = the request count, as an eager prefill's)
+        with self.eager_gemms():
+            hidden = self.loop_runner.run_from(self.model, sub, state, start)
+            last = h2d([s + n - 1 for s, n in zip(sub.extend_start_loc, sub.extend_lens)], torch.int64, hidden.device)
             return self.model.compute_logits(hidden[last]).float()
 
     def _check_prune_final(self, args) -> bool:

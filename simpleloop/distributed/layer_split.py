@@ -47,7 +47,7 @@ from torch import nn
 
 from simpleloop.layers.basic import RMSNorm
 from simpleloop.model_executor.forward_batch import ForwardBatch
-from simpleloop.utils.device import make_blas_handles
+from simpleloop.utils.device import CAPTURE_MODE, make_blas_handles
 
 logger = logging.getLogger(__name__)
 
@@ -468,9 +468,9 @@ class SegmentedGraph:
         ctx = torch.cuda.stream(self._streams[d])
         ctx.__enter__()
         if self._pools[d] is None:
-            graph.capture_begin()
+            graph.capture_begin(capture_error_mode=CAPTURE_MODE)
         else:
-            graph.capture_begin(pool=self._pools[d])
+            graph.capture_begin(pool=self._pools[d], capture_error_mode=CAPTURE_MODE)
         self._open = (d, graph, ctx)
 
     def end_segment(self) -> None:

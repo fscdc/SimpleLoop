@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import functools
 import os
+import threading
 
 import torch
 
@@ -595,16 +596,28 @@ class AllReduce:
         """A rank failed on the host: kernels of its peers may wait for calls that will never be
         launched. Let them go (their sums are void), wait for the devices and start the ranks'
         call sequences again. The flags are raised from a stream of their own: the streams the
-        kernels are on do not move."""
+        kernels are on do not move. Again and again until the devices are idle: a graph holds many
+        all-reduces, and each empties the Lamport slots of an earlier stage, which a later one waits for."""
         n = len(self.devices)
-        for r, (d, st, side) in enumerate(zip(self.devices, self.state, self._side)):
-            with torch.cuda.device(d), torch.cuda.stream(side):
-                st[2] = 1
-                st[FLAGS:] = 1 << 62
-                for b in self._lamport_bufs()[r::n]:
-                    b.zero_()  # (Lamport: every slot has arrived)
-        for d in self.devices:
-            torch.cuda.synchronize(d)
+
+        def wait() -> None:
+            for d in self.devices:
+                torch.cuda.synchronize(d)
+
+        idle = threading.Thread(target=wait, name="tp-release")
+        while True:
+            for r, (d, st, side) in enumerate(zip(self.devices, self.state, self._side)):
+                with torch.cuda.device(d), torch.cuda.stream(side):
+                    st[2] = 1
+                    st[FLAGS:] = 1 << 62
+                    for b in self._lamport_bufs()[r::n]:
+                        b.zero_()  # (Lamport: every slot has arrived)
+            if idle.ident is None:
+                idle.start()
+            idle.join(1e-3)
+            if not idle.is_alive():
+                break
+        wait()  # (the last flags)
         for st in self.state:
             st.zero_()
         for b in self._lamport_bufs():

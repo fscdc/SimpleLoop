@@ -18,6 +18,11 @@ def _cuda(device) -> bool:
     return torch.device(device).type == "cuda"
 
 
+# How every CUDA graph is captured: what other threads do meanwhile is no error. PyTorch's default ("global") makes their
+# CUDA calls that a capture could not hold fail, and the capture with them: an engine that serves on another GPU from its own
+# thread. (An engine captures and runs on one thread, and no other engine runs on its GPU then: ``device_turns``.)
+CAPTURE_MODE = "thread_local"
+
 _TURNS: dict[int, "threading.RLock"] = {}  # CUDA device index -> the lock of the engine that runs there
 
 
@@ -27,7 +32,7 @@ def device_turns(devices) -> list:
     engine, so the launches of two engines, each driven by a thread of its own, would interleave on the device and read
     each other's (two engines generating at once on one GPU ended in illegal memory accesses). Re-entrant: one thread's
     launches do not interleave."""
-    index = {torch.cuda.current_device() if d.index is None else d.index for d in map(torch.device, devices) if _cuda(d)}
+    index = {d.index for d in map(torch.device, devices) if _cuda(d)}  # (``_pick_device``: every engine's has one)
     return [_TURNS.setdefault(i, threading.RLock()) for i in sorted(index)]
 
 

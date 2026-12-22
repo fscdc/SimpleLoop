@@ -39,6 +39,7 @@ from torch import nn
 
 from simpleloop.layers.linear import default_weight_loader
 from simpleloop.multimodal import ImageItem, ImageSpec
+from simpleloop.utils.device import CAPTURE_MODE
 
 logger = logging.getLogger(__name__)
 
@@ -587,7 +588,7 @@ class InklingVisionTower(nn.Module):
             self._body(g.tables, attn)
         torch.cuda.synchronize(dev)
         g.graph = torch.cuda.CUDAGraph()
-        with _gc_frozen(), torch.cuda.graph(g.graph, pool=pool):
+        with _gc_frozen(), torch.cuda.graph(g.graph, pool=pool, capture_error_mode=CAPTURE_MODE):
             g.out = self._body(g.tables, attn)
         return g
 

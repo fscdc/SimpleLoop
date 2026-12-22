@@ -2126,6 +2126,8 @@ class Scheduler:
             return
         several = self.runner.split or self.runner.tp
         devices = several.devices if several is not None else [self.runner.device]
+        if self.runner.tp is not None:
+            self.runner.tp.release()  # (no rank's thread or kernel waits for another's from here on)
         for i, device in enumerate(map(torch.device, devices)):
             if device.type != "cuda":
                 continue

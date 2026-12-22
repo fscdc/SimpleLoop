@@ -81,7 +81,7 @@ import torch
 
 from simpleloop.model_executor.forward_batch import ForwardBatch, ForwardMode
 from simpleloop.multimodal import PAD_BASE, ImageOverlay
-from simpleloop.utils.device import h2d, make_blas_handles
+from simpleloop.utils.device import CAPTURE_MODE, h2d, make_blas_handles
 
 logger = logging.getLogger(__name__)
 
@@ -184,9 +184,10 @@ class CudaGraphRunner:
         self.p_buckets = tuple(b for b in PREFILL_BUCKETS if not coarse or b > COARSE_BUCKETS[-1] or b in COARSE_BUCKETS)
         # prefill graphs that may replay beside decode graphs (Scheduler, side-stream prefill).
         # Not with serial decoding (speculative decoding, no overlap scheduling): nothing replays
-        # beside anything there, and every graph keeps the one pool.
+        # beside anything there, and every graph keeps the one pool. Nor with split prefill graphs, which replay on the
+        # decode graphs' stream: they are on only where the scheduler would not use a side stream (``split_loops_blocker``).
         side = (self.prefill_ok and runner.prefill_side_stream and not args.speculative_algorithm
-                and not args.disable_overlap_schedule)
+                and not args.disable_overlap_schedule and not getattr(runner, "prefill_split_loops", False))
         self.side_stream = torch.cuda.Stream(device=dev) if side else None
         self.prefill_pool = None
         if self.prefill_ok:
@@ -322,7 +323,7 @@ class CudaGraphRunner:
     def _capturing(graph, pool, stream):
         if isinstance(graph, torch.cuda.CUDAGraph):
             make_blas_handles([torch.device("cuda", torch.cuda.current_device())])
-            return torch.cuda.graph(graph, pool=pool, stream=stream)
+            return torch.cuda.graph(graph, pool=pool, stream=stream, capture_error_mode=CAPTURE_MODE)
         return graph.capturing(pool, stream)  # (several devices: each one's handle made there)
 
     def _static_batch(self, bs: int, depth: int) -> ForwardBatch:
