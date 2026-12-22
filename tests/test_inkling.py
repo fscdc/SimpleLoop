@@ -636,6 +636,78 @@ def tiny_varloop(tiny, tmp_path_factory):
     return out
 
 
+@pytest.fixture(scope="module")
+def tiny_routed(tmp_path_factory):
+    """A small variable-depth model whose experts at checkpoint precision run on sm_100 as the released checkpoints' do
+    (``kernels/trtllm_moe.py``): 128 experts, top-8, stacks of 128-row blocks. The other tiny models' are too narrow."""
+    from transformers.models.inkling2_loop import Inkling2LoopTextConfig
+
+    cfg = Inkling2LoopTextConfig(**{**TINY, "hidden_size": 256, "moe_intermediate_size": 128, "n_routed_experts": 128,
+                                    "num_experts_per_tok": 8})
+    path = tmp_path_factory.mktemp("inkling_routed")
+    save_file(random_checkpoint(cfg, bf16_taps=True), str(path / "model.safetensors"))
+    (path / "config.json").write_text(json.dumps({**cfg.to_dict(), "architectures": ["Inkling2LoopForCausalLM"],
+                                                  "loop_config": {"is_varloop": True}}))
+    return path
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(),
+                                                                                          reason="needs CUDA"))])
+def test_the_message_queries_are_ready_at_start_up_at_a_default_depth_of_one(tiny_varloop, device):
+    """No forward of a depth-1 engine's start-up needs the pass messages' queries but those of its depth graphs: the
+    fused path's copy holds the weights' values before any request (made inside a graph's capture, it held garbage until
+    that graph had run), and after ``refresh_derived``."""
+    engine = _engine(tiny_varloop, device=device, dtype="bfloat16" if device == "cuda" else "float32", num_loops=1,
+                     max_loops=3, max_running_requests=16, max_context_len=512)
+    model = engine.runner.model
+    want = lambda: torch.stack([model._message_queries(k) for k in range(model.loop_end - model.loop_start)])  # noqa: E731
+    copy = model._fused_msg_queries
+    assert torch.equal(copy, want())
+    with torch.no_grad():
+        model.model.llm.middle_cycle_cross_pass_queries.mul_(2)
+    assert not torch.equal(copy, want())
+    model.refresh_derived()
+    assert model._fused_msg_queries is copy and torch.equal(copy, want())
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("default,options", [(1, {}), (2, {}), (3, {}), (3, dict(cuda_graph_max_bs=3))])
+def test_cuda_no_graph_meets_a_gemm_shape_untimed(tiny_routed, monkeypatch, default, options):
+    """Whatever the default depth, every GEMM shape of the graphs captured at start-up and on first use (decode, depth
+    and prefill graphs at depths 1 to 4) has run before the capture: one first met inside it runs cuBLAS for the
+    graph's life, slower than the kernel a warm-up would have chosen (at a default depth
+    of 1 no warm-up ran the shapes of the passes after the first)."""
+    from simpleloop.kernels import gemm
+
+    monkeypatch.setattr(gemm, "_CHOICE", {})
+    monkeypatch.setattr(gemm, "UNTIMED_IN_CAPTURE", set())
+    engine = _engine(tiny_routed, device="cuda", dtype="bfloat16", num_loops=default, max_loops=4, max_running_requests=16,
+                     expert_precision="checkpoint", **options)
+    prompts = random_prompts(6, 5, 60, seed=2)
+    for depths in ([d] * 6 for d in (2, 3, 4, 1)):
+        engine.generate(input_ids=prompts, sampling_params=[dict(max_new_tokens=5, temperature=0.0, num_loops=d) for d in depths])
+        engine.generate(input_ids=prompts[:1], sampling_params=dict(max_new_tokens=5, temperature=0.0, num_loops=depths[0]))
+    engine.generate(input_ids=prompts, sampling_params=[dict(max_new_tokens=9, temperature=0.0, num_loops=1 + i % 4) for i in range(6)])
+    assert gemm._CHOICE and not gemm.UNTIMED_IN_CAPTURE, sorted(gemm.UNTIMED_IN_CAPTURE)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_a_batch_past_the_graphs_times_no_gemm_while_serving(tiny_routed, monkeypatch):
+    """Mixed depths past ``cuda_graph_max_bs`` decode eagerly: every row count of a loop's prefix is a GEMM shape of its
+    own. They run untimed (timed beside a full KV pool, they stalled every request and ended in an out-of-memory error)."""
+    from simpleloop.kernels import gemm
+
+    monkeypatch.setattr(gemm, "_CHOICE", {})  # (what earlier tests chose would hide a timing)
+    engine = _engine(tiny_routed, device="cuda", dtype="bfloat16", expert_precision="checkpoint", max_loops=3,
+                     max_running_requests=12, cuda_graph_max_bs=2)
+    prompts = random_prompts(12, 3, 12, seed=1)
+    params = [dict(max_new_tokens=4 + i % 7, temperature=0.0, num_loops=1 + i % 3, ignore_eos=True) for i in range(12)]
+    before = gemm.STATS["timed"] + gemm.STATS["cached"]
+    outs = engine.generate(input_ids=prompts, sampling_params=params)
+    assert [len(o["output_ids"]) for o in outs] == [q["max_new_tokens"] for q in params]
+    assert gemm.STATS["timed"] + gemm.STATS["cached"] == before
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_cuda_depth_graph_matches_eager_mixed_depths(tiny_varloop):
     """A decode batch of mixed depths replays a depth graph (model_executor/depth_graph.py): the rel-bias backend
@@ -1104,19 +1176,33 @@ def tiny64(tmp_path_factory):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_checkpoint_precision_in_float32_matches_cpu_reference(tiny_routed):
-    """``dtype="float32"`` on the experts' packed weights, on a model whose bf16 engine runs the TRT-LLM-gen GEMMs: those
-    read a row as pairs of bf16 values, so another dtype keeps the Triton kernels (it ran them, on garbage); float16,
-    which no fused kernel of this model takes, is refused."""
-    from conftest import full_logits
+def test_cuda_two_engines_of_one_gpu_serve_at_once(tiny_routed):
+    """Two MoE engines on one GPU, each generating from a thread of its own at the same time (``utils/device.device_turns``):
+    the routing's counters and the expert GEMMs' metadata are the device's, and read across engines they were addresses
+    of nothing (an illegal memory access)."""
+    from test_engine import _two_at_once
 
-    prompt = random_prompts(1, 20, 20, seed=4)[0]
-    ref = full_logits(_engine(tiny_routed, expert_precision="checkpoint"), prompt)
-    got = full_logits(_engine(tiny_routed, device="cuda", dtype="float32", expert_precision="checkpoint"), prompt)
-    a, b = torch.log_softmax(ref, -1), torch.log_softmax(got, -1)
-    assert float((a.argmax(-1) == b.argmax(-1)).float().mean()) >= 0.9 and float((a - b).abs().median()) < 0.05
-    with pytest.raises(ValueError, match="float16"):
-        _engine(tiny_routed, device="cuda", dtype="float16", expert_precision="checkpoint")
+    kw = dict(device="cuda", dtype="bfloat16", expert_precision="checkpoint", disable_radix_cache=True)
+    got, want = _two_at_once(_engine(tiny_routed, **kw), _engine(tiny_routed, **kw))
+    assert got == want
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_the_trtllm_gemms_run_in_bf16_engines_only(tiny_routed):
+    """The TRT-LLM-gen expert GEMMs read a row's activations as pairs of bf16 values: a ``dtype="float32"`` engine keeps the
+    Triton kernels (it ran them, on garbage), and float16 / float64, which this model's fused kernels do not take, are
+    refused."""
+    def on_trtllm(dtype):
+        engine = _engine(tiny_routed, device="cuda", dtype=dtype, expert_precision="checkpoint")
+        out = engine.generate(input_ids=[3, 4, 5, 6, 7], sampling_params={"max_new_tokens": 4, "temperature": 0.0,
+                                                                          "return_logprob": True})
+        assert all(-30 < lp <= 0 for lp in out["meta_info"]["output_token_logprobs"])
+        return {m.w13.bmm_data is not None for m in engine.runner.model.modules() if type(m).__name__ == "Experts"}
+
+    assert on_trtllm("bfloat16") == {torch.cuda.get_device_capability()[0] == 10} and on_trtllm("float32") == {False}
+    for dtype in ("float16", "float64"):
+        with pytest.raises(ValueError, match=dtype):
+            _engine(tiny_routed, device="cuda", dtype=dtype, expert_precision="checkpoint")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

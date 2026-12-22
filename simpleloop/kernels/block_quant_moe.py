@@ -36,6 +36,7 @@ from triton.language.extra import libdevice
 
 from simpleloop.kernels.inkling_triton import _p2, _tanh_f32, moe_align, router_topk
 from simpleloop.kernels.triton_ops import _pdl_wait, _round_to, pdl
+from simpleloop.kernels import scratch_dict
 from simpleloop.kernels import triton_ops as T_OPS
 from simpleloop.layers.block_quant import pack_split4  # noqa: F401 (re-exported: the Hopper kernels' layout)
 
@@ -1089,7 +1090,7 @@ def qmoe_tiles(native: bool, swap: bool, fmt: int, gated: bool, k: int) -> tuple
 
 
 _DESC: dict = {}
-_COUNTERS: dict = {}
+_COUNTERS: dict = scratch_dict()
 # split K while a GEMM has this few routed rows: one token (B200, NVFP4: a whole MoE call
 # 27.3 -> 24.8 us at 2 splits; no gain from two tokens on); the split sums run in a fixed
 # order, so results stay deterministic

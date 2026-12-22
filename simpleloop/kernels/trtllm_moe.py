@@ -47,14 +47,15 @@ import triton
 import triton.language as tl
 
 from triton.language.extra import libdevice
-from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
+from triton.language.extra.cuda import gdc_wait
 
 from simpleloop.kernels.block_quant_moe import (
     _FLT_MAX, FMT, ROUTER_GEMV_MAX_TOKENS, _atom_offset, _e2m1_index, _e2m1_value, _e2m1x2_hw, _mxfp8_blocks, _nvfp4_packed,
     _router_gemv_kernel, _sigmoid_approx, _tanh_approx, _tanh_f32, hw_e2m1,
 )
 from simpleloop.kernels.inkling_triton import _p2
-from simpleloop.kernels.triton_ops import _pdl_wait, _round_to, pdl
+from simpleloop.kernels.triton_ops import _pdl_wait, _round_to, pdl, release_dependents
+from simpleloop.kernels import scratch_dict
 from simpleloop.kernels import triton_ops as T_OPS
 
 _SOURCE = os.path.join(os.path.dirname(__file__), "csrc", "trtllm_bmm.cu")
@@ -741,7 +742,7 @@ def _route_place_kernel(Xw, s_xw, Logits, s_lt, Bias, Sync, Ids, Gam, AQ, AS, RS
                         KA: tl.constexpr, KB: tl.constexpr, TOPK: tl.constexpr, TOPKP: tl.constexpr,
                         EP: tl.constexpr, HAS_BIAS: tl.constexpr, FMT: tl.constexpr, TILE: tl.constexpr,
                         NTP: tl.constexpr, NT: tl.constexpr, LA: tl.constexpr, LB: tl.constexpr,
-                        HW: tl.constexpr, BLOCK: tl.constexpr, EARLY: tl.constexpr, XPRE: tl.constexpr,
+                        HW: tl.constexpr, BLOCK: tl.constexpr, XPRE: tl.constexpr,
                         USE_PDL: tl.constexpr, PACK: tl.constexpr = False):
     """Routing and the gate/up operand of up to 64 tokens in one launch, a program per token
     (the three launches of ``_route_count_kernel``, ``_bmm_offsets_kernel`` and
@@ -754,15 +755,15 @@ def _route_place_kernel(Xw, s_xw, Logits, s_lt, Bias, Sync, Ids, Gam, AQ, AS, RS
        routing of the whole batch;
     3. from the masks every program derives the same layout: an expert's rows are its
        tokens in token order (rank = set bits below the token's), segments padded to TILE
-       rows in expert order. The token stores its quantized row at its TOPK rows; token 0
+       rows in expert order. The token stores its quantized row at its TOPK rows; every program
        stores the GEMMs' tile metadata (``_bmm_offsets_kernel``'s); the last program to
        finish clears the masks and the counter.
 
     The launch is cooperative (programs wait for each other); with one token there is
-    nothing to wait for. The dependent launch (the expert GEMM) reads its tile count before
-    it waits, so it may start only once the metadata is stored: with EARLY every program
-    stores the metadata (the same values) and then lets it start; without, token 0 stores
-    them and it starts when the programs exit. The selection bias and the weights' outer
+    nothing to wait for. The dependent launch (the expert GEMM) reads its tile count and the tiles'
+    experts before it waits, so it may start only once they are stored and visible: every program
+    stores the metadata (the same values) and then lets it start behind a release fence
+    (``release_dependents``). The selection bias and the weights' outer
     scale are loaded before the PDL wait (no kernel writes them). With XPRE the row is also
     read and quantized before the wait, while the router kernel runs: the row was written two
     launches back, and the launch in between (the router, a kernel of ours) lets this one
@@ -872,23 +873,21 @@ def _route_place_kernel(Xw, s_xw, Logits, s_lt, Bias, Sync, Ids, Gam, AQ, AS, RS
     pos = start + libdevice.popc(masks & (bit - 1))  # this token's row in each expert's segment
     # the GEMMs' tile metadata (``_bmm_offsets_kernel``'s), the same values from every
     # program: each has stored them before it lets the dependent launch start
-    if EARLY or token == 0:
-        nt = tl.sum(ntile, 0)
-        tl.store(Tiles + 2 * ctas, nt)
-        tl.store(Tiles + 2 * ctas + 1, nt * TILE)
-        oj = tl.arange(0, NTP)
-        b = tile0[:, None] + oj[None, :]
-        mine = em[:, None] & (oj[None, :] < ntile[:, None])
-        tl.store(Tiles + b, tl.broadcast_to(oe[:, None], (EP, NTP)), mask=mine)
-        tl.store(Tiles + ctas + b, tl.minimum((b + 1) * TILE, (start + counts)[:, None]), mask=mine)
-        for b0 in range(0, ctas, BLOCK):
-            ob = b0 + tl.arange(0, BLOCK)
-            unused = (ob >= nt) & (ob < ctas)
-            tl.store(Tiles + ob, tl.zeros([BLOCK], tl.int32), mask=unused)
-            tl.store(Tiles + ctas + ob, ob * TILE, mask=unused)
-    if EARLY:
-        tl.debug_barrier()
-        gdc_launch_dependents()
+    nt = tl.sum(ntile, 0)
+    tl.store(Tiles + 2 * ctas, nt)
+    tl.store(Tiles + 2 * ctas + 1, nt * TILE)
+    oj = tl.arange(0, NTP)
+    b = tile0[:, None] + oj[None, :]
+    mine = em[:, None] & (oj[None, :] < ntile[:, None])
+    tl.store(Tiles + b, tl.broadcast_to(oe[:, None], (EP, NTP)), mask=mine)
+    tl.store(Tiles + ctas + b, tl.minimum((b + 1) * TILE, (start + counts)[:, None]), mask=mine)
+    for b0 in range(0, ctas, BLOCK):
+        ob = b0 + tl.arange(0, BLOCK)
+        unused = (ob >= nt) & (ob < ctas)
+        tl.store(Tiles + ob, tl.zeros([BLOCK], tl.int32), mask=unused)
+        tl.store(Tiles + ctas + ob, ob * TILE, mask=unused)
+    if USE_PDL:
+        release_dependents(NT)
     dstv = tl.sum(tl.where(iv[:, None] == oe[None, :], pos[None, :], 0), 1)  # [TOPKP]
     tl.store(Src2Dst + a, dstv, mask=km)
     tl.store(Dst2Src + dstv, a.to(tl.int32), mask=km)
@@ -987,7 +986,7 @@ def _row_lanes(k_head: int, k_tail: int, g: int, max_lanes: int, lanes: int = 1)
 
 
 # --------------------------------------------------------------------- MoE
-_COUNTERS: dict = {}
+_COUNTERS: dict = scratch_dict()
 
 
 def _counters(device, num_experts: int) -> torch.Tensor:
@@ -1063,13 +1062,12 @@ _WARM_TOKENS = {8: 1, 16: 64, 32: 256, 64: 512, 128: 2048, 256: 8192}
 # (``_route_place_kernel``); SIMPLELOOP_FUSED_ROUTE=0 keeps the three launches
 FUSED_ROUTE_MAX_TOKENS = 64
 _FUSED_ROUTE = os.environ.get("SIMPLELOOP_FUSED_ROUTE", "1") == "1"
-_FUSED_ROUTE_EARLY = True  # the expert GEMM starts once the tile metadata is stored (tests run both)
 # the fused launch's top-k rounds as one max over packed keys (``_route_place_kernel``'s PACK); SIMPLELOOP_ROUTE_PACKED=0:
 # argmax and sum per round
 ROUTE_PACKED = os.environ.get("SIMPLELOOP_ROUTE_PACKED", "1") == "1"
 # token counts that reach the fused launch's other variants (several tokens; token tile 16)
 _WARM_FUSED_TOKENS = (2, 32)  # (64, tile 16, is in _WARM_TOKENS)
-_SYNC: dict = {}
+_SYNC: dict = scratch_dict()
 
 
 def _route_sync(device, num_experts: int) -> torch.Tensor | None:
@@ -1147,7 +1145,7 @@ def trtllm_moe(x: torch.Tensor, router_w: torch.Tensor, router_b, top_k: int, ro
             float(route_scale), KA=ka, KB=kb, TOPK=top_k, TOPKP=_p2(top_k), EP=_p2(num_e),
             HAS_BIAS=router_b is not None, FMT=FMT[w13.kind], TILE=tile,
             NTP=triton.cdiv(FUSED_ROUTE_MAX_TOKENS, 8), NT=nt, LA=la, LB=lb, HW=hw, BLOCK=128,
-            EARLY=_FUSED_ROUTE_EARLY and pdl(x)["USE_PDL"], XPRE=T_OPS.preload("route_row"), PACK=ROUTE_PACKED,
+            XPRE=T_OPS.preload("route_row"), PACK=ROUTE_PACKED,
             num_warps=nt // 32, enable_fp_fusion=False, launch_cooperative_grid=t > 1, **pdl(x))
     elif words:
         nt, la, lb = lanes

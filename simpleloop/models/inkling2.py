@@ -841,6 +841,7 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         self.swiglu_math = runtime.swiglu_math
         tc = self.tc = text_config(config)
         self.loop_start, self.loop_end, _, _ = loop_range(tc)
+        self._fused_msg_queries: torch.Tensor | None = None  # (``_pack_message_queries``)
         self.model = nn.Module()
         self.model.llm = InklingTextModel(tc)
         # (registered after the text model: its parameters come first, so dummy weights are drawn as before)
@@ -883,16 +884,23 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         qs, kvs = llm.middle_cycle_cross_pass_queries, llm.middle_cycle_cross_pass_kv_queries
         return torch.stack([qs[2 * j], kvs[2 * j], kvs[2 * j + 1], qs[2 * j + 1]])
 
+    @torch.no_grad()
+    def _pack_message_queries(self) -> None:
+        """[L, 4, H]: every loop layer's message queries, which ``_fused_messages`` reads together; made at load, or
+        refreshed in place. (Made at its first use, the copy of an engine whose default depth is 1 was a node of its first
+        depth graph, and every other forward of two loops or more read it before that graph had run.)"""
+        q = torch.stack([self._message_queries(k) for k in range(self.loop_end - self.loop_start)])
+        if self._fused_msg_queries is None:
+            self._fused_msg_queries = q
+        else:
+            self._fused_msg_queries.copy_(q)
+
     def _fused_messages(self, prev_blocks, prev_h, layers: slice, eps: float):
         """Messages of the loop layers ``layers`` for the next pass: (m32 [L, 4, T, H] fp32,
         g_in [L, 4, T, 2H] with the normalised messages in the second halves)."""
         from simpleloop.kernels import inkling_triton as K
 
-        cache = getattr(self, "_fused_msg_queries", None)
-        if cache is None:
-            n = self.loop_end - self.loop_start
-            cache = self._fused_msg_queries = torch.stack([self._message_queries(k) for k in range(n)])
-        q = cache[layers]
+        q = self._fused_msg_queries[layers]
         nl = q.shape[0]
         t, hid = prev_h.shape
         m32 = torch.empty(nl, 4, t, hid, dtype=torch.float32, device=prev_h.device)
@@ -1216,13 +1224,14 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         """Pack weights for the fused CUDA path (views, no extra memory, except the split
         router / message weights of ``refresh_derived``); after loading."""
         weight = self.model.llm.embed.weight
-        if weight.dtype == torch.float16 and use_triton(weight):
-            raise ValueError("dtype='float16' is not supported on this model's fused kernels: use 'bfloat16' (the "
-                             "checkpoint's), or disable_fused_kernels=True")
+        if weight.dtype in (torch.float16, torch.float64) and use_triton(weight):
+            raise ValueError(f"dtype={str(weight.dtype).split('.')[-1]!r} is not supported on this model's fused kernels: use "
+                             "'bfloat16' (the checkpoint's), or disable_fused_kernels=True")
         for layer in self.model.llm.layers:
             layer._fused = None
             layer.prepare_fused()
         self._fused_msg_queries = None
+        self._pack_message_queries()
         approx = resolve_swiglu_approx(self.swiglu_math, self.model.llm.embed.weight.device)
         for mod in self.modules():
             if isinstance(mod, InklingMoE):
@@ -1249,6 +1258,7 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         updates, e.g. a training step; graphs stay valid)."""
         for layer in self.model.llm.layers:
             layer.refresh_derived()
+        self._pack_message_queries()
 
     @torch.no_grad()
     def init_dummy_weights(self, seed: int = 0) -> None:
