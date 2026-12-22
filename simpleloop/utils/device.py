@@ -9,11 +9,26 @@ PyTorch's caching host allocator keeps the pinned block alive until the copy is 
 
 from __future__ import annotations
 
+import threading
+
 import torch
 
 
 def _cuda(device) -> bool:
     return torch.device(device).type == "cuda"
+
+
+_TURNS: dict[int, "threading.RLock"] = {}  # CUDA device index -> the lock of the engine that runs there
+
+
+def device_turns(devices) -> list:
+    """The locks of the CUDA devices among ``devices``, in one order for every caller. One engine of a process runs on a
+    device at a time (``Engine.hold_devices``): the kernels' scratch (counters, sync words) is per device, not per
+    engine, so the launches of two engines, each driven by a thread of its own, would interleave on the device and read
+    each other's (two engines generating at once on one GPU ended in illegal memory accesses). Re-entrant: one thread's
+    launches do not interleave."""
+    index = {torch.cuda.current_device() if d.index is None else d.index for d in map(torch.device, devices) if _cuda(d)}
+    return [_TURNS.setdefault(i, threading.RLock()) for i in sorted(index)]
 
 
 def pinned(data, dtype: torch.dtype) -> torch.Tensor:

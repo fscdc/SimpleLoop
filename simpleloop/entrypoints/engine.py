@@ -8,8 +8,10 @@ it can move behind a process boundary (and an HTTP server) without changes.
 from __future__ import annotations
 
 import contextlib
+import copy
 import itertools
 import logging
+import threading
 import time
 from typing import Any
 
@@ -18,8 +20,9 @@ from simpleloop.kernels import jit_variants
 from simpleloop.managers.io_struct import SamplingParams
 from simpleloop.managers.schedule_batch import Req, request_depth
 from simpleloop.managers.scheduler import Scheduler
-from simpleloop.model_executor.model_runner import ModelRunner
+from simpleloop.model_executor.model_runner import ModelRunner, engine_devices
 from simpleloop.multimodal import expand_prompt, make_items
+from simpleloop.utils.device import device_turns
 from simpleloop.utils.hf_config import HFConfig, resolve_model_path
 from simpleloop.utils.tokenizer import load_tokenizer
 
@@ -58,8 +61,18 @@ class Engine:
             # then the settings a search chose for this machine and model (python -m simpleloop.profile MODEL)
             kwargs, self.tuned = tuned.fill_kwargs(kwargs, hf_config)
         else:
+            # (a copy: start-up resolves arguments in place, and the caller's may describe another engine next)
+            server_args = copy.copy(server_args)
             self.tuned = tuned.fill_args(server_args, hf_config)
         self.args = server_args or ServerArgs(**kwargs)
+        self._turns = device_turns(engine_devices(self.args))
+        with self.hold_devices():
+            self._start(hf_config)
+
+    def _start(self, hf_config: HFConfig | None) -> None:
+        """Build the runner and the scheduler of ``args``, and run what start-up runs."""
+        from simpleloop.tuning import tuned
+
         # the Triton kernel variants the start-up's runs miss are compiled at its end, not while serving
         # (kernels/jit_variants.py)
         with jit_variants.recording() as jit_rec:
@@ -90,6 +103,9 @@ class Engine:
         if jit_rec is not None:
             logger.info("start-up: %d Triton kernel variants compiled ahead of serving (%.1fs)", n, secs)
         self._rid = itertools.count()
+        self._serving = threading.Lock()  # one ``generate`` call at a time (calls from several threads take turns)
+        self._server: int | None = None  # the thread of the call that runs
+        self._call: list[Req] = []  # the requests of the ``generate`` call that runs, or did not return (``release_call``)
         # the machine-dependent settings and who decided each (config/settings.py)
         for name in (self.tuning or {}).get("args_applied") or {}:
             d = self.runner.settings.decisions.get(name)
@@ -192,7 +208,7 @@ class Engine:
         for ids, p, items, depth, auto in prepared:
             rid = str(next(self._rid))
             for j in range(p.n):
-                req = Req(
+                reqs.append(Req(
                     rid=rid if p.n == 1 else f"{rid}.{j}",
                     origin_input_ids=list(ids),
                     sampling_params=p,
@@ -201,24 +217,58 @@ class Engine:
                     mm_items=items,
                     auto_depth=auto,
                     returns_together=together,
-                )
-                self.scheduler.add_request(req)
-                reqs.append(req)
+                ))
+        me = threading.get_ident()  # (before the lock: no call in between where a signal handler could run)
+        if self._serving.locked() and self._server == me:
+            raise RuntimeError("generate was called inside a generate call of the same thread (a signal handler?)")
+        with self._serving, self.hold_devices():
+            self._server = me
+            try:
+                self._run(reqs)
+            finally:
+                self._server = None  # (before the lock is free: the next owner has not put its own yet)
+        outs = [self._output(r) for r in reqs]
+        # one output per request, prompt-major (all samples of prompt 0, then prompt 1, ...)
+        return outs[0] if single and len(outs) == 1 else outs
+
+    def _run(self, reqs: list[Req]) -> None:
+        """Serve a call's requests until all have ended."""
+        self.release_call()  # (the cleanup of an interrupted call was interrupted too)
+        self._call = reqs
         try:
+            for req in reqs:
+                self.scheduler.add_request(req)
             while not all(r.finished for r in reqs):
                 self.scheduler.step()
             self.scheduler.flush()  # release requests whose last (discarded) step was still in flight
         except BaseException:
-            # (a request that can never be admitted, an interrupt): the call's requests leave the scheduler and
-            # give their memory back, so the engine serves the next call
+            # (a request that can never be admitted, an error or an interrupt inside a step): the call's requests leave
+            # the scheduler and give their memory back, so the engine serves the next call
             try:
-                self.scheduler.abort(reqs)
+                self.release_call()
             except Exception:
                 logger.exception("could not release the requests of a failed generate call")
             raise
-        outs = [self._output(r) for r in reqs]
-        # one output per request, prompt-major (all samples of prompt 0, then prompt 1, ...)
-        return outs[0] if single and len(outs) == 1 else outs
+        self._call = []
+
+    def hold_devices(self) -> contextlib.ExitStack:
+        """Wait until no other engine of the process runs on this one's GPUs, and keep them until the returned context
+        closes (``device_turns``): while an engine is built, for a ``generate`` call, and while an ``EngineLoop`` has
+        requests."""
+        with contextlib.ExitStack() as held:
+            for turn in self._turns:
+                held.enter_context(turn)
+            return held.pop_all()
+
+    def release_call(self) -> None:
+        """Take what is left of the last ``generate`` call out of the scheduler, where it did not return: its requests
+        and the step in flight behind them (after a step that raised or was interrupted: ``Scheduler.recover``)."""
+        if self._call:
+            self.scheduler.abort(self._call)
+            self.scheduler.flush()
+        else:
+            self.scheduler.recover()
+        self._call = []
 
     def _images(self, image_data: Any, n: int, single: bool) -> list:
         """``image_data`` as one list of images (possibly empty) per prompt."""

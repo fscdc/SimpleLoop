@@ -698,3 +698,21 @@ def test_an_engine_on_two_devices_is_served_from_another_thread(kw):
     res = subprocess.run([sys.executable, "-c", _SERVED_FROM_ANOTHER_THREAD, json.dumps(kw)], capture_output=True,
                          text=True, timeout=900, cwd=ROOT)
     assert res.returncode == 0 and res.stdout.strip().endswith("ok"), res.stderr[-3000:]
+
+
+@two_gpus
+def test_a_recovery_keeps_each_devices_stream():
+    """After an interrupted call the thread is on the first device's default stream and on the split's own stream of the
+    later one (``LayerSplit``: what is captured there runs on it), and the next call gives the same tokens and bits."""
+    from conftest import interrupts
+
+    engine = strong_engine("nanbeige", _cfg("nanbeige", **KERNEL_SHAPES["nanbeige"]), device_map="cuda:0,cuda:1",
+                           disable_radix_cache=True, max_running_requests=8, **BF16)
+    prompts = random_prompts(5, 6, 20, seed=4)
+    want = _ids_and_logprobs(engine.generate(input_ids=prompts, sampling_params=_greedy()))
+    for line in (900, 4000, 9000):
+        with interrupts(line) as hit, pytest.raises(KeyboardInterrupt):
+            engine.generate(input_ids=prompts, sampling_params=_greedy())
+        assert hit and torch.cuda.current_stream("cuda:1") == engine.runner.split.streams[1]
+        assert torch.cuda.current_stream("cuda:0") == torch.cuda.default_stream("cuda:0")
+        assert _ids_and_logprobs(engine.generate(input_ids=prompts, sampling_params=_greedy())) == want, hit

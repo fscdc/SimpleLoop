@@ -100,6 +100,9 @@ class BasePrefixCache:
         self.tables = req_to_token_pool.tables
         self.state_ckpt = state_ckpt  # ``state_rows.StateCheckpoints`` (None: every row is written)
 
+    def clear(self) -> None:
+        """Forget every cached prefix; the rows are the caller's to give back (``Scheduler.recover`` clears the pools)."""
+
     def match_prefix(self, namespace: Hashable, key: list[int]):
         return torch.empty(0, dtype=torch.int64), None
 
@@ -228,6 +231,9 @@ class RadixCache(BasePrefixCache):
     def __init__(self, req_to_token_pool: ReqToTokenPool, allocator: TokenToKVPoolAllocator,
                  allocators: list | None = None, windows: list | None = None, state_ckpt=None):
         super().__init__(req_to_token_pool, allocator, allocators, windows, state_ckpt)
+        self.clear()
+
+    def clear(self) -> None:
         self.roots: dict[Hashable, TreeNode] = {}
         self._evictable = 0
 

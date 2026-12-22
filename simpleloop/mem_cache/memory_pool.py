@@ -50,7 +50,10 @@ class ReqToTokenPool:
                        for _ in range(num_families)]
         self.req_to_token = self.tables[0]
         self.dummy_row = size
-        self.free_slots = list(range(size))
+        self.clear()
+
+    def clear(self) -> None:
+        self.free_slots = list(range(self.size))
 
     def available_size(self) -> int:
         return len(self.free_slots)

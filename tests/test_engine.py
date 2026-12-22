@@ -18,10 +18,13 @@ from conftest import (
     full_logits,
     hf_dory,
     hf_dory_to_checkpoint,
+    interrupts,
     random_prompts,
     strong_engine,
 )
 from reference_models import REFERENCES, ouro_shared_kv_logits
+from simpleloop.managers.io_struct import SamplingParams
+from simpleloop.managers.schedule_batch import Req
 
 ATOL = 2e-4
 REF_ARCHS = sorted(REFERENCES)
@@ -370,6 +373,374 @@ def test_a_prompt_that_fits_only_without_its_whole_budget_is_served(whole, monke
         sch.flush()
         assert req.finished_reason == "stop" and req.output_ids == outs[0][:4]
         _assert_no_leak(eng)
+
+
+@pytest.mark.parametrize("kw", [{}, dict(disable_overlap_schedule=True), dict(chunked_prefill_size=8),
+                                dict(page_size=4), dict(disable_radix_cache=True),
+                                dict(max_total_tokens=160, schedule_conservativeness=0.0),
+                                dict(speculative_algorithm="ngram", speculative_num_draft_tokens=3)],
+                         ids=["overlap", "serial", "chunks", "pages", "no_cache", "pressure", "ngram"])
+def test_a_call_interrupted_anywhere_leaves_an_engine_that_serves(kw):
+    """A KeyboardInterrupt at any line of a call (while rows are taken, a forward runs, tokens are committed), also a
+    second one in the cleanup of the first: the next call on the engine gives the oracle's tokens, for the interrupted
+    call's prompts and for longer ones that share their prefixes (no row that no forward wrote is in the prefix
+    cache), and every row comes back (``Scheduler.recover``)."""
+    engine = strong_engine("ouro", max_running_requests=4, **kw)
+    prompts = random_prompts(6, 6, 20, seed=11)
+    longer = [p + [7, 3, 5] for p in prompts]
+    params = [_greedy(4 + i) for i in range(6)]
+    with interrupts(10**9):  # (traced, as the interrupted calls)
+        want = engine.generate(input_ids=longer, sampling_params=params)
+    _check_against_oracle(engine, longer, want)
+    places, twice = set(), 0
+    for k in range(30):
+        with interrupts(150 + 397 * k, cleanup=1 + 7 * k if k % 3 == 2 else None) as hit:
+            try:
+                engine.generate(input_ids=prompts, sampling_params=params)
+            except KeyboardInterrupt:
+                pass
+        places.update(hit)
+        twice += len(hit) == 2
+        if len(hit) < 2:
+            assert not hit or not engine.scheduler.has_work(), hit
+            _assert_no_leak(engine)
+        outs = engine.generate(input_ids=longer, sampling_params=params)
+        assert [o["output_ids"] for o in outs] == [o["output_ids"] for o in want], hit
+        _assert_no_leak(engine)
+    assert len(places) >= 15 and twice >= 3, (places, twice)
+
+
+def test_a_recovery_interrupted_at_its_last_lines_is_done_again():
+    """A second interrupt at each line of ``Scheduler._empty``, the end of ``recover``: the scheduler stays torn until
+    the last of them, so the next call recovers it (one that looked whole there, with requests whose rows are gone,
+    never returned)."""
+    engine = strong_engine("ouro", max_running_requests=2)
+    prompts, params = random_prompts(3, 6, 12, seed=9), _greedy(6)
+    want = [o["output_ids"] for o in engine.generate(input_ids=prompts, sampling_params=params)]
+    for n in range(1, 60):
+        with interrupts(1500, cleanup=n, cleanup_within="_empty") as hit, pytest.raises(KeyboardInterrupt):
+            engine.generate(input_ids=prompts, sampling_params=params)
+        assert hit
+        if len(hit) == 1:
+            break
+        assert engine.scheduler._torn, hit
+        assert [o["output_ids"] for o in engine.generate(input_ids=prompts, sampling_params=params)] == want, hit
+        _assert_no_leak(engine)
+    assert n > 15
+
+
+def test_a_call_whose_cleanup_never_ran_leaves_nothing_to_the_next(monkeypatch):
+    """An interrupt between two steps and another before the cleanup's first line: the scheduler is whole and still holds
+    the call's requests. The next call takes them out before it queues its own (``Engine.release_call``)."""
+    engine = strong_engine("ouro", max_running_requests=2)
+    sch, prompts, params = engine.scheduler, random_prompts(3, 6, 12, seed=9), _greedy(6)
+    want = [o["output_ids"] for o in engine.generate(input_ids=prompts, sampling_params=params)]
+    step, seen = sch.step, []
+
+    def interrupted():
+        step()
+        if len(seen) < 3:
+            seen.append(None)
+            return
+        raise KeyboardInterrupt
+
+    def lost(reqs):
+        if reqs:  # (not the look for an earlier call's requests, at the start)
+            monkeypatch.undo()
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(sch, "step", interrupted)
+    monkeypatch.setattr(sch, "abort", lost)
+    with pytest.raises(KeyboardInterrupt):
+        engine.generate(input_ids=prompts, sampling_params=params)
+    left = list(engine._call)
+    assert sch.has_work() and not sch._torn and len(left) == 3
+    assert [o["output_ids"] for o in engine.generate(input_ids=prompts, sampling_params=params)] == want
+    assert "abort" in {q.finished_reason for q in left} and all(q.finished for q in left) and not engine._call
+    _assert_no_leak(engine)
+
+
+def test_an_interrupt_behind_a_calls_last_step_leaves_no_step_in_flight():
+    """Every request has ended (by stop tokens) and a discarded step is in flight: the cleanup commits it."""
+    engine = strong_engine("ouro", max_running_requests=2)
+    sch, prompts = engine.scheduler, random_prompts(2, 6, 12, seed=9)
+    outs = engine.generate(input_ids=prompts, sampling_params=_greedy(12))
+    stops = [{**_greedy(12), "stop_token_ids": [o["output_ids"][4]]} for o in outs]
+    step = sch.step
+
+    def last():
+        out = step()
+        if sch._inflight is not None and all(q.finished for q in engine._call):
+            sch.step = step
+            raise KeyboardInterrupt
+        return out
+
+    sch.step = last
+    with pytest.raises(KeyboardInterrupt):
+        engine.generate(input_ids=prompts, sampling_params=stops)
+    assert not sch.has_work()
+    _assert_no_leak(engine)
+
+
+def test_a_hard_abort_ends_a_prompt_that_rides_in_mixed_steps():
+    """``Scheduler.abort`` of a request whose prompt is part-way through mixed steps: it leaves with its rows (it stayed
+    in the scheduler and went on to its prompt's end)."""
+    engine = strong_engine("ouro", max_running_requests=4)
+    sch = engine.scheduler
+    reqs = _requests(engine, random_prompts(2, 10, 12, seed=2), n=30)
+    sch.add_request(reqs[0])
+    while len(reqs[0].output_ids) < 3:
+        sch.step()
+    sch.flush()
+    ride = reqs[1]
+    sch.add_request(ride)
+    sch.waiting.remove(ride)
+    assert sch._init_req_memory(ride)
+    sch._ride = ride
+    sch.abort([ride])
+    assert ride.finished_reason == "abort" and sch._ride is None
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert reqs[0].finished_reason == "length" and not ride.output_ids
+    _assert_no_leak(engine)
+
+
+def _two_at_once(a, b, rounds=3):
+    """Two engines, each serving calls from a thread of its own at the same time: their outputs, and those of the calls
+    alone before."""
+    import threading
+
+    prompts, sp = random_prompts(6, 5, 40, seed=8), {"max_new_tokens": 12, "temperature": 0.0, "ignore_eos": True}
+
+    def serve(engine, out):
+        for _ in range(rounds):
+            out.append([o["output_ids"] for o in engine.generate(input_ids=prompts, sampling_params=sp)])
+
+    want, got = ([], []), ([], [])
+    serve(a, want[0]), serve(b, want[1])
+    threads = [threading.Thread(target=serve, args=x) for x in ((a, got[0]), (b, got[1]))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return got, want
+
+
+def test_two_engines_of_one_gpu_take_turns():
+    """Two engines that share a device (``device_turns``, by hand here: the CPU has none) and serve at the same time, each
+    from its own thread: one runs at a time, a call as a whole, an ``EngineLoop`` as long as it has requests, and a loop
+    that waits for requests keeps nothing."""
+    import threading
+
+    from simpleloop.entrypoints.engine_loop import EngineLoop, GenerateRequest
+
+    a, b = strong_engine("ouro", disable_radix_cache=True), strong_engine("ouro", disable_radix_cache=True)
+    a._turns = b._turns = [threading.RLock()]
+    steps = []  # (the engines' steps in the order they ran)
+    for name, engine in (("a", a), ("b", b)):
+        engine.scheduler.step = lambda step=engine.scheduler.step, name=name: (steps.append(name), step())[1]
+    got, want = _two_at_once(a, b)
+    assert got == want
+    mine = steps[len(steps) // 2:]
+    assert mine.count("a") == mine.count("b") and sum(x != y for x, y in zip(mine, mine[1:])) <= 5  # (3 calls each)
+
+    ended = threading.Event()
+    loop = EngineLoop(a, lambda batch: any(o[3] is not None for o in batch) and ended.set()).start()
+    assert loop.ready.wait(30)
+    b.generate(input_ids=[5, 6, 7], sampling_params={"max_new_tokens": 2})  # (the loop is idle)
+    with b.hold_devices():
+        steps.clear()
+        loop.submit([GenerateRequest("r", [5, 6, 7], {"max_new_tokens": 3, "ignore_eos": True})])
+        assert not ended.wait(0.3) and not steps
+    assert ended.wait(30) and set(steps) == {"a"}
+    loop.shutdown()
+    assert loop.error is None and a._turns[0].acquire(blocking=False)
+    a._turns[0].release()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_two_engines_of_one_gpu_serve_at_once():
+    """On one GPU the launches of two engines driven at the same time by two threads interleaved, and their kernels shared
+    their scratch: illegal memory accesses, the process lost (Inkling's MoE; ``test_inkling.py`` runs that)."""
+    kw = dict(device="cuda", dtype="bfloat16", disable_radix_cache=True)
+    a, b = strong_engine("ouro", **kw), strong_engine("ouro", **kw)
+    assert a._turns and a._turns == b._turns
+    got, want = _two_at_once(a, b)
+    assert got == want
+
+
+def test_calls_from_several_threads_take_turns():
+    """``Engine.generate`` from three threads at once: each call gets its own tokens (interleaved calls stepped one
+    scheduler from two threads: wrong tokens, rows lost)."""
+    import threading
+
+    engine = strong_engine("ouro", max_running_requests=4)
+    calls = [random_prompts(4, 6, 14, seed=s) for s in range(3)]
+    want = [[o["output_ids"] for o in engine.generate(input_ids=c, sampling_params=_greedy(12))] for c in calls]
+    got = [[] for _ in calls]
+
+    def serve(i):
+        for _ in range(4):
+            got[i].append([o["output_ids"] for o in engine.generate(input_ids=calls[i], sampling_params=_greedy(12))])
+
+    threads = [threading.Thread(target=serve, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert got == [[w] * 4 for w in want]
+    _assert_no_leak(engine)
+
+
+def test_a_generate_call_inside_a_generate_call_of_its_thread_is_refused():
+    """As a signal handler may: an error, not a wait for its own lock; the outer call goes on."""
+    class Lock:  # (one that fails where the engine's own would wait for ever)
+        def __init__(self):
+            self.locked = (lock := engine._serving).locked
+            self.lock = lock
+
+        def __enter__(self):
+            assert self.lock.acquire(timeout=10), "the call waits for the call it is in"
+
+        def __exit__(self, *exc):
+            self.lock.release()
+
+    engine = strong_engine("ouro", max_running_requests=2)
+    engine._serving = Lock()
+    prompts, step, refused = random_prompts(2, 6, 12, seed=9), engine.scheduler.step, []
+    want = [o["output_ids"] for o in engine.generate(input_ids=prompts, sampling_params=_greedy(6))]
+
+    def inside():
+        if not refused:
+            with pytest.raises(RuntimeError, match="inside a generate call") as e:
+                engine.generate(input_ids=prompts, sampling_params=_greedy(2))
+            refused.append(e)
+        return step()
+
+    engine.scheduler.step = inside
+    assert [o["output_ids"] for o in engine.generate(input_ids=prompts, sampling_params=_greedy(6))] == want
+    assert refused
+
+
+def _requests(engine, prompts, n=8):
+    r = engine.runner
+    return [Req(rid=str(i), origin_input_ids=list(p), sampling_params=SamplingParams(max_new_tokens=n, temperature=0.0),
+                num_loops=r.default_loops, kv_policy=r.runtime.kv_policy) for i, p in enumerate(prompts)]
+
+
+def test_an_interrupted_step_ends_every_request_and_zeroes_the_scratch():
+    """``Scheduler.abort`` after an interrupted step: requests the caller does not name (another owner's, waiting ones)
+    end too, and the kernels' scratch, which a call stopped half-way leaves dirty, is zero again."""
+    from simpleloop import kernels
+
+    engine = strong_engine("ouro", max_running_requests=2)
+    sch = engine.scheduler
+    device = str(engine.runner.device)
+    scratch = torch.zeros(4, dtype=torch.int32, device=device)
+    kernels._SCRATCH.append({"test_recover": scratch})
+    try:
+        reqs = _requests(engine, random_prompts(4, 6, 12, seed=3))
+        for q in reqs:
+            sch.add_request(q)
+        for _ in range(3):
+            sch.step()
+        with interrupts(60) as hit, pytest.raises(KeyboardInterrupt):
+            sch.step()
+        assert hit
+        scratch.fill_(3)
+        sch.abort(reqs[:1])
+        assert [q.finished_reason for q in reqs] == ["abort"] * 4 and not sch.has_work()
+        # (stopped in the launch of a prefill: its requests have left the queue, and no list holds them yet)
+        reqs, forward = _requests(engine, random_prompts(3, 6, 12, seed=4)), engine.runner.forward
+        for q in reqs:
+            sch.add_request(q)
+
+        def stopped(*args, **kw):
+            engine.runner.forward = forward
+            raise RuntimeError("out of memory")
+
+        engine.runner.forward = stopped
+        with pytest.raises(RuntimeError, match="out of memory"):
+            sch.step()
+        assert len(sch.waiting) < 3 and not sch.running
+        sch.recover()
+        assert [q.finished_reason for q in reqs] == ["abort"] * 3 and not sch.has_work()
+        # (a request the scheduler never had ends too where the caller names it; one that had finished keeps its reason)
+        reqs = _requests(engine, random_prompts(3, 6, 12, seed=5))
+        for q in reqs[:2]:
+            sch.add_request(q)
+        sch.step()
+        reqs[1].finished_reason = "stop"
+        scratch.fill_(3)
+        sch._torn = True
+        sch.abort(reqs)
+        assert [q.finished_reason for q in reqs] == ["abort", "stop", "abort"]
+        assert all(q.req_pool_idx is None and q.kv_committed_len == 0 for q in reqs)
+        assert not scratch.any()
+        _assert_no_leak(engine)
+        scratch.fill_(3)
+        kernels.zero_scratch(["cuda:0" if device == "cpu" else "cpu"])  # (another engine's devices)
+        assert scratch.tolist() == [3] * 4
+    finally:
+        kernels._SCRATCH.pop()
+
+
+def test_a_request_that_cannot_be_scheduled_leaves_the_scheduler_whole():
+    """``CannotSchedule`` changes nothing: once there is room the request is served, and an abort then ends only the
+    request it names (an engine loop goes on after it)."""
+    from simpleloop.managers.scheduler import CannotSchedule
+
+    engine = strong_engine("ouro", max_running_requests=2, max_total_tokens=64)
+    sch, alloc = engine.scheduler, engine.runner.token_allocator
+    reqs = _requests(engine, random_prompts(2, 10, 10, seed=1))
+    want = engine.generate(input_ids=[q.origin_input_ids for q in reqs], sampling_params=_greedy())
+    sch.tree_cache.clear()
+    alloc.clear()
+    taken = alloc.alloc(60)
+    sch.add_request(reqs[0])
+    with pytest.raises(CannotSchedule):
+        sch.step()
+    alloc.free(taken)
+    sch.add_request(reqs[1])
+    while len(reqs[1].output_ids) < 2:
+        sch.step()
+    sch.abort(reqs[1:])
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert [q.finished_reason for q in reqs] == ["length", "abort"] and reqs[0].output_ids == want[0]["output_ids"]
+    _assert_no_leak(engine)
+
+
+@PAGES
+@pytest.mark.parametrize("dropped", [2, 3])
+def test_rows_past_the_output_go_back_before_the_prefix_cache(page_size, dropped):
+    """A request that ends while steps launched behind its last token hold rows for it: its KV rows run past its prompt
+    and output (a request that joined a decode step from the side stream and stops at its first token is in two steps
+    by then, sync steps too). Here: the last ``dropped`` tokens taken off its output. The prefix cache gets a row per
+    token (a node of more rows than tokens broke the next prompt that went on from it), the others are free."""
+    engine = strong_engine("ouro", page_size=page_size)
+    sch, r = engine.scheduler, engine.runner
+    prompt = random_prompts(1, 13, 13, seed=5)[0]
+    req = Req(rid="0", origin_input_ids=prompt, sampling_params=SamplingParams(max_new_tokens=30, temperature=0.0),
+              num_loops=r.default_loops, kv_policy=r.runtime.kv_policy)
+    sch.add_request(req)
+    while len(req.output_ids) < 8:
+        sch.step()
+    sch.flush()
+    del req.output_ids[-dropped:]
+    assert req.kv_committed_len == req.fill_len - 1 + dropped
+    sch.running.remove(req)
+    req.finished_reason = "stop"
+    sch._release(req)
+    assert all(len(n.key) == len(n.value) for n in sch.tree_cache._iter_nodes())
+    _assert_no_leak(engine)
+    longer = req.fill_ids + [5, 7, 9]
+    out = engine.generate(input_ids=longer, sampling_params=_greedy())
+    assert out["meta_info"]["cached_tokens"] >= req.fill_len - page_size
+    _check_against_oracle(engine, [longer], [out])
+    _assert_no_leak(engine)
 
 
 def _assert_no_leak(engine):
