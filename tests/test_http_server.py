@@ -772,7 +772,7 @@ def test_arrival_hook_takes_requests_during_a_step():
             got.setdefault(rid, []).extend(ids)
 
     loop = EngineLoop(engine, sink=sink, burst_queue=0).start()
-    assert loop.ready.wait(60) and sch.arrival_hook == loop._arrivals
+    assert loop.ready.wait(60) and _until(lambda: sch.arrival_hook == loop._arrivals)
     loop.submit([GenerateRequest("r0", prompts[0], greedy)])
     assert _until(lambda: loop.stats()["finished"] == 12 and loop.stats()["aborted"] == 1)
     loop.shutdown()
@@ -925,6 +925,19 @@ def test_an_engine_loop_after_a_failed_one_starts_afresh():
         _, ends, loop = serve([*prompts[:3], *long], 24, leaves=3)
         assert [ends[i] for i in range(3)] == ["length"] * 3 and loop.error is None, ends
         assert_no_leak(engine)
+
+
+def test_a_refused_request_is_answered_by_a_loop_that_is_told_to_stop():
+    """An idle loop takes a request it refuses and the stop behind it in one intake: the request's error is handed over before
+    the loop ends."""
+    engine = tiny_engine()
+    for _ in range(5):
+        got = []
+        loop = EngineLoop(engine, got.extend).start()
+        assert loop.ready.wait(30) and _until(lambda: engine.scheduler.arrival_hook is not None)
+        loop.submit([GenerateRequest("r", [5, 6, 7], {"max_new_tokens": -3})])
+        loop.shutdown(30)
+        assert [(rid, finish[0]) for rid, _, _, finish in got] == [("r", "error")]
 
 
 def test_a_loop_that_dies_between_steps_leaves_no_request_behind():

@@ -186,6 +186,60 @@ def test_cuda_a_request_that_stops_at_the_token_of_its_prefill_on_the_side_strea
     assert r.token_allocator.available_size() + cached == r.max_total_tokens
 
 
+def _split_beside_a_first_capture(engine):
+    """A prompt of 600 tokens at the default depth that arrives while one request decodes at depth 1, its slot in two halves, and
+    the decode step between them the first of its size at that depth: its graph is captured there. The prompt's tokens then,
+    and with every graph there already."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    sch, r = engine.scheduler, engine.runner
+    runner, prompt = r.graph_runner, random_prompts(1, 600, 600, seed=12)[0]
+    small, there, between = random_prompts(2, 9, 9, seed=13), set(runner.graphs), []
+    capture = runner._capture_one
+
+    def recorded(*args, **kw):
+        between.append(sch._inflight_prefill is not None)
+        return capture(*args, **kw)
+
+    def outputs(behind):
+        reqs = [Req(rid=str(i), origin_input_ids=list(p), num_loops=d, kv_policy=r.runtime.kv_policy,
+                    sampling_params=SamplingParams.from_dict(greedy(n)))
+                for i, (p, d, n) in enumerate([(small[0], 1, 24), (small[1], 1, 6), (prompt, r.default_loops, 16)])]
+        sch.add_request(reqs[0]), sch.add_request(reqs[1])
+        while len(sch.running) < 2:
+            sch.step()
+        for _ in range(behind):
+            sch.step()
+        sch.add_request(reqs[2])
+        while sch.has_work():
+            sch.step()
+        sch.flush()
+        return reqs[2].output_ids
+
+    runner._capture_one = recorded
+    outs = []
+    for behind in range(9):  # (the second request ends after its sixth token: one of them meets the capture)
+        for key in set(runner.graphs) - there:
+            del runner.graphs[key]
+        first = outputs(behind)
+        outs.append((first, outputs(behind)))
+    return outs, between, sch.num_split_prefills
+
+
+@cuda
+def test_cuda_a_graph_captured_between_the_halves_of_a_split_prompt(tiny_varloop):
+    """The capture resets the prefill graphs' inputs: the second half wrote the prompt's later loops to the dummy KV row, and the
+    prompt continued from rows that no forward had written, which went to the prefix cache too."""
+    from test_inkling import _engine
+
+    engine = _engine(tiny_varloop, **BF16, max_loops=3, max_context_len=1024, chunked_prefill_size=1024, max_running_requests=4,
+                     prefill_split_loops=True, prefill_side_stream=False, disable_radix_cache=True)
+    outs, between, splits = _split_beside_a_first_capture(engine)
+    assert splits >= 4 and any(between), (splits, between)
+    assert all(first == again for first, again in outs), outs
+
+
 @cuda
 def test_cuda_split_prefill_graphs_of_a_model_with_state_slots(tiny_varloop):
     """``prefill_split_loops=True`` on Inkling where the side stream is on by the GPU's rule (B200): the model never uses that
@@ -230,6 +284,59 @@ def test_cuda_an_engine_stays_on_the_gpu_that_was_current_when_it_was_built():
     with interrupts(1500), contextlib.suppress(KeyboardInterrupt):
         engine.generate(input_ids=prompt, sampling_params=greedy(8))
     assert engine.generate(input_ids=prompt, sampling_params=greedy(8))["output_ids"] == want
+
+
+@pytest.mark.parametrize("bad", [{"min_p": 1.5}, {"min_p": -0.1}, {"top_p": -0.5}, {"top_p": 0.0}, {"top_p": 1.5},
+                                 {"temperature": -1.0}, {"stop_token_ids": 5}, {"stop_token_ids": ["a"]}], ids=str)
+def test_a_sampling_value_out_of_range_is_refused(bad):
+    """As over HTTP: ``generate`` took them, and with no token left to sample from the step of every request in the batch
+    failed, on a GPU with a device-side assert that ends the process's CUDA."""
+    engine = strong_engine("ouro")
+    with pytest.raises(ValueError, match=next(iter(bad))):
+        engine.generate(input_ids=[5, 6, 7], sampling_params={"max_new_tokens": 3, "temperature": 0.8, **bad})
+    assert len(engine.generate(input_ids=[5, 6, 7], sampling_params={"max_new_tokens": 3, "temperature": 0.8, "top_p": 1.0,
+                                                                     "min_p": 1.0, "stop_token_ids": [1]})["output_ids"]) <= 3
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_cuda_a_layer_split_of_dory_takes_requests_of_different_depths():
+    """Requests of 1 and 2 loops in one batch on a layer split: what a loop carries on unchanged (Dory's ``x``) comes back on the
+    last layer's GPU, and the stopped requests' rows of it were still on the first: every such batch failed."""
+    from test_layer_split import KERNEL_SHAPES, _cfg
+
+    cfg, prompts = _cfg("dory", **KERNEL_SHAPES["dory"]), random_prompts(6, 20, 60, seed=11)
+    params = [greedy(8, num_loops=1 + i % 2) for i in range(6)]
+    one, two = (strong_engine("dory", cfg, dtype="bfloat16", **kw)
+                for kw in (dict(device="cuda:0"), dict(device_map="cuda:0,cuda:1")))
+    want, got = (tokens(e.generate(input_ids=prompts, sampling_params=params)) for e in (one, two))
+    assert agreement(got, want) >= 0.85, (got, want)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_cuda_the_vision_tower_of_an_engine_on_a_second_gpu_has_its_graphs(tmp_path):
+    """PyTorch captures without a stream on one of the process's, on the GPU of its first use: the encoder graphs of an engine on
+    another GPU failed (a warning, and the encoder eager from then on)."""
+    import json
+
+    from safetensors.torch import save_file
+    from transformers.models.inkling2_loop import Inkling2LoopConfig, Inkling2LoopTextConfig
+
+    from simpleloop import Engine
+    from test_inkling import TINY, random_checkpoint
+    from test_inkling_vision import IMG, TINY_VISION, random_vision
+
+    vision, text = dict(TINY_VISION, hidden_size=128), Inkling2LoopTextConfig(**TINY)
+    config = Inkling2LoopConfig(text_config=text.to_dict(), vision_config=vision, image_token_id=IMG).to_dict()
+    config["architectures"] = ["Inkling2LoopForConditionalGeneration"]
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    weights = {**random_checkpoint(text), **random_vision(vision)}
+    save_file({k: v.contiguous() for k, v in weights.items()}, str(tmp_path / "model.safetensors"))
+    on = []
+    for i in range(2):
+        engine = Engine(model_path=str(tmp_path), device=f"cuda:{i}", dtype="bfloat16", skip_tokenizer_init=True,
+                        max_running_requests=4, max_total_tokens=2048, max_context_len=256)
+        on += [m.graphs_on() for m in engine.runner.model.modules() if type(m).__name__ == "InklingVisionTower"]
+    assert on == [True, True]
 
 
 REBUILD = """

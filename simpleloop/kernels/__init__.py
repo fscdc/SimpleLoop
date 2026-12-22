@@ -39,8 +39,8 @@ def zero_scratch(devices) -> None:
     that leaves the counters zeroed (an exception, an interrupt) would spoil the next call's. Not other devices': an engine
     of its own may run there."""
     idle = {(d.type, d.index or 0) for d in map(torch.device, devices)}
-    for tensors in _SCRATCH:
-        for t in tensors.values():
+    for tensors in tuple(_SCRATCH):
+        for t in tuple(tensors.values()):  # (another GPU's thread may add its own meanwhile)
             if (t.device.type, t.device.index or 0) in idle:
                 t.zero_()
 

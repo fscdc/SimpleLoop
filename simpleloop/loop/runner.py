@@ -20,6 +20,12 @@ if TYPE_CHECKING:
 LoopState = dict[str, torch.Tensor]  # every tensor has the token dimension first
 
 
+def _rejoin(looped: torch.Tensor, stopped: torch.Tensor) -> torch.Tensor:
+    """The state of a batch whose first requests ran one more loop. (A layer split: that loop's state may come back on another
+    device than the one before it left the stopped requests' rows on, as Dory's ``x`` does.)"""
+    return torch.cat([looped, stopped.to(looped.device)], dim=0)
+
+
 class LoopRunner:
     def run(self, model: "LoopCausalLM", fb: "ForwardBatch") -> torch.Tensor:
         state = model.embed(fb.input_ids, fb)
@@ -45,10 +51,10 @@ class LoopRunner:
                 # their request never reads
                 tail = {k: v[n_tok:].clone() for k, v in state.items()}
                 new = model.loop_step(state, loop_idx, fb)
-                state = {k: torch.cat([new[k][:n_tok], tail[k]], dim=0) for k in tail}
+                state = {k: _rejoin(new[k][:n_tok], tail[k]) for k in tail}
                 continue
             head = model.loop_step({k: v[:n_tok] for k, v in state.items()}, loop_idx, view)
-            state = {k: torch.cat([head[k], v[n_tok:]], dim=0) for k, v in state.items()}
+            state = {k: _rejoin(head[k], v[n_tok:]) for k, v in state.items()}
         return model.coda(state, fb)
 
     def run_masked(self, model: "LoopCausalLM", fb: "ForwardBatch", views: list["ForwardBatch"],

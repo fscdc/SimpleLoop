@@ -17,7 +17,7 @@ The ranks run the same program side by side:
   sum (``RowParallelLinear`` hands on a ``PendingSum``, the norm fuses it: one kernel instead of
   two, 320 times a step for IQuest-40B).
 * CUDA graphs: a graph per rank and step (``ParallelGraph``), replayed together.
-* Eager forwards: a thread per rank, one running at a time. A rank runs until its next
+* Eager forwards: a thread per rank (``_Worker``), one running at a time (``_Turns``). A rank runs until its next
   all-reduce, leaves its partial there and passes the turn on; the last rank of the round
   launches every rank's kernel, one after the other with nothing in between, and each rank
   goes on with its sum when its turn comes. A kernel waits on its device for its peers'
@@ -48,8 +48,9 @@ import contextlib
 import functools
 import logging
 import os
+import queue
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import weakref
 
 import torch
 
@@ -125,13 +126,42 @@ class _Stopped(Exception):
     """Another rank's thread failed."""
 
 
+class _Worker:
+    """A rank's thread for eager forwards. The calling thread, the only one a Ctrl-C reaches, shares a C queue and plain locks
+    with it and takes those by their own ``with``: an interrupt leaves none of them held (one inside a method of
+    ``threading.Condition`` or ``ThreadPoolExecutor``, which are Python code, kept their lock: the next forward hung)."""
+
+    def __init__(self, name: str):
+        self.jobs = queue.SimpleQueue()
+        threading.Thread(target=self._work, args=(self.jobs,), name=name, daemon=True).start()
+        weakref.finalize(self, self.jobs.put, None)
+
+    @staticmethod
+    def _work(jobs) -> None:
+        while (job := jobs.get()) is not None:
+            call, running = job
+            try:
+                call()
+            finally:
+                del job, call  # (nothing of a forward stays with an idle thread)
+                running.release()
+
+    def start(self, call):
+        """Run ``call`` (which raises nothing) behind the thread's earlier ones; returns a lock that is held until it has ended."""
+        running = threading.Lock()
+        running.acquire()
+        self.jobs.put((call, running))
+        return running
+
+
 class _Turns:
     """Whose turn it is among the rank threads of one eager forward, and what they exchange."""
 
     def __init__(self, n: int):
-        self.cv = threading.Condition()
         self.n = n
-        self.turn = 0
+        self.go = [threading.Lock() for _ in range(n)]  # held: not this rank's turn
+        for lock in self.go[1:]:
+            lock.acquire()
         self.done = [False] * n
         self.failed = False
         self.partials: list = [None] * n
@@ -140,24 +170,26 @@ class _Turns:
         self.calls = [0] * n  # all-reduces per rank: the ranks must run the same program
 
     def wait(self, rank: int) -> None:
-        with self.cv:
-            while self.turn != rank and not self.failed:
-                self.cv.wait()
-            if self.failed:
-                raise _Stopped
+        self.go[rank].acquire()
+        if self.failed:
+            raise _Stopped
+
+    def _let(self, rank: int) -> None:
+        with contextlib.suppress(RuntimeError):  # (it may go already: another rank failed)
+            self.go[rank].release()
 
     def pass_on(self, rank: int, finished: bool = False) -> None:
         """The next unfinished rank's turn."""
-        with self.cv:
-            if finished:
-                self.done[rank] = True
-            self.turn = next((q for q in ((rank + k) % self.n for k in range(1, self.n + 1)) if not self.done[q]), -1)
-            self.cv.notify_all()
+        if finished:
+            self.done[rank] = True
+        turn = next((q for q in ((rank + k) % self.n for k in range(1, self.n + 1)) if not self.done[q]), None)
+        if turn is not None:
+            self._let(turn)
 
     def fail(self) -> None:
-        with self.cv:
-            self.failed = True
-            self.cv.notify_all()
+        self.failed = True
+        for rank in range(self.n):
+            self._let(rank)
 
 
 class ParallelGraph:
@@ -379,13 +411,22 @@ class TensorParallel(DeviceSet):
             self._overlap_calls = 0
         # the first launch loads the kernel: before any capture, on every rank
         xs = [torch.zeros(1, 16, dtype=torch.bfloat16, device=d) for d in self.devices]
-        for r, x in enumerate(xs):
-            with torch.cuda.stream(self.streams[r]):
-                self.kernel.reduce(r, x)
-        for d in self.devices:
-            torch.cuda.synchronize(d)
-        torch.cuda.set_device(self.devices[0])
+        self._meet(lambda r: self.kernel.reduce(r, xs[r]))
         return True
+
+    def _meet(self, launch) -> None:
+        """``launch(rank)`` on every rank's stream at start-up: a kernel each, which waits for its peers'. Not on every rank
+        (an interrupt in between): they are let go, or the next engine on these devices would wait for them."""
+        try:
+            for r in range(self.size):
+                with torch.cuda.stream(self.streams[r]):
+                    launch(r)
+            for d in self.devices:
+                torch.cuda.synchronize(d)
+        except BaseException:
+            self.kernel.release()
+            raise
+        torch.cuda.set_device(self.devices[0])
 
     def loop_runner(self) -> TPLoopRunner:
         return TPLoopRunner(self)
@@ -402,8 +443,8 @@ class TensorParallel(DeviceSet):
         return self._in_turns([functools.partial(program, self.models[r], views[r]) for r in range(self.size)])[0]
 
     def _in_turns(self, fns: list) -> list:
-        """Every rank's function in a thread of its own (rank 0's in this one), one running at
-        a time: a rank runs until its next all-reduce, or to its end."""
+        """Every rank's function in a thread of its own, one running at a time: a rank runs until its next all-reduce,
+        or to its end. (Rank 0's too: a Ctrl-C reaches this thread only, never a rank between its launches.)"""
         turns = self._turns = _Turns(self.size)
         out, errors = [None] * self.size, []
         # every thread works on the streams that are current here, so that a device's work
@@ -427,13 +468,12 @@ class TensorParallel(DeviceSet):
                 turns.pass_on(rank, finished=True)
 
         if self._workers is None:
-            self._workers = [ThreadPoolExecutor(1, thread_name_prefix=f"tp-rank{r}") for r in range(1, self.size)]
+            self._workers = [_Worker(f"tp-rank{r}") for r in range(self.size)]
         try:
-            futures = [w.submit(work, r) for r, w in zip(range(1, self.size), self._workers)]
-            work(0)
-            for f in futures:
-                f.result()
-        except BaseException:  # (an interrupt outside this rank's own ``try``; an engine's recovery releases once more)
+            for running in [w.start(functools.partial(work, r)) for r, w in enumerate(self._workers)]:
+                with running:
+                    pass
+        except BaseException:  # (an interrupt; an engine's recovery releases once more)
             self.release()
             raise
         self._turns = None
@@ -449,11 +489,12 @@ class TensorParallel(DeviceSet):
         """After a forward that did not end on every rank: the ranks' threads stop at their next turn and are waited for (one
         that waits for a turn that never comes would keep the next forward from starting), and the all-reduce kernels that
         wait for a peer's go (``AllReduce.release``)."""
-        turns, self._turns = self._turns, None
-        if turns is not None:
-            turns.fail()
+        if self._turns is not None:
+            self._turns.fail()  # (forgotten after it: an interrupt here leaves it to the next release)
         for w in self._workers or ():
-            w.submit(int).result()
+            with w.start(int):  # (behind what is left of the forward)
+                pass
+        self._turns = None
         if self.kernel is not None:
             self.kernel.release()
 
@@ -472,12 +513,7 @@ class TensorParallel(DeviceSet):
         # its first launch on every rank now, together (module loading; see AllReduce.__init__)
         xs = [torch.zeros(1, hidden, dtype=torch.bfloat16, device=d) for d in self.devices]
         w = [torch.ones(hidden, dtype=torch.bfloat16, device=d) for d in self.devices]
-        for r, x in enumerate(xs):
-            with torch.cuda.stream(self.streams[r]):
-                self.kernel.reduce_add_norm(r, x, x, w[r], 1e-6)
-        for d in self.devices:
-            torch.cuda.synchronize(d)
-        torch.cuda.set_device(self.devices[0])
+        self._meet(lambda r: self.kernel.reduce_add_norm(r, xs[r], xs[r], w[r], 1e-6))
         return True
 
     def defers(self, x: torch.Tensor) -> bool:

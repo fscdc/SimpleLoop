@@ -51,7 +51,9 @@ cache is empty; the next call is served as usual.
 
 An engine serves one call at a time: calls from several threads take turns. So do the engines of one process on one GPU:
 a call, or building an engine, waits until no other engine there has requests. Engines on different GPUs, each called from
-a thread of its own, run at the same time; they are built one after another. For requests that arrive while others run,
+a thread of its own, run at the same time; they are built one after another. While one is built, the others' steps can
+take up to a second or two where it times GEMM shapes that the [kernel cache](../design/autotuning.md) does not hold yet
+(PyTorch's switch for that is the process's; the outputs are the same): build the engines before they serve. For requests that arrive while others run,
 use the [HTTP server](../user_guide/http_server.md).
 
 ## Result

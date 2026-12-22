@@ -15,7 +15,7 @@ process, the partial projections all-reduced.
 import pytest
 import torch
 
-from conftest import CONFIGS, checkpoint_for, full_logits, interrupts, random_prompts, strong_engine
+from conftest import CONFIGS, checkpoint_for, full_logits, random_prompts, strong_engine
 
 from simpleloop.kernels import gemm
 from test_layer_split import BACKENDS, BF16, _trtllm, KERNEL_SHAPES, _greedy, _ids_and_logprobs, _serve, _tables_mirrored, cuda, two_gpus
@@ -721,39 +721,56 @@ def _in_time(call, seconds=60):
     return out[0] if out else "hangs"
 
 
-@pytest.mark.parametrize("within", ["_in_turns", "work", "pass_on", "wait"])
-def test_an_interrupt_between_the_ranks_turns_leaves_an_engine_that_serves(within):
-    """A KeyboardInterrupt at each line of rank 0's part of an eager forward (on the CPU, two ranks): the call ends, and the
-    next one gives its tokens (the other rank's thread waited for a turn that never came, and the next call for it)."""
-    engine = strong_engine("ouro", tp_size=2, disable_radix_cache=True)
-    prompts = random_prompts(3, 6, 12, seed=1)
-    ref = _ids_and_logprobs(engine.generate(input_ids=prompts, sampling_params=_greedy(4)))
+def test_an_interrupt_between_the_ranks_turns_leaves_an_engine_that_serves():
+    """A KeyboardInterrupt wherever CPython runs signal handlers on the calling thread in ``tensor_parallel.py`` and in what it
+    calls of the standard library (at a call, behind the call of a C function), once per place, during eager forwards (on the
+    CPU, two ranks): the call ends, and the next one gives its tokens. (A rank's thread waited for a turn that never came, or
+    for a lock that an interrupted method of ``threading.Condition`` or ``ThreadPoolExecutor`` had kept.)"""
+    import sys
 
-    def interrupted(line):
-        with interrupts(line, within=within) as hit:
-            try:
-                engine.generate(input_ids=prompts, sampling_params=_greedy(4))
-            except KeyboardInterrupt:
-                pass
+    engine = strong_engine("ouro", tp_size=2, disable_radix_cache=True)
+    prompts, seen = random_prompts(3, 6, 12, seed=1), set()
+    ref = _ids_and_logprobs(engine.generate(input_ids=prompts, sampling_params=_greedy(4)))
+    ours = lambda frame: frame is not None and frame.f_code.co_filename.endswith("tensor_parallel.py")  # noqa: E731
+
+    def interrupted():
+        hit = []
+
+        def profile(frame, event, arg):
+            key = (frame.f_code.co_filename, frame.f_code.co_name, frame.f_lineno, event)
+            if not hit and event in ("call", "c_return") and key not in seen and (ours(frame) or ours(frame.f_back)):
+                seen.add(key)
+                hit.append(key)
+                raise KeyboardInterrupt
+
+        sys.setprofile(profile)
+        try:
+            engine.generate(input_ids=prompts, sampling_params=_greedy(4))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sys.setprofile(None)
         return hit
 
-    lines = range(1, 200, 1 if within == "_in_turns" else 3)
-    for line in lines[:45]:
-        hit = _in_time(lambda: interrupted(line))
-        assert isinstance(hit, list), (line, hit)
+    while hit := _in_time(interrupted):
+        assert isinstance(hit, list), (hit, sorted(seen, key=str)[-3:])
         out = _in_time(lambda: engine.generate(input_ids=prompts, sampling_params=_greedy(4)))
-        assert isinstance(out, list) and _ids_and_logprobs(out) == ref, (line, hit, out)
-        if not hit:
-            break
+        assert isinstance(out, list) and _ids_and_logprobs(out) == ref, (hit, out)
+    assert len(seen) >= 15, seen
 
 
 @two_gpus
-def test_an_interrupt_between_the_ranks_graphs_leaves_an_engine_that_serves():
+@pytest.mark.parametrize("requests,wide", [(2, {}), (100, dict(hidden_size=5120, num_attention_heads=8, num_key_value_heads=2,
+                                                               head_dim=64, intermediate_size=512, num_hidden_layers=2))],
+                         ids=["narrow", "wide"])
+def test_an_interrupt_between_the_ranks_graphs_leaves_an_engine_that_serves(requests, wide):
     """Rank 0's decode graph is launched and rank 1's is not (an interrupt in between): the many all-reduces of the graph
-    are let go one after the other, the call ends, and the next one gives its tokens."""
-    cfg = _kcfg("nanbeige")
-    engine = strong_engine("nanbeige", cfg, tp_size=2, tp_devices="cuda:0,cuda:1", disable_radix_cache=True, **BF16)
-    prompts, tp = random_prompts(2, 8, 20, seed=4), engine.runner.tp
+    are let go one after the other, the call ends, and the next one gives its tokens. Also where the kernels that wait hold
+    every SM (100 rows of IQuest-40B's width)."""
+    cfg = CONFIGS["iquest"](**wide) if wide else _kcfg("nanbeige")
+    engine = strong_engine("iquest" if wide else "nanbeige", cfg, tp_size=2, tp_devices="cuda:0,cuda:1", max_running_requests=128,
+                           disable_radix_cache=True, max_total_tokens=8192, max_context_len=256, **BF16)
+    prompts, tp = random_prompts(requests, 8, 20, seed=4), engine.runner.tp
     ref = engine.generate(input_ids=prompts, sampling_params=_greedy(6))
     replayed = tp.replayed
     for nth in (1, 3):
@@ -771,6 +788,60 @@ def test_an_interrupt_between_the_ranks_graphs_leaves_an_engine_that_serves():
         tp.replayed = replayed
         out = _in_time(lambda: engine.generate(input_ids=prompts, sampling_params=_greedy(6)))
         assert isinstance(out, list) and _close(out, ref, 1e-6), out
+
+
+def test_a_second_interrupt_in_the_release_loses_no_ranks_turn(monkeypatch):
+    """A Ctrl-C between the starts of two ranks' threads, and another where the first is cleaned up: the thread that waits for
+    the other rank is still found and stopped (the call before forgot it, and every later one waited for it)."""
+    from simpleloop.distributed import tensor_parallel
+
+    engine = strong_engine("ouro", tp_size=2, disable_radix_cache=True)
+    prompts = random_prompts(3, 6, 12, seed=1)
+    ref = _ids_and_logprobs(engine.generate(input_ids=prompts, sampling_params=_greedy(4)))
+    start, fail, hits = tensor_parallel._Worker.start, tensor_parallel._Turns.fail, []
+
+    def second_rank_not_started(self, call):
+        if self is engine.runner.tp._workers[1] and not hits:
+            hits.append("start")
+            raise KeyboardInterrupt
+        return start(self, call)
+
+    def interrupted(self):
+        if hits == ["start"]:
+            hits.append("fail")
+            raise KeyboardInterrupt
+        fail(self)
+
+    monkeypatch.setattr(tensor_parallel._Worker, "start", second_rank_not_started)
+    monkeypatch.setattr(tensor_parallel._Turns, "fail", interrupted)
+    assert isinstance(_in_time(lambda: engine.generate(input_ids=prompts, sampling_params=_greedy(4))), KeyboardInterrupt)
+    assert hits == ["start", "fail"]
+    out = _in_time(lambda: engine.generate(input_ids=prompts, sampling_params=_greedy(4)))
+    assert isinstance(out, list) and _ids_and_logprobs(out) == ref, out
+
+
+@two_gpus
+def test_a_start_up_interrupted_between_the_ranks_launches_leaves_no_kernel_waiting(monkeypatch):
+    """A Ctrl-C at start-up behind rank 0's launch of a kernel that waits for rank 1's: it is let go, and the next engine on the
+    devices starts and serves (it waited for the device to be idle, for ever)."""
+    from simpleloop.kernels.tp_allreduce import AllReduce
+
+    cfg, prompts = _kcfg("nanbeige"), random_prompts(2, 8, 20, seed=4)
+    build = lambda: strong_engine("nanbeige", cfg, tp_size=2, tp_devices="cuda:0,cuda:1", disable_cuda_graph=True, **BF16)  # noqa: E731
+    ref = build().generate(input_ids=prompts, sampling_params=_greedy(6))
+    for name in ("_reduce", "reduce", "reduce_add_norm"):  # (``_preload``'s, ``create_reduce``'s, ``create_fusion``'s)
+        method = getattr(AllReduce, name)
+
+        def stopped(self, r, *args, **kw):
+            method(self, r, *args, **kw)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as m:
+            m.setattr(AllReduce, name, stopped)
+            assert isinstance(_in_time(build), KeyboardInterrupt), name
+        engine = _in_time(build)
+        out = _in_time(lambda: engine.generate(input_ids=prompts, sampling_params=_greedy(6)))
+        assert isinstance(out, list) and _close(out, ref, 1e-6), (name, engine, out)
 
 
 @two_gpus

@@ -49,6 +49,8 @@ def _caller_device():
 
 
 class Engine:
+    _started = False  # its start-up has ended
+
     def __init__(self, server_args: ServerArgs | None = None, hf_config: HFConfig | None = None, **kwargs: Any):
         # (an engine on another GPU binds it while it is built, ``ModelRunner.bind_device``: the caller's thread
         # gets its own current device back)
@@ -73,11 +75,16 @@ class Engine:
         self.args = server_args or ServerArgs(**kwargs)
         self._devices = engine_devices(self.args)
         self._turns = device_turns(self._devices)
-        with _BUILDING:
-            self._on_devices(lambda: self._start(hf_config))
+        self._on_devices(lambda: self._start(hf_config))
 
     def _start(self, hf_config: HFConfig | None) -> None:
-        """Build the runner and the scheduler of ``args``, and run what start-up runs."""
+        """Build the runner and the scheduler of ``args``, and run what start-up runs: one engine at a time, once it has its
+        devices (one that waits for a busy GPU keeps no other from theirs)."""
+        with _BUILDING:
+            self._start_up(hf_config)
+        self._started = True
+
+    def _start_up(self, hf_config: HFConfig | None) -> None:
         from simpleloop.tuning import tuned
 
         # the Triton kernel variants the start-up's runs miss are compiled at its end, not while serving
@@ -290,7 +297,7 @@ class Engine:
         for device in self._devices:
             last = _LAST_ON.get(device)
             before = None if last is None else last()
-            if before is not self and (before is None or getattr(before, "scheduler", None) is None or before.scheduler._torn):
+            if before is not self and (before is None or not before._started or before.scheduler._torn):
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
                 zero_scratch([device])

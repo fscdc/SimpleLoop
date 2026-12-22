@@ -676,7 +676,7 @@ def test_an_engine_runs_on_clean_scratch_behind_one_that_stopped_half_way():
     from simpleloop import kernels
 
     a, b = (strong_engine("ouro", disable_radix_cache=True) for _ in range(2))
-    scratch = torch.zeros(4, dtype=torch.int32)
+    scratch = torch.zeros(4, dtype=torch.int32, device=a.runner.device)
     kernels._SCRATCH.append({"test_turns": scratch})
     try:
         for run in ("call", "loop"):  # (both ways an engine takes its devices)
@@ -690,7 +690,7 @@ def test_an_engine_runs_on_clean_scratch_behind_one_that_stopped_half_way():
             assert not scratch.any(), run
             a.scheduler.recover()
         a._take_over()
-        del a.scheduler  # (as an engine whose start-up did not end)
+        a._started = False  # (as an engine whose start-up did not end)
         scratch.fill_(3)
         strong_engine("ouro")
         assert not scratch.any()
@@ -728,6 +728,68 @@ def test_every_graph_capture_leaves_other_threads_alone():
     calls = [(path.name, call) for path in Path(simpleloop.__file__).parent.rglob("*.py")
              for call in re.findall(r"(?:cuda\.graph|capture_begin)\((?:[^()]|\([^()]*\))*\)", path.read_text())]
     assert len(calls) >= 8 and all("capture_error_mode=CAPTURE_MODE" in call for _, call in calls), calls
+
+
+def test_an_engine_starts_on_clean_scratch_behind_a_start_up_interrupted_at_its_end(monkeypatch):
+    """A Ctrl-C in the kernels' warm-up, the last part of a start-up (the scheduler exists by then), its exception and with it
+    the engine alive, as in a notebook (``sys.last_value``): the next engine zeroes the scratch."""
+    from simpleloop import kernels
+    from simpleloop.kernels import jit_variants
+    from simpleloop.models.ouro import OuroForCausalLM
+
+    device = strong_engine("ouro").runner.device
+    scratch = torch.zeros(4, dtype=torch.int32, device=device)
+    kernels._SCRATCH.append({"test_start": scratch})
+
+    @contextlib.contextmanager
+    def recording():
+        yield object()
+
+    def warm_up(self, tokens):
+        scratch.fill_(3)  # (the launch that counts ran, the one that zeroes the counters did not)
+        raise KeyboardInterrupt
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(jit_variants, "recording", recording)
+            m.setattr(OuroForCausalLM, "warm_up_prefill_kernels", warm_up, raising=False)
+            try:
+                strong_engine("ouro")
+            except KeyboardInterrupt as e:
+                last_value = e
+        assert scratch.any()
+        strong_engine("ouro")
+        assert not scratch.any()
+        del last_value
+    finally:
+        kernels._SCRATCH.pop()
+
+
+def test_a_build_that_waits_for_a_busy_gpu_keeps_no_other_from_theirs(monkeypatch):
+    """A thread builds an engine for a GPU that another engine keeps: an engine for a free GPU is built meanwhile."""
+    import threading
+    import time
+
+    from simpleloop.entrypoints import engine as module
+
+    locks, here, built = [threading.RLock(), threading.RLock()], threading.local(), []
+    monkeypatch.setattr(module, "device_turns", lambda devices: [locks[getattr(here, "gpu", 0)]])
+
+    def build(gpu):
+        here.gpu = gpu
+        strong_engine("ouro")
+        built.append(gpu)
+
+    threads = [threading.Thread(target=build, args=(gpu,), daemon=True) for gpu in (0, 1)]
+    with locks[0]:  # (a loop on GPU 0 that has requests)
+        threads[0].start()
+        time.sleep(0.3)
+        threads[1].start()
+        threads[1].join(60)
+        seen = list(built)
+    for thread in threads:
+        thread.join(60)
+    assert seen == [1] and sorted(built) == [0, 1]
 
 
 def test_which_gpus_an_engine_holds(monkeypatch):

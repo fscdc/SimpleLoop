@@ -233,7 +233,7 @@ class AllReduce:
         self.max_grid = min(MAX_CTAS, max(1, min(ctas_per_sm, 7 // share) * sms))
         # the fused kernel's CTA per row, for every rank on a device at once (two of its CTAs per SM)
         self.max_fused_rows = max(1, min(MAX_CTAS, 2 * sms // share))
-        self._side = [torch.cuda.Stream(device=d) for d in devices]  # for release()
+        self._side = [torch.cuda.Stream(device=d) for d in devices]  # for release(): no all-reduce runs on them
         # Lamport: three stages of a slot per sender on every rank, empty (-0.0), and a state per rank
         lcap = min(max_elements if lamport_elements is None else lamport_elements, LAMPORT_MAX_ELEMENTS)
         self.lcap = -(-lcap // 8) * 8 if LAMPORT and lcap > 0 else 0
@@ -284,14 +284,17 @@ class AllReduce:
         # What release() launches, launched once now. A kernel's first launch in a process may load
         # its module (CUDA's lazy loading), and loading may wait for the device to be idle: behind a
         # kernel that spins for a peer that never comes, release()'s first fill never ran.
-        for d, st, side, lb in zip(devices, self.state, self._side, self.lbuf or [None] * n):
+        # (and its host memory allocated: pinned, so that the copies are the copy engine's)
+        flags = torch.full((1 + MAX_RANKS * MAX_CTAS,), 1 << 62, dtype=torch.int64)
+        flags[0] = 1
+        most = max((b.numel() for b in self._lamport_bufs()), default=0)
+        self._host = flags.pin_memory(), torch.zeros(most, dtype=torch.bfloat16).pin_memory() if most else None
+        for r, (d, st, side) in enumerate(zip(devices, self.state, self._side)):
             with torch.cuda.device(d), torch.cuda.stream(side):
-                st[2] = 1
-                st[FLAGS:] = 1 << 62
+                self._let_go(r, st)
                 st.zero_()
-                if lb is not None:
-                    lb.zero_()
-                    lb.fill_(-0.0)
+                for b in self._lamport_bufs()[r::n]:
+                    b.fill_(-0.0)
         for d in devices:
             torch.cuda.synchronize(d)
         pad = [0] * (MAX_RANKS - n)
@@ -299,10 +302,22 @@ class AllReduce:
         self._lptrs = [t.data_ptr() for t in self.lbuf] + pad if self.lcap else []
         self._tptrs = [t.data_ptr() for t in self.trs] + pad + [t.data_ptr() for t in self.tag] + pad if self.tcap else []
         self._mptrs = [t.data_ptr() for t in self.mrs] + pad if self.mcap else []
-        self._preload()
+        try:
+            self._preload()
+        except BaseException:  # (an interrupt between two ranks' launches: a kernel waits for a peer that never comes)
+            self.release()
+            raise
 
     def _lamport_bufs(self) -> list:
         return [*self.lbuf, *self.trs, *self.tag, *self.mrs, *self.mag]
+
+    def _let_go(self, r: int, st: torch.Tensor) -> None:
+        """Rank ``r``'s flags raised and its slots full, on the current stream: every call that waits there goes on."""
+        flags, zeros = self._host
+        st[2:3].copy_(flags[:1], non_blocking=True)
+        st[FLAGS:].copy_(flags[1:], non_blocking=True)
+        for b in self._lamport_bufs()[r :: len(self.devices)]:
+            b.copy_(zeros[: b.numel()], non_blocking=True)  # (Lamport: every slot has arrived)
 
     def _lamport_states(self) -> list:
         return [*self.lstate, *self.tstate, *self.mstate]
@@ -310,40 +325,38 @@ class AllReduce:
     def _preload(self) -> None:
         """Every all-reduce kernel launched once on every rank, the ranks back to back (each call
         meets its peers), then the state reset: no first launch (a module load) may come later beside a
-        kernel that waits for a peer."""
+        kernel that waits for a peer. On streams of its own: behind a call that waits on ``_side``, release()'s
+        copies would never run."""
         n = len(self.devices)
+        streams = [torch.cuda.Stream(device=d) for d in self.devices]
         xs = [torch.zeros(1, 64, dtype=torch.bfloat16, device=d) for d in self.devices]
         ws = [torch.ones(64, dtype=torch.bfloat16, device=d) for d in self.devices]
         for lamport in ((False, True) if self.lcap else (False,)):
             for r in range(n):
-                with torch.cuda.stream(self._side[r]):
+                with torch.cuda.stream(streams[r]):
                     self._reduce(r, xs[r], xs[r], "lamport" if lamport else "push")
             for r in range(n):
-                with torch.cuda.stream(self._side[r]):
+                with torch.cuda.stream(streams[r]):
                     self._reduce_add_norm(r, xs[r], xs[r], ws[r], 1e-6, lamport, cluster=False)
         if self.lcap and self.cluster:
             for split in range(1, LAMPORT_SPLIT + 1):  # (host queries, before any capture)
                 self.cluster_capacity(split)
             for r in range(n):
-                with torch.cuda.stream(self._side[r]):
+                with torch.cuda.stream(streams[r]):
                     self._reduce_add_norm(r, xs[r], xs[r], ws[r], 1e-6, True, cluster=True)
         if self.lcap:
             for r in range(n):
-                with torch.cuda.stream(self._side[r]):
+                with torch.cuda.stream(streams[r]):
                     self.reduce_add_norm2(r, xs[r], xs[r], ws[r], 1e-6, ws[r], 1e-6)
         if self.tcap:
             for r in range(n):
-                with torch.cuda.stream(self._side[r]):
+                with torch.cuda.stream(streams[r]):
                     self._reduce(r, xs[r], xs[r], "two-shot")
         if self.mcap:
             for norm in (False, True):
                 for r in range(n):
-                    with torch.cuda.stream(self._side[r]):
+                    with torch.cuda.stream(streams[r]):
                         self._mc(r, xs[r], xs[r], xs[r], ws[r], 1e-6, norm)
-        # the release fills of the two-shot buffers (each dtype's fill is a kernel of its own: first launches)
-        for d, side, b in zip(self.devices, self._side, self.trs):
-            with torch.cuda.device(d), torch.cuda.stream(side):
-                b.zero_()
         for d in self.devices:
             torch.cuda.synchronize(d)
         for st in self.state:
@@ -597,8 +610,9 @@ class AllReduce:
         launched. Let them go (their sums are void), wait for the devices and start the ranks'
         call sequences again. The flags are raised from a stream of their own: the streams the
         kernels are on do not move. Again and again until the devices are idle: a graph holds many
-        all-reduces, and each empties the Lamport slots of an earlier stage, which a later one waits for."""
-        n = len(self.devices)
+        all-reduces, and each empties the Lamport slots of an earlier stage, which a later one waits for.
+        By copies from the host, which need no SM: the kernels that wait may hold them all (a fill, a kernel
+        too, never started behind an all-reduce of 100 rows or more at IQuest-40B's width)."""
 
         def wait() -> None:
             for d in self.devices:
@@ -608,10 +622,7 @@ class AllReduce:
         while True:
             for r, (d, st, side) in enumerate(zip(self.devices, self.state, self._side)):
                 with torch.cuda.device(d), torch.cuda.stream(side):
-                    st[2] = 1
-                    st[FLAGS:] = 1 << 62
-                    for b in self._lamport_bufs()[r::n]:
-                        b.zero_()  # (Lamport: every slot has arrived)
+                    self._let_go(r, st)
             if idle.ident is None:
                 idle.start()
             idle.join(1e-3)

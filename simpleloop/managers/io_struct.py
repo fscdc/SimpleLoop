@@ -40,6 +40,16 @@ class SamplingParams:
             v = getattr(self, name)
             if isinstance(v, bool) or not isinstance(v, Real) or not math.isfinite(v):
                 raise ValueError(f"{name} must be a finite number, got {v!r}")
+        # (as the HTTP front: out of these ranges no token may be left to sample from, on a GPU a device-side assert)
+        if self.temperature < 0:
+            raise ValueError(f"temperature must be >= 0, got {self.temperature}")
+        if not 0 < self.top_p <= 1:
+            raise ValueError(f"top_p must be in (0, 1], got {self.top_p}")
+        if not 0 <= self.min_p <= 1:
+            raise ValueError(f"min_p must be in [0, 1], got {self.min_p}")
+        if self.stop_token_ids is not None and not (isinstance(self.stop_token_ids, (list, tuple, set)) and all(
+                isinstance(t, Integral) and not isinstance(t, bool) for t in self.stop_token_ids)):
+            raise ValueError(f"stop_token_ids must be a list of token ids, got {self.stop_token_ids!r}")
         if isinstance(self.top_k, float) and self.top_k.is_integer():
             self.top_k = int(self.top_k)
         if isinstance(self.top_k, bool) or not isinstance(self.top_k, Integral):

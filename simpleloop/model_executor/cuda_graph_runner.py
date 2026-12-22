@@ -363,10 +363,13 @@ class CudaGraphRunner:
         g = self.graphs.get((bs, self.runner.default_loops, False))
         return None if g is None else g[1]
 
+    _resets = 0  # how often the static inputs were reset
+
     def _reset_static_inputs(self) -> None:
         """Point every static input at the dummy row / slot before a capture: capture
         (and its warm-up) run the model on these buffers, and after earlier replays they
         still hold live requests' KV slots, which a warm-up would overwrite."""
+        self._resets += 1  # (``replay_split``)
         self.input_ids.zero_()
         self.positions.zero_()
         for t in self.out_cache_locs:
@@ -623,12 +626,14 @@ class CudaGraphRunner:
     @torch.no_grad()
     def replay_split(self, fb: ForwardBatch, piece: int) -> torch.Tensor | None:
         """Replay ``piece`` of ``fb``'s split prefill graph (``split_ready``): 0 writes the static inputs, which the
-        decode graphs replayed before piece 1 do not touch; 1 returns the logits of the prompt's last token, as
-        ``replay_prefill`` does. (Without autograd, as ``ModelRunner.forward`` calls ``replay_prefill``: the LM head's
+        decode graphs replayed before piece 1 do not touch, but a graph captured on first use does: 1 writes them again
+        then (else the prompt's later loops would go to the dummy KV row, and its own rows, never written, to the prefix
+        cache). 1 returns the logits of the prompt's last token, as ``replay_prefill`` does. (Without autograd, as ``ModelRunner.forward`` calls ``replay_prefill``: the LM head's
         kernel is the small-M chooser's only then, ``kernels/gemm.py``.)"""
         t = fb.num_tokens
         n = self._p_bucket(t)
-        if piece == 0:
+        if piece == 0 or self._resets != self._split_resets:
+            self._split_resets = self._resets
             self._write_prefill(fb, t, n)
         graph, out = self.split_graphs[(n, fb.num_loops[0], piece)]
         graph.replay()
