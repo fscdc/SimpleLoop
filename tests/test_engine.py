@@ -689,6 +689,10 @@ def test_an_engine_runs_on_clean_scratch_behind_one_that_stopped_half_way():
                 b.hold_devices().close()
             assert not scratch.any(), run
             a.scheduler.recover()
+        scratch.fill_(3)
+        a._take_over()
+        b._take_over()
+        assert (scratch == 3).all()  # (behind an engine that is well: neither a wait for the device nor the fills)
         a._take_over()
         a._started = False  # (as an engine whose start-up did not end)
         scratch.fill_(3)
@@ -698,7 +702,20 @@ def test_an_engine_runs_on_clean_scratch_behind_one_that_stopped_half_way():
         kernels._SCRATCH.pop()
 
 
-def test_what_a_thread_sets_for_its_kernels_is_its_own():
+def test_a_samplers_draws_do_not_follow_the_default_dtype():
+    """The process's default dtype is the checkpoint's while an engine is built, on whatever thread."""
+    from simpleloop.layers.sampler import Sampler
+
+    want = Sampler(3, torch.device("cpu")).uniform(64, "cpu")
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        got = Sampler(3, torch.device("cpu")).uniform(64, "cpu")
+    finally:
+        torch.set_default_dtype(torch.float32)
+    assert got.dtype == torch.float32 and torch.equal(got, want)
+
+
+def test_what_a_thread_sets_for_its_kernels_is_its_own(monkeypatch):
     """An engine that captures its graphs on one GPU's thread leaves what the kernels of another's read alone: whether new GEMM
     shapes are timed."""
     import threading
@@ -708,6 +725,7 @@ def test_what_a_thread_sets_for_its_kernels_is_its_own():
     def read():
         return gemm._THREAD.pinning
 
+    monkeypatch.setattr(gemm, "_BASE_ONLY", False)  # (set for good by a multi-device engine of an earlier test: ``no_tuning`` does nothing then)
     before, seen = read(), []
     with gemm.no_tuning():
         assert read() != before

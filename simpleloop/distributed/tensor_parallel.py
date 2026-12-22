@@ -502,7 +502,7 @@ class TensorParallel(DeviceSet):
     def create_fusion(self, runner) -> bool:
         """The all-reduce fused with the residual add and RMSNorm that take its sum, for decode-size
         partials (the all-reduce kernel's buffers and call sequence)."""
-        from simpleloop.kernels.tp_allreduce import MAX_CTAS, AllReduce
+        from simpleloop.kernels.tp_allreduce import AllReduce
 
         hidden = self.hidden = int(runner.hf_config.hidden_size)
         if self.kernel is None or runner.dtype != torch.bfloat16 or FUSE_MAX_TOKENS <= 0 or hidden % 8 \

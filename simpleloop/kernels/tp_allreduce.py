@@ -91,6 +91,9 @@ MC_MIN_ROWS_BY_RANKS = ((5, 24), (1, 1))
 # 32 rows, 8.3 / 7.4 at 64, 9.2 / 8.3 at 128 against rows 8.6 / 7.7, 8.8 / 7.9, 9.6 / 8.8.
 MC_BY_ROW_MIN_RANKS = int(os.environ.get("SIMPLELOOP_TP_MC_BY_ROW_MIN_RANKS", "5"))
 
+# release(): the zeros its copies fill the Lamport slots from, a buffer in pinned host memory (4 MiB, whatever the slots' size)
+RELEASE_ELEMENTS = 2 << 20
+
 
 def mc_min_rows(ranks: int) -> int:
     """Rows from which the multicast two-shot kernel takes a partial between ``ranks`` ranks."""
@@ -281,14 +284,11 @@ class AllReduce:
                 t.fill_(-0.0)
         self.mstate = [torch.zeros(4, dtype=torch.int64, device=d) for d in devices] if self.mcap else []
         self._mc_grid: dict[tuple[int, bool], int] = {}
-        # What release() launches, launched once now. A kernel's first launch in a process may load
-        # its module (CUDA's lazy loading), and loading may wait for the device to be idle: behind a
-        # kernel that spins for a peer that never comes, release()'s first fill never ran.
-        # (and its host memory allocated: pinned, so that the copies are the copy engine's)
+        # What release() runs, run once now: a kernel's first launch in a process may load its module (CUDA's lazy
+        # loading), which may wait for the device to be idle. Its copies' sources are pinned: the copy engine's work.
         flags = torch.full((1 + MAX_RANKS * MAX_CTAS,), 1 << 62, dtype=torch.int64)
         flags[0] = 1
-        most = max((b.numel() for b in self._lamport_bufs()), default=0)
-        self._host = flags.pin_memory(), torch.zeros(most, dtype=torch.bfloat16).pin_memory() if most else None
+        self._host = flags.pin_memory(), torch.zeros(RELEASE_ELEMENTS, dtype=torch.bfloat16).pin_memory()
         for r, (d, st, side) in enumerate(zip(devices, self.state, self._side)):
             with torch.cuda.device(d), torch.cuda.stream(side):
                 self._let_go(r, st)
@@ -317,7 +317,8 @@ class AllReduce:
         st[2:3].copy_(flags[:1], non_blocking=True)
         st[FLAGS:].copy_(flags[1:], non_blocking=True)
         for b in self._lamport_bufs()[r :: len(self.devices)]:
-            b.copy_(zeros[: b.numel()], non_blocking=True)  # (Lamport: every slot has arrived)
+            for part in b.split(zeros.numel()):
+                part.copy_(zeros[: part.numel()], non_blocking=True)  # (Lamport: every slot has arrived)
 
     def _lamport_states(self) -> list:
         return [*self.lstate, *self.tstate, *self.mstate]
@@ -621,8 +622,9 @@ class AllReduce:
         idle = threading.Thread(target=wait, name="tp-release")
         while True:
             for r, (d, st, side) in enumerate(zip(self.devices, self.state, self._side)):
-                with torch.cuda.device(d), torch.cuda.stream(side):
-                    self._let_go(r, st)
+                if side.query():  # (the copies before have run: they do not pile up)
+                    with torch.cuda.device(d), torch.cuda.stream(side):
+                        self._let_go(r, st)
             if idle.ident is None:
                 idle.start()
             idle.join(1e-3)

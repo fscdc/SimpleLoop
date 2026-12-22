@@ -3,7 +3,7 @@
 `SamplingParams` (`simpleloop/managers/io_struct.py`) configures one request. `Engine.generate` accepts it, or a dict of the same fields.
 Values are checked when it is built (a `ValueError` names the field): `max_new_tokens`, `n` and an integer `num_loops`
 are integers of at least 1 (a float with an integer value, such as `2.0`, is taken as that integer, as for `top_k`);
-`temperature`, `top_p` and `min_p` are finite numbers.
+`temperature` is a finite number of at least 0, `top_p` lies in (0, 1] and `min_p` in [0, 1], as over HTTP.
 
 | Parameter | Default | Meaning |
 |---|---|---|

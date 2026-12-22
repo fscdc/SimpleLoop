@@ -793,6 +793,8 @@ def test_an_interrupt_between_the_ranks_graphs_leaves_an_engine_that_serves(requ
 def test_a_second_interrupt_in_the_release_loses_no_ranks_turn(monkeypatch):
     """A Ctrl-C between the starts of two ranks' threads, and another where the first is cleaned up: the thread that waits for
     the other rank is still found and stopped (the call before forgot it, and every later one waited for it)."""
+    import time
+
     from simpleloop.distributed import tensor_parallel
 
     engine = strong_engine("ouro", tp_size=2, disable_radix_cache=True)
@@ -802,6 +804,9 @@ def test_a_second_interrupt_in_the_release_loses_no_ranks_turn(monkeypatch):
 
     def second_rank_not_started(self, call):
         if self is engine.runner.tp._workers[1] and not hits:
+            turns, end = engine.runner.tp._turns, time.time() + 30
+            while not (turns.calls[0] and turns.go[0].locked()) and time.time() < end:  # (rank 0 waits for its next turn)
+                time.sleep(1e-3)
             hits.append("start")
             raise KeyboardInterrupt
         return start(self, call)
@@ -820,6 +825,38 @@ def test_a_second_interrupt_in_the_release_loses_no_ranks_turn(monkeypatch):
     assert isinstance(out, list) and _ids_and_logprobs(out) == ref, out
 
 
+@pytest.mark.parametrize("failed", [False, True], ids=["served", "failed"])
+def test_a_dropped_engine_leaves_no_rank_threads_or_replicas(failed):
+    """An engine that nobody holds any more goes, with the other ranks' weights, and its ranks' threads end: an idle thread keeps
+    nothing of its last forward, one that failed included."""
+    import gc
+    import threading
+    import weakref
+
+    def ranks():
+        return {t for t in threading.enumerate() if t.name.startswith("tp-rank")}
+
+    def served():
+        engine = strong_engine("ouro", tp_size=2, disable_radix_cache=True)
+        prompts, tp = random_prompts(3, 6, 12, seed=1), engine.runner.tp
+        engine.generate(input_ids=prompts, sampling_params=_greedy(4))
+        if failed:
+            tp.models[1].model.layers[1].forward = lambda *args, **kw: 1 / 0
+            with pytest.raises(ZeroDivisionError):
+                engine.generate(input_ids=prompts, sampling_params=_greedy(4))
+        return weakref.ref(tp), weakref.ref(tp.models[1])
+
+    before = ranks()
+    refs = served()
+    mine = ranks() - before
+    assert len(mine) == 2
+    gc.collect()
+    assert [r() for r in refs] == [None, None]
+    for thread in mine:
+        thread.join(10)
+        assert not thread.is_alive()
+
+
 @two_gpus
 def test_a_start_up_interrupted_between_the_ranks_launches_leaves_no_kernel_waiting(monkeypatch):
     """A Ctrl-C at start-up behind rank 0's launch of a kernel that waits for rank 1's: it is let go, and the next engine on the
@@ -829,7 +866,7 @@ def test_a_start_up_interrupted_between_the_ranks_launches_leaves_no_kernel_wait
     cfg, prompts = _kcfg("nanbeige"), random_prompts(2, 8, 20, seed=4)
     build = lambda: strong_engine("nanbeige", cfg, tp_size=2, tp_devices="cuda:0,cuda:1", disable_cuda_graph=True, **BF16)  # noqa: E731
     ref = build().generate(input_ids=prompts, sampling_params=_greedy(6))
-    for name in ("_reduce", "reduce", "reduce_add_norm"):  # (``_preload``'s, ``create_reduce``'s, ``create_fusion``'s)
+    for name in ("_reduce", "reduce", "reduce_add_norm"):  # (``_preload``'s, ``create_kernel``'s, ``create_fusion``'s)
         method = getattr(AllReduce, name)
 
         def stopped(self, r, *args, **kw):
