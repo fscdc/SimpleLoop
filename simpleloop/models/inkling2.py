@@ -562,6 +562,12 @@ class InklingLayer(nn.Module):
         dtype = pending.dtype if pending is not None else h.dtype
         (t, hid), dev = ref.shape, ref.device
         res_eps = ATTN_RES_EPS
+        # the convs' window slots and offsets, made by launches of their own at the forward's first visit: here, not at
+        # the prologue that reads them before its PDL wait, so that the projections' launches lie between
+        dyn, k_state = a.k_sconv.dynamic, layout.state_slot(self.layer_id, loop_idx, "k")
+        k_taps = a.k_sconv.static_w if dyn else f.k_taps  # [KW, C]
+        fb.token_window(k_taps.shape[0], fb.state_family(k_state))
+        fb.extend_offsets()
 
         def attn_inputs(queries, norm_weight, norm_eps, copies=1, **outs):
             # AttnRes over [blocks..., h] for the attention inputs; a deferred MLP-output conv
@@ -623,7 +629,6 @@ class InklingLayer(nn.Module):
             yq, yk, yv = (linear(x, w) for x, w in zip(xs, f.w_all.split(f.sizes)))
         # ---- q / rel clip, k / v convs, KV write
         kv_slot = layout.slot(self.layer_id, loop_idx)
-        dyn = a.k_sconv.dynamic
         kv_dense = None
         if fb.forward_mode != ForwardMode.DECODE and f.proj_stag is not None:
             from simpleloop.kernels import rel_bias_attention_triton as RB
@@ -637,8 +642,7 @@ class InklingLayer(nn.Module):
                 kv_dense = tuple(torch.empty(t, a.kv_heads, a.head_dim, dtype=kv_dtype, device=dev) for _ in range(2))
         q, rel = K.attn_prologue(
             yq, yk, yv, rel_col=f.rel_col, dyn_col=f.dyn_col, q_scale=a.q_l2_clip.scale, rel_scale=a.rel_l2_clip.scale,
-            k_weight=a.k_sconv.static_w if dyn else f.k_taps, v_weight=a.v_sconv.static_w if dyn else f.v_taps,
-            fb=fb, k_state_slot=layout.state_slot(self.layer_id, loop_idx, "k"),
+            k_weight=k_taps, v_weight=a.v_sconv.static_w if dyn else f.v_taps, fb=fb, k_state_slot=k_state,
             v_state_slot=layout.state_slot(self.layer_id, loop_idx, "v"), kv_slot=kv_slot,
             heads=a.heads, kv_heads=a.kv_heads, head_dim=a.head_dim, d_rel=a.rel_l2_clip.scale.shape[1],
             q_thr=a.q_l2_clip.threshold, rel_thr=a.rel_l2_clip.threshold, k_thr=a.qk_clip, v_eps=a.eps,
