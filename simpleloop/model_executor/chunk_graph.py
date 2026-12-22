@@ -156,8 +156,8 @@ class ChunkGraphs:
         self.replays = 0
         t0 = time.perf_counter()
         for n in reversed(self.tokens):  # largest first, so that the smaller ones reuse its memory
-            # one eager run per token bucket before its first capture (its GEMM shapes, lazily loaded kernels); the
-            # request buckets of a token bucket differ in the attention tables only
+            # one eager run per token bucket before its first capture (its GEMM shapes, lazily loaded kernels); the request
+            # buckets of a token bucket differ in the attention tables and in the LM head's rows, which that run covers
             for i, b in enumerate([b for b in reversed(self.reqs) if b <= n]):
                 self._capture(n, b, r.default_loops, warm=i == 0)
         logger.info("captured %d chunk graphs (depth %d; %s tokens x up to %d requests) in %.1fs", len(self.graphs),
@@ -220,7 +220,10 @@ class ChunkGraphs:
         gr.backend.init_forward_metadata_capture_chunk_graph(fb)
         torch.cuda.synchronize()
         if warm:  # (on the current stream: see CudaGraphRunner._capture_mixed)
-            self._run(fb, b)
+            hidden = self.runner.loop_runner.run(self.runner.model, fb)
+            for rows in self.reqs:
+                if rows <= n:
+                    self.runner.model.compute_logits(hidden.index_select(0, self.last[:rows]))
             torch.cuda.synchronize()
         fb.scratch.clear()
         graph = gr._new_graph()  # (tensor parallelism: a graph per rank)

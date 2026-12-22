@@ -17,9 +17,10 @@ request has stopped (``LoopRunner.run_masked``):
 
 What a masked row still costs is its share of the GEMMs and elementwise kernels: at decode batch
 sizes a GEMM reads its weights whatever its row count. Every GEMM runs at the padded batch size, as
-in the decode graph of that size and depth, so a depth graph meets no GEMM shape the decode graphs
-have not timed (an eager mixed step meets the row counts of its prefixes, each timed at first use,
-beside a full KV pool: B200, Ouro-1.4B, online with depths 1-4, that ran out of memory).
+in the decode graph of that size and depth, so a depth graph meets no GEMM shape that a decode graph of
+its size and two loops or more has not timed (``CudaGraphRunner.warmups_for``), while an eager mixed step
+meets the row counts of its prefixes (timed at first use beside a full KV pool, they ran out of memory:
+B200, Ouro-1.4B, online with depths 1-4; now ``ModelRunner.eager_gemms``).
 
 One graph per (padded batch size, deepest depth), captured into the decode graphs' pool and replayed
 on the decode graphs' static inputs, into one logits buffer shared by all of them: at start-up for
@@ -136,7 +137,7 @@ class DepthGraphs:
         # whose deepest request runs at one of them then replays a graph from its first step on (Ouro: depths 2-4; Dory
         # with max_loops 4 and its default depth 2: depths 2-4, or 2 and 4). Without warm-up runs they cost about a third
         # of a capture on first use (B200, Ouro-1.4B: 40-130 ms each): the decode graph of the same batch size ran the
-        # same kernels (at any depth: a loop's kernels and GEMM shapes are the same in every loop), and they leave the
+        # same kernels (at a depth of two or more: ``CudaGraphRunner.warmups_for``), and they leave the
         # outputs bit-identical. Not with speculative decoding (its decode steps verify drafts, at one depth for LFlash).
         shallowest = declared_depths(r)[0]
         if not r.args.speculative_algorithm:
@@ -185,16 +186,15 @@ class DepthGraphs:
         self.logits[:bs].copy_(runner.model.compute_logits(hidden))
 
     @torch.no_grad()
-    def capture(self, bs: int, depth: int, warmups: int | None = None) -> None:
-        """``warmups`` eager runs before the capture. None: where a decode graph of this batch size exists (its kernels
-        and GEMM shapes are those of every loop here), none if the backend's per-loop metadata are tensors only, one if
-        they have objects of their own to set up at a first run (FlashInfer's per-loop wrappers); else two."""
+    def capture(self, bs: int, depth: int) -> None:
+        """Behind the eager runs of ``CudaGraphRunner.warmups_for``, at least one if the backend's per-loop metadata have
+        objects of their own to set up at a first run (FlashInfer's per-loop wrappers)."""
         from simpleloop.model_executor.cuda_graph_runner import _gc_frozen
 
         gr = self.gr
-        if warmups is None:
-            warm_free = not self.per_loop_attn or getattr(gr.backend, "depth_graph_warm_free", False)
-            warmups = (0 if warm_free else 1) if any(k[0] == bs and not k[2] for k in gr.graphs) else 2  # (bs, depth, long)
+        warm_free = not self.per_loop_attn or getattr(gr.backend, "depth_graph_warm_free", False)
+        captured = [k[1] for k in gr.graphs if k[0] == bs and not k[2]] + [k[1] for k in self.graphs if k[0] == bs]
+        warmups = max(gr.warmups_for(depth, captured), 0 if warm_free else 1)
         t = time.perf_counter()
         if self.logits is None:
             self.logits = torch.empty(gr.max_bs, gr.runner.vocab_size, dtype=torch.float32, device=gr.runner.device)

@@ -169,6 +169,20 @@ def _pick_device(name: str) -> torch.device:
     return torch.device("cpu")
 
 
+def engine_devices(args) -> list[torch.device]:
+    """The devices an engine of ``args`` runs on, the home device first."""
+    if args.device_map:
+        from simpleloop.distributed.layer_split import parse_device_map
+
+        return parse_device_map(args.device_map)[0]
+    home = _pick_device(args.device)
+    if args.tp_size > 1:
+        from simpleloop.distributed.tensor_parallel import parse_tp_devices
+
+        return parse_tp_devices(args.tp_devices, args.tp_size, home)
+    return [home]
+
+
 def _pick_dtype(name: str, config: HFConfig, device: torch.device) -> torch.dtype:
     if name != "auto":
         return _DTYPES[name]
@@ -520,7 +534,7 @@ class ModelRunner:
 
         if self.device.type != "cuda" or not gemm._ENABLED or self.args.disable_fused_kernels:
             return 0
-        if graphs and not (self.split or self.tp or self.args.speculative_algorithm):
+        if self._times_at_start_up_only(graphs) and not self.args.speculative_algorithm:
             return 0  # (speculative decoding: eager verification forwards compute logits of any row count)
         cfg = self.hf_config
         hidden = cfg.get("hidden_size") or (cfg.get("text_config") or {}).get("hidden_size")
@@ -701,9 +715,7 @@ class ModelRunner:
             self.attn_backend.init_forward_metadata(sub)
         hidden = self.loop_runner.run_from(self.model, sub, state, start)
         last = h2d([s + n - 1 for s, n in zip(sub.extend_start_loc, sub.extend_lens)], torch.int64, hidden.device)
-        # (the logits of M = the request count: not timed while requests wait, as an eager prefill's, ``forward``)
-        quiet = self.graph_runner is not None and not (self.split or self.tp)
-        with gemm.no_tuning() if quiet else contextlib.nullcontext():
+        with self.eager_gemms():  # (the logits of M = the request count, as an eager prefill's)
             return self.model.compute_logits(hidden[last]).float()
 
     def _check_prune_final(self, args) -> bool:
@@ -861,23 +873,19 @@ class ModelRunner:
                     return self.model.compute_logits(hidden if logits_rows is None else hidden[logits_rows]).float()
         self.attn_backend.init_forward_metadata(fb)
         if fb.forward_mode == ForwardMode.DECODE:
-            out = self.run_decode_step(fb)
+            with self.eager_gemms():
+                out = self.run_decode_step(fb)
             return out if raw_logits else out.float()
-        # (an eager prefill of an engine with CUDA graphs: the logits of M = its request count, a shape
-        # not timed yet, run cuBLAS instead of being timed while requests wait, ``gemm.no_tuning``; the
-        # decode graphs' shapes were timed at start-up. Engines without graphs time it at first use.)
-        quiet = fb.forward_mode == ForwardMode.EXTEND and self.graph_runner is not None and not (self.split or self.tp)
-        # A launch-bound model's eager prefill (rare beside its chunk and mixed graphs): its layers' GEMMs of a few
-        # rows too. Inkling 2 Mini's chat prompts behind a prefix-cache hit (~20 tokens) took that path before the
-        # graphs did, and timing their new shapes (copies of the weights) beside a full KV pool ran out of memory.
-        whole = quiet and getattr(self.model, "prefill_launch_bound", False)
+        # (a prefill's row counts are shapes of their own: its tokens behind a prefix-cache hit in the layers, its request
+        # count in the logits; a verification's are the drafts', timed at first use)
+        gemms = self.eager_gemms if fb.forward_mode == ForwardMode.EXTEND else contextlib.nullcontext
         last = [s + n - 1 for s, n in zip(fb.extend_start_loc, fb.extend_lens)] if fb.logits_mode == "last" else None
         # (a prefill-sized forward at one depth: its last layer runs o_proj / MLP on those rows only, prune.py)
         if (last is not None and getattr(self, "prune_final", False) and fb.forward_mode == ForwardMode.EXTEND
                 and fb.num_tokens >= prune.MIN_TOKENS and fb.num_loops[0] == fb.num_loops[-1] and fb.mm is None
                 and not fb.sparse_rows):
             fb.keep_rows = h2d(last, torch.int64, self.device)
-        with gemm.no_tuning() if whole else contextlib.nullcontext():
+        with gemms():
             hidden = self.loop_runner.run(self.model, fb)
         if fb.keep_rows is not None:
             fb.keep_rows = None  # (the coda ran on the kept rows: one per request)
@@ -885,8 +893,22 @@ class ModelRunner:
             hidden = hidden[h2d(last, torch.int64, hidden.device)]
         elif logits_rows is not None:
             hidden = hidden[logits_rows]
-        with gemm.no_tuning() if quiet else contextlib.nullcontext():
+        with gemms():
             return self.model.compute_logits(hidden).float()
+
+    def _times_at_start_up_only(self, graphs: bool) -> bool:
+        """Whether the engine times GEMM shapes (``kernels/gemm.py``) at start-up only: one device, with CUDA graphs."""
+        return graphs and not (self.split or self.tp)
+
+    def eager_gemms(self):
+        """The context of the GEMMs whose row count an eager forward chooses: a prefill's (its logits: the request count; its
+        layers: the tokens behind a prefix-cache hit, any number up to the few hundred that are timed at all), and a decode
+        step past the graphs (its depths make row counts of any size, a loop's prefix). Where the shapes are timed at
+        start-up only, a new one runs cuBLAS here (``gemm.no_tuning``): timed while requests wait, it stalled them all, and
+        beside a full KV pool the timings ran out of memory (B200: TML with 512 requests at depths 1-5; Dory after 250
+        prompts behind cached prefixes, 1,080 shapes). Other engines time a shape at first use: without graphs every decode
+        step is eager, and on several devices batches that mix depths always are."""
+        return gemm.no_tuning() if self._times_at_start_up_only(self.graph_runner is not None) else contextlib.nullcontext()
 
     @torch.no_grad()
     def forward_loops(self, fb: ForwardBatch, start: int, stop: int, state=None):

@@ -10,6 +10,7 @@ docstring), so the comparisons check the encoder, the projector and the placehol
 
 import io
 import json
+import sys
 
 import numpy as np
 import pytest
@@ -640,7 +641,23 @@ def test_cuda_image_prompts_ride_in_graphs(tiny_mm64, tokens):
     ref = _engine(path, device="cuda", disable_radix_cache=True).generate(input_ids=text, sampling_params=sp)
     assert got["output_ids"] == ref["output_ids"]
     assert got["meta_info"]["output_token_logprobs"] == ref["meta_info"]["output_token_logprobs"]
+    # an interrupt right behind the write of the graph's image mask: its rows do not reach later text prompts
+    write, hit = gr._write_images.__code__, []
 
+    def interrupt(frame, event, arg):
+        if event == "c_return" and frame.f_code is write and arg.__name__ == "index_fill_":
+            hit.append(frame.f_lineno)
+            raise KeyboardInterrupt
+
+    sys.setprofile(interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            eng.generate(input_ids=prompts[2], image_data=images[2], sampling_params=sp)
+    finally:
+        sys.setprofile(None)
+    assert hit and gr.p_overlay.mask.any()
+    assert eng.generate(input_ids=text, sampling_params=sp)["meta_info"]["output_token_logprobs"] == (
+        ref["meta_info"]["output_token_logprobs"])
 
 @cuda
 def test_cuda_encoder_graphs(tiny_mm64):

@@ -26,11 +26,12 @@ default (TunableOp's picks were slower there, at the power cap: B200, Nanbeige a
 
 Shapes first seen during CUDA-graph capture (where timing is impossible) use cuBLAS;
 the engine's warm-up forward runs every captured batch size eagerly first. Shapes first
-seen inside an eager prefill forward (``no_tuning``) run cuBLAS there instead of being timed (a shape
-``UNTIMED`` lists takes its listed algorithm there too, see below): such a
-forward computes logits for M = its request count, and a timing there (0.1-0.2 s on B200) stalls
-every running request for a GEMM that runs once per forward (the engine chooses the LM head's kernel
-for 1 .. ``MAX_M`` rows at start-up, so those shapes are chosen already).
+seen inside an eager forward of a one-device engine with CUDA graphs (``no_tuning``,
+``ModelRunner.eager_gemms``) run cuBLAS there instead of being timed (a shape
+``UNTIMED`` lists takes its listed algorithm there too, see below): a prefill's logits for M = its
+request count, a decode step of a batch past the graphs. A timing there (0.1-0.2 s on B200)
+stalls every running request. The other engines time a shape at first use, and choose the LM head's
+kernel for 1 .. ``MAX_M`` rows at start-up (``ModelRunner._warm_logits``).
 Only inference uses this path: with autograd on, or off CUDA, it is ``F.linear``.
 
 The choices are kept across starts (``tuning/cache.py``): per GPU, driver, library versions and
@@ -68,6 +69,7 @@ logger = logging.getLogger(__name__)
 MAX_M = 32  # FlashInfer's low-M kernels
 LT_MIN_M, LT_MAX_M = 16, 256  # cuBLASLt's other algorithms (decode graphs of 16 to 256 rows)
 _CHOICE: dict[tuple, str] = {}
+UNTIMED_IN_CAPTURE: set[tuple] = set()  # shapes first met inside a graph capture: cuBLAS there, whatever is chosen later
 _GROUP: dict[int, int] = {}  # device index -> the device whose choices it shares
 _ENABLED = os.environ.get("SIMPLELOOP_SMALL_M_GEMM", "1") == "1"
 _LT_ENV = os.environ.get("SIMPLELOOP_CUBLASLT_ALGOS")  # unset: by GPU (``_lt``)
@@ -102,10 +104,10 @@ def base_choices_only() -> None:
 @contextlib.contextmanager
 def no_tuning():
     """Within this context a shape not chosen yet runs cuBLAS instead of being timed (the choice is
-    not recorded: an eager decode step of that shape, without CUDA graphs, still times it; a shape that
+    not recorded: the shape is still timed where it is met outside; a shape that
     ``UNTIMED`` lists is never timed and takes its ``DECODE_ALGOS`` entry here too, recorded).
-    ``ModelRunner.forward`` runs eager prefill forwards in it: their small-M GEMMs are the logits of
-    M = the forward's request count (any value from 1 to ``MAX_M``, unlike the decode graphs' batch
+    ``ModelRunner.eager_gemms`` says which forwards run in it. First were the eager prefills: their small-M GEMMs are the
+    logits of M = the forward's request count (any value from 1 to ``MAX_M``, unlike the decode graphs' batch
     sizes, which the start-up warm-up times), and a timing at first use stalled every running request:
     B200, Dory, 1024 requests of variable lengths offline: five timings of the LM head at M = 3 / 6 / 7 /
     9 / 11, 0.09-0.20 s each, 0.76 s of a 16.4 s run. One GEMM per forward of thousands of tokens gains
@@ -385,6 +387,8 @@ def _tune(x: torch.Tensor, w: torch.Tensor, times: dict | None = None, lt_rows: 
                 times[backend] = "inaccurate"
                 continue
             us = _graph_us(lambda v=w: _run(backend, probe, v), weights=copies)
+        except torch.cuda.OutOfMemoryError:  # (says nothing of the kernel: ``_choose`` starts over)
+            raise
         except Exception:  # unsupported shape / backend
             times[backend] = "failed"
             continue
@@ -452,7 +456,18 @@ def _choose(x: torch.Tensor, w: torch.Tensor, index: int) -> tuple[str, torch.Te
     t = time.perf_counter()
     times: dict = {}
     lt_rows: dict = {}
-    backend = _tune(x, w, times, lt_rows)
+    for last in (False, True):
+        try:
+            backend = _tune(x, w, times, lt_rows)
+            break
+        except RuntimeError as e:  # (beside a full KV pool: the memory pools of earlier timings' graphs are free, but the
+            why = str(e)  # allocator gives them back only outside a capture; the text alone, as ``e`` holds the tensors)
+        torch.cuda.empty_cache()
+        times.clear(), lt_rows.clear()
+        if last:
+            logger.warning("the GEMM %d x %d x %d is not timed (%s): cuBLAS", m, n, k, why)
+            return "cublas", None  # (not recorded: a later start times it)
+        logger.info("timing the GEMM %d x %d x %d failed (%s): once more with the cached memory released", m, n, k, why)
     STATS["timed"] += 1
     STATS["timed_seconds"] += time.perf_counter() - t
     f = _file(index)
@@ -1083,13 +1098,14 @@ def linear(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None = None) -
     backend = _CHOICE.get(key)
     if backend is None:
         if torch.cuda.is_current_stream_capturing():
+            UNTIMED_IN_CAPTURE.add(key)
             return F.linear(x, w)
         if _DECODE_ON and x.shape[0] > MAX_M and key[:3] in UNTIMED.get(_gpu_key(group or 0), ()):
             # (a listed shape measured against TunableOp's pick as well as the default: its entry without timing; it
             # still runs only once its first product equals cuBLAS's, see _decode_algo)
             backend = _CHOICE[key] = "cublas"
         elif _PINNING:
-            return F.linear(x, w)  # (not recorded: a decode step of this shape still chooses it)
+            return F.linear(x, w)  # (not recorded: met outside, the shape is still chosen)
         else:
             backend, out = _choose(x, w, group or 0)
             _CHOICE[key] = backend
