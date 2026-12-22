@@ -433,7 +433,7 @@ class TensorParallel(DeviceSet):
             work(0)
             for f in futures:
                 f.result()
-        except BaseException:  # (an interrupt outside this rank's own ``try``)
+        except BaseException:  # (an interrupt outside this rank's own ``try``; an engine's recovery releases once more)
             self.release()
             raise
         self._turns = None

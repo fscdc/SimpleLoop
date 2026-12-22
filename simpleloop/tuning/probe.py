@@ -8,6 +8,8 @@ import os
 import platform
 import subprocess
 
+from simpleloop.utils.device import CAPTURE_MODE
+
 
 def _cpu() -> dict:
     model = None
@@ -185,7 +187,7 @@ def measure(device_index: int = 0, seconds: float = 3.0) -> dict:
     w = torch.randn(2048, 2048, device=dev, dtype=torch.bfloat16)
     g = torch.cuda.CUDAGraph()
     y = x
-    with torch.cuda.graph(g):
+    with torch.cuda.graph(g, capture_error_mode=CAPTURE_MODE):
         for _ in range(200):
             y = torch.nn.functional.linear(y, w) * 1e-3
     out["launch_us"] = round(1e6 * timed(g.replay, 20) / 400, 2)

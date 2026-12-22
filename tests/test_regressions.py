@@ -1,6 +1,6 @@
-"""One test per error found after 0.0.1 that a user could meet, by what the user sees: outputs, exceptions, memory (no
-internals, so that a rewrite of the code behind them keeps the tests). The errors whose test needs no more than that and
-lives with its subject: calls from several threads, engines that share a GPU, interrupted calls (``test_engine.py``); a
+"""One test per error found after 0.0.1 that a user could meet, by what the user sees: outputs, exceptions, memory. (Internals
+only where an error needs its order of events: a forward that fails, a prefill that has not ended when the scheduler looks.)
+The errors whose test lives with its subject: calls from several threads, engines that share a GPU, interrupted calls (``test_engine.py``); a
 server's shutdown and a dying loop (``test_http_server.py``); GEMMs timed while serving, cuBLAS on another thread
 (``test_cuda.py``, ``test_layer_split.py``); the dtypes of Inkling's kernels (``test_inkling.py``); Qwen3-MoE without
 fused kernels (``test_retrofit_arch.py``); what a kernel may load before its wait (``test_pdl_order.py``)."""

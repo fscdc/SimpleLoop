@@ -679,19 +679,55 @@ def test_an_engine_runs_on_clean_scratch_behind_one_that_stopped_half_way():
     scratch = torch.zeros(4, dtype=torch.int32)
     kernels._SCRATCH.append({"test_turns": scratch})
     try:
-        a.generate(input_ids=[5, 6, 7], sampling_params=_greedy(2))
-        a.scheduler._torn = True
-        scratch.fill_(3)
-        b.generate(input_ids=[5, 6, 7], sampling_params=_greedy(2))
-        assert not scratch.any()
-        scratch.fill_(3)
-        a.scheduler.recover()
-        del a.scheduler  # (as an engine whose start-up did not end)
+        for run in ("call", "loop"):  # (both ways an engine takes its devices)
+            a.generate(input_ids=[5, 6, 7], sampling_params=_greedy(2))
+            a.scheduler._torn = True
+            scratch.fill_(3)
+            if run == "call":
+                b.generate(input_ids=[5, 6, 7], sampling_params=_greedy(2))
+            else:
+                b.hold_devices().close()
+            assert not scratch.any(), run
+            a.scheduler.recover()
         a._take_over()
+        del a.scheduler  # (as an engine whose start-up did not end)
+        scratch.fill_(3)
         strong_engine("ouro")
         assert not scratch.any()
     finally:
         kernels._SCRATCH.pop()
+
+
+def test_what_a_thread_sets_for_its_kernels_is_its_own():
+    """An engine that captures its graphs on one GPU's thread leaves what the kernels of another's read alone: whether new GEMM
+    shapes are timed."""
+    import threading
+
+    from simpleloop.kernels import gemm
+
+    def read():
+        return gemm._THREAD.pinning
+
+    before, seen = read(), []
+    with gemm.no_tuning():
+        assert read() != before
+        thread = threading.Thread(target=lambda: seen.append(read()))
+        thread.start()
+        thread.join()
+    assert seen == [before] == [read()]
+
+
+def test_every_graph_capture_leaves_other_threads_alone():
+    """``CAPTURE_MODE`` at every capture of the package: PyTorch's default makes CUDA calls of other threads fail meanwhile
+    (another engine, on another GPU)."""
+    import re
+    from pathlib import Path
+
+    import simpleloop
+
+    calls = [(path.name, call) for path in Path(simpleloop.__file__).parent.rglob("*.py")
+             for call in re.findall(r"(?:cuda\.graph|capture_begin)\((?:[^()]|\([^()]*\))*\)", path.read_text())]
+    assert len(calls) >= 8 and all("capture_error_mode=CAPTURE_MODE" in call for _, call in calls), calls
 
 
 def test_which_gpus_an_engine_holds(monkeypatch):
