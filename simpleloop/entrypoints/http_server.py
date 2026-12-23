@@ -53,8 +53,11 @@ except ImportError:  # pragma: no cover - old tokenizers
 _INVALID_PREFIX = "Invalid prefix encountered"
 
 MAX_BODY_BYTES = 64 << 20
-# threads that decode request images off the event loop (Pillow releases the interpreter lock while it decodes)
-IMAGE_DECODE_THREADS = 4
+# threads for the slow parts of a request, off the event loop: decoding its images, tokenizing a long prompt (Pillow and
+# the tokenizers release the interpreter lock while they work)
+REQUEST_THREADS = 4
+# A body up to this long is parsed, its prompts tokenized, on the event loop (6 ms at most).
+LOOP_PARSE_BYTES = 16 << 10
 _SSE_HEADERS = [(b"content-type", b"text/event-stream; charset=utf-8"), (b"cache-control", b"no-cache"),
                 (b"x-accel-buffering", b"no")]
 _DONE = b"data: [DONE]\n\n"
@@ -563,7 +566,7 @@ class Server:
         self.started = time.time()
         self.http = dict(requests=0, refused_429=0, errors_4xx=0, errors_5xx=0, disconnects=0,
                          front_longest_lag_seconds=0.0, front_steps=0, front_handover_seconds=0.0)
-        self._image_pool = None  # threads that decode images (made on first use)
+        self._pool = None  # the REQUEST_THREADS (made on first use)
         self.chat_template = None
         if self.args.chat_template:
             with open(self.args.chat_template) as f:
@@ -590,8 +593,8 @@ class Server:
 
     async def shutdown(self) -> None:
         self.closing = True
-        if self._image_pool is not None:
-            self._image_pool.shutdown(wait=False)
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
         if self._watchdog is not None:
             self._watchdog.cancel()
         for st in list(self.streams.values()):
@@ -762,7 +765,8 @@ class Server:
         await send({"type": "http.response.body", "body": body})
 
     @staticmethod
-    async def _read_json(receive) -> dict:
+    async def _read_json(receive) -> tuple[dict, int]:
+        """(a request's body, its bytes)"""
         chunks, size = [], 0
         while True:
             msg = await receive()
@@ -785,49 +789,60 @@ class Server:
             raise bad(f"the request body is not valid JSON: {e}") from None
         if not isinstance(body, dict):
             raise bad("the request body must be a JSON object")
-        return body
+        return body, size
 
     # ------------------------------------------------------------- generation
     async def _chat(self, scope, receive, send) -> None:
-        body = await self._read_json(receive)
-        p = parse_chat(body, self._ready(), self._render_chat)
+        p = await self._parse(receive, parse_chat, self._render_chat)
         await self._decode_images(p)
         await self._run(p, receive, send)
 
     async def _completions(self, scope, receive, send) -> None:
-        body = await self._read_json(receive)
-        await self._run(parse_completion(body, self._ready(), self._encode), receive, send)
+        await self._run(await self._parse(receive, parse_completion, self._encode), receive, send)
 
     async def _native(self, scope, receive, send) -> None:
-        body = await self._read_json(receive)
-        p = parse_generate(body, self._ready(), self._encode)
+        p = await self._parse(receive, parse_generate, self._encode)
         await self._decode_images(p)
         await self._run(p, receive, send)
 
+    async def _parse(self, receive, parse, encode) -> Parsed:
+        """Read a request and ``parse`` it, which tokenizes its prompts: a long one on a request thread, since every stream
+        of the server stands still while the event loop tokenizes (1 MB of text: 0.5 s)."""
+        body, size = await self._read_json(receive)
+        lim = self._ready()
+        if size <= LOOP_PARSE_BYTES:
+            return parse(body, lim, encode)
+        return (await self._on_threads([(parse, body, lim, encode)]))[0]
+
+    async def _on_threads(self, calls: list[tuple]) -> list:
+        """The results of ``calls`` (function, arguments), made on the request threads."""
+        if self._pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._pool = ThreadPoolExecutor(REQUEST_THREADS, thread_name_prefix="request")
+        loop = asyncio.get_running_loop()
+        try:
+            out = await asyncio.gather(*(loop.run_in_executor(self._pool, *c) for c in calls))
+        except asyncio.CancelledError:  # (uvicorn, once the graceful time is up: see ``_run``)
+            raise _closing() from None
+        self._ready()  # (the engine may have gone meanwhile)
+        return out
+
     async def _decode_images(self, p: Parsed) -> None:
-        """Decode a request's images on the image threads (not the event loop), then expand its
-        prompts' placeholders (``attach_images``)."""
+        """Decode a request's images on the request threads, then expand its prompts' placeholders
+        (``attach_images``)."""
         if not p.images:
             return
-        from concurrent.futures import ThreadPoolExecutor
-
         from simpleloop.multimodal import ImageError, ImageSpec, make_item
 
         lim = self._ready()
         spec = ImageSpec(**lim.image)
         paths = self.args.allowed_local_media_path or False
-        if self._image_pool is None:
-            self._image_pool = ThreadPoolExecutor(IMAGE_DECODE_THREADS, thread_name_prefix="images")
-        loop = asyncio.get_running_loop()
         try:
-            futs = [[loop.run_in_executor(self._image_pool, make_item, src, spec, paths) for src in srcs]
-                    for srcs in p.images]
-            items = []
-            for fs in futs:  # (a loop: an async comprehension inside another one needs Python 3.11)
-                items.append([await f for f in fs])
+            items = iter(await self._on_threads([(make_item, src, spec, paths) for srcs in p.images for src in srcs]))
         except ImageError as e:
             raise bad(str(e), p.image_param) from None
-        attach_images(p, items, lim)
+        attach_images(p, [[next(items) for _ in srcs] for srcs in p.images], lim)
 
     async def _run(self, p: Parsed, receive, send) -> None:
         if p.model is not None and p.model != self.model_name:

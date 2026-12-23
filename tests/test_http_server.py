@@ -1882,3 +1882,55 @@ def test_a_native_stream_that_is_not_read_keeps_its_output_once():
         assert sum(kept) < 5 * kept[-1] + 100 * 400, (len(kept), sum(kept), kept[-1])
 
     serve_tiny(test, max_total_tokens=8192)
+
+
+LONG = b" " * 20_000  # (behind a body: longer than what is parsed on the event loop)
+
+
+@pytest.mark.parametrize("path, body", [
+    ("/v1/completions", dict(prompt="abc", max_tokens=6, temperature=0)),
+    ("/v1/chat/completions", dict(messages=MSG, max_tokens=6, temperature=0)),
+    ("/generate", dict(text="abc", sampling_params=dict(max_new_tokens=6, temperature=0))),
+], ids=["completions", "chat", "generate"])
+def test_a_long_body_is_tokenized_beside_the_other_requests(path, body):
+    """A prompt was tokenized on the event loop however long it was: 1 MB of text stopped every stream of the server for half a
+    second, 16 MB for nine. Here the tokenizer waits until another request has been answered, or for ten seconds."""
+    async def test(app, engine, tok):
+        want = (await call(app, "POST", path, body))[1]
+        started, answered, waited = threading.Event(), threading.Event(), []
+
+        def slow(encode):
+            return lambda *a: (started.set(), waited.append(answered.wait(10)), encode(*a))[2]
+
+        encode, render = app._encode, app._render_chat
+        app._encode, app._render_chat = slow(encode), slow(render)
+        c = Conn(app, "POST", path, json.dumps(body).encode() + LONG)
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        app._encode, app._render_chat = encode, render
+        assert (await call(app, "POST", path, body))[0] == 200
+        answered.set()
+        await c.start()
+        got = json.loads(await c.body())
+        assert waited == [True] and c.status == 200
+        assert (got["text"] == want["text"]) if path == "/generate" else (got["choices"] == want["choices"])
+
+    serve_tiny(test)
+
+
+def test_a_long_body_that_is_refused_or_interrupted():
+    """What the parser refuses on a request thread is answered as on the event loop; a server that stops while it tokenizes answers 503."""
+    async def test(app, engine, tok):
+        status, r, _ = await call(app, "POST", "/v1/completions", dict(prompt="a" * 40_000, max_tokens=1))
+        assert status == 400 and r["error"]["code"] == "context_length_exceeded", r
+        started, go, encode = threading.Event(), threading.Event(), app._encode
+        app._encode = lambda *a: (started.set(), go.wait(10), encode(*a))[2]
+        c = Conn(app, "POST", "/v1/completions", json.dumps(dict(prompt="abc")).encode() + LONG)
+        while not started.is_set():
+            await asyncio.sleep(0.001)
+        c.task.cancel()  # (uvicorn does, once the graceful time is up)
+        await c.start()
+        assert c.status == 503 and "shutting down" in json.loads(await c.body())["error"]["message"]
+        go.set()
+
+    serve_tiny(test)
