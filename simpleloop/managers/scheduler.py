@@ -34,6 +34,16 @@ with state slots, serial decoding, and every prompt while more requests decode t
 ``prefill_side_max_running`` (two forwards that are both bound by computation only take
 turns).
 
+What the two streams share, and who waits; a launch added to either keeps to it:
+
+* table rows and token slots given back on the main stream: ``_settle`` before each launch on the side stream; pages: the
+  allocator waits by itself (``PagedTokenToKVPoolAllocator``). Both need ``track_releases``;
+* a prompt's table row, KV and first token, written on the side stream: the main stream waits (``_decode_gate``, or the host for
+  ``_finish_prefill``) before it is given anything that reads, frees or caches them;
+* the prefill graphs' inputs, memory pool and workspaces: a replay waits for the last one on the other stream
+  (``CudaGraphRunner.replay_prefill``), a capture on first use for the device;
+* the kernels' scratch (``kernels._SCRATCH``), which has no such rule: the models whose kernels use it do not use the side stream.
+
 Loop-split slots (``prefill_split_loops``; where no side stream takes fresh prompts): a slot's
 one fresh prompt, with nothing else waiting, runs as the two halves of its prefill graph, cut at
 a loop boundary (``CudaGraphRunner``, split prefill graphs), and the decode step the running

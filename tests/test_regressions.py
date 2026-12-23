@@ -238,6 +238,8 @@ def test_cuda_a_prompt_that_joins_the_batch_from_the_side_stream_is_cached_with_
     cfg, kw = CONFIGS["nanbeige"](**SIDE_CFG), dict(**BF16, max_running_requests=8, max_total_tokens=8192)
     prompts, plain = random_prompts(5, 150, 200, seed=22), strong_engine("nanbeige", cfg, **kw, disable_radix_cache=True)
     engine = strong_engine("nanbeige", cfg, **kw, prefill_side_stream=True, prefill_side_gate=None)
+    runner = engine.runner
+    assert all(pool.track_releases for pool in (runner.req_to_token_pool, *runner.allocators))  # (the pages' test sets it itself)
     waits = _late_side_stream(engine)
     outs = _beside_a_decoding_request(engine, prompts, 12)[:-1]
     assert len(waits) >= 5 and engine.scheduler.num_side_joins >= 1
@@ -299,6 +301,21 @@ def test_cuda_pages_freed_behind_a_running_step_are_not_handed_to_another_stream
     assert pool.alloc_pages(2) is None and set(pool.alloc_pages(1) + fresh) == set(pages[:4])
     pool.free_pages(pages)
     assert pool.available_size() == 6 * page
+
+
+@cuda
+def test_cuda_engines_of_one_gpu_keep_their_own_rule_for_plans_with_a_workspace():
+    """A cuBLASLt plan's workspace is the device's: not for an engine that runs two streams at once. The engine built last decided
+    for both; now the one that has the device does."""
+    from simpleloop.kernels import cublaslt
+
+    kw = dict(**BF16, max_running_requests=4, max_total_tokens=2048)
+    two, one = (strong_engine("nanbeige", CONFIGS["nanbeige"](**SIDE_CFG), **kw, prefill_side_stream=side) for side in (True, False))
+    device = two.runner.device.index
+    assert device not in cublaslt._OVERLAP
+    for engine in (two, one, two):
+        engine.generate(input_ids=[5, 6, 7], sampling_params=greedy(2))
+        assert (device in cublaslt._OVERLAP) == (engine is two)
 
 
 def _split_beside_a_first_capture(engine):

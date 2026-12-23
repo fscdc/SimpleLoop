@@ -2419,10 +2419,13 @@ def test_cublaslt_plans_with_a_workspace_are_refused_where_streams_overlap():
         cublaslt._OVERLAP.discard(0)
 
 
-def test_side_stream_slots_keep_their_storage_until_read():
+@pytest.mark.parametrize("taken", [0, 1], ids=["view", "copy"])
+def test_side_stream_slots_keep_their_storage_until_read(taken):
     """Slots handed to a side-stream forward are a view of the free list's storage. A release replaces the free list
     (torch.cat on the main stream); once the view is dropped, the caching allocator must not hand that storage to the
-    main stream while the side stream may still read the slots (``TokenToKVPoolAllocator.alloc``: record_stream)."""
+    main stream while the side stream may still read the slots (``TokenToKVPoolAllocator.alloc``: record_stream). Nor while it
+    may still copy them (at an odd offset into the list the slots are a copy, made on the side stream): the prompt got rows that
+    were still free, or another request's."""
     from simpleloop.mem_cache.memory_pool import TokenToKVPoolAllocator
 
     a = TokenToKVPoolAllocator(4096, torch.device("cuda"))
@@ -2430,21 +2433,28 @@ def test_side_stream_slots_keep_their_storage_until_read():
     side = torch.cuda.Stream()
     a.free(a.alloc(8))  # (the ops below launched once: a first launch loads its kernel, which takes time)
     torch.empty(4096, dtype=torch.int64, device="cuda").sum()
+    a.alloc(taken)
+    want = a.free_slots[:64].tolist()
+    a.free_slots[:64].clone()
     torch.cuda.synchronize()
     storage = a.free_slots.untyped_storage().data_ptr()
     with torch.cuda.stream(side):
         torch.cuda._sleep(2_000_000_000)  # the side stream is busy (about a second) ...
         loc = a.alloc(64)  # ... and reads the slots after that
-        assert loc.data_ptr() == storage  # (a view of the free list, not a copy)
+        assert (loc.data_ptr() == storage) == (taken == 0)  # (a view of the free list, or a copy)
         loc.sum()
+        read = loc.clone()
     a.free(torch.arange(5000, 5010, device="cuda"))  # a release: a new free list
     assert a.free_slots.untyped_storage().data_ptr() != storage
     del loc
     fresh = [torch.empty(4096, dtype=torch.int64, device="cuda") for _ in range(4)]  # the old list's size
     reused = any(t.data_ptr() == storage for t in fresh)
+    for t in fresh:
+        t.zero_()
     assert not side.query(), "the side stream finished before the check: it proved nothing"
     assert not reused
     torch.cuda.synchronize()
+    assert read.tolist() == want
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")

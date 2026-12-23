@@ -387,7 +387,8 @@ _TRTLLM_LIBS: dict[int, object] = {}  # CUDA device index -> FlashInfer's TRT-LL
 def trtllm_per_device(devices: list[torch.device]) -> None:
     """FlashInfer's TRT-LLM-gen attention library keeps the kernels it has loaded in one
     table for the process, and a loaded kernel belongs to the device it was loaded on: on a
-    second device its launches fail (``CUDA_ERROR_INVALID_HANDLE``). Every device after
+    second device its launches fail (``CUDA_ERROR_INVALID_HANDLE``), or give garbage without an
+    error (kernels loaded on cuda:1 first, launched on cuda:0). Every device after
     device 0 therefore gets a copy of the library under a name of its own (built once by
     FlashInfer's JIT from the same sources, with its tables private to the copy), and
     FlashInfer's lookups of the library are routed by the current CUDA device."""

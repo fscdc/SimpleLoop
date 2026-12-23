@@ -19,7 +19,7 @@ from typing import Any
 import torch
 
 from simpleloop.config.server_args import ServerArgs
-from simpleloop.kernels import jit_variants, zero_scratch
+from simpleloop.kernels import cublaslt, jit_variants, zero_scratch
 from simpleloop.managers.io_struct import SamplingParams
 from simpleloop.managers.schedule_batch import Req, request_depth
 from simpleloop.managers.scheduler import Scheduler
@@ -293,7 +293,8 @@ class Engine:
     def _take_over(self) -> None:
         """Zero the kernels' scratch on this engine's devices where the engine that ran there last stopped half-way (in its
         start-up, or in a step it has not recovered from): kernels leave their counters zeroed for the next launch, and a
-        count left half-way sends the next MoE forward to addresses of nothing."""
+        count left half-way sends the next MoE forward to addresses of nothing. And what the device's kernels go by is this
+        engine's again: whether its streams overlap (``cublaslt.streams_overlap``)."""
         for device in self._devices:
             last = _LAST_ON.get(device)
             before = None if last is None else last()
@@ -301,6 +302,8 @@ class Engine:
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
                 zero_scratch([device])
+            if before is not self and self._started and device.type == "cuda" and device == self.runner.device:
+                cublaslt.streams_overlap(device.index or 0, self.runner.streams_overlap)
             _LAST_ON[device] = weakref.ref(self)
 
     def release_call(self) -> None:

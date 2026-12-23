@@ -309,7 +309,8 @@ class ModelRunner:
             from simpleloop.kernels import cublaslt
 
             # (cuBLASLt plans with a workspace: not beside a side stream)
-            cublaslt.streams_overlap(self.device.index or 0, bool(self.prefill_side_stream))
+            self.streams_overlap = bool(self.prefill_side_stream)
+            cublaslt.streams_overlap(self.device.index or 0, self.streams_overlap)
         # (resolved once, in place, before the pools are sized: the scheduler and the graph
         # runner read the same args)
         args.chunked_prefill_size = machine_settings.resolve_chunked_prefill_size(

@@ -88,17 +88,17 @@ class TokenToKVPoolAllocator:
         if n > self.available_size():
             return None
         out, self.free_slots = self.free_slots[:n], self.free_slots[n:]
+        if self.track_releases and out.is_cuda:
+            # Side-stream prefill (``Scheduler._feed_side``): the slots are a view of the free list's
+            # storage, allocated on another stream than the forward reading them (or the copy below) may
+            # run on. A release replaces the free list (``free``: torch.cat), and once this view is dropped
+            # the caching allocator could hand the storage out again while that forward still reads it.
+            # Recording the reading stream keeps the storage until the work queued there has passed.
+            out.record_stream(torch.cuda.current_stream(out.device))
         if out.data_ptr() % 16:
             # a view at an odd offset into the free list: kernels reading the slots specialize
             # on 16-byte alignment, so an unaligned one would compile a second variant
             out = out.clone()
-        elif self.track_releases and out.is_cuda:
-            # Side-stream prefill (``Scheduler._feed_side``): the slots are a view of the free list's
-            # storage, allocated on another stream than the forward reading them may run on. A release
-            # replaces the free list (``free``: torch.cat), and once this view is dropped the caching
-            # allocator could hand the storage out again while that forward still reads it. Recording
-            # the reading stream keeps the storage until the work queued there has passed.
-            out.record_stream(torch.cuda.current_stream(out.device))
         return out
 
     def free(self, indices: torch.Tensor) -> None:
