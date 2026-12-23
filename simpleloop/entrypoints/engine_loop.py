@@ -276,8 +276,8 @@ class EngineLoop:
         idle_at = 0  # the step count when the loop last went idle
         clock = time.perf_counter
         while True:
-            # ---- intake: block only when there is nothing to step
-            block = not sch.has_work()
+            # ---- intake: block only when there is nothing to step (and no stop that the arrival hook took in the last one)
+            block = not sch.has_work() and not self._stop
             if block and idle_at != stats["steps"]:
                 idle_at = stats["steps"]
                 if self.on_idle is not None:

@@ -7,6 +7,7 @@ import asyncio
 import dataclasses
 import json
 import threading
+import time
 
 import pytest
 
@@ -1559,6 +1560,7 @@ def _front(tok, kind: str, body: dict):
 
 
 def _events(call) -> list:
+    call.frame()  # (as the response's writer does)
     raw = b"".join(call.out)
     return [json.loads(e[6:]) for e in raw.split(b"\n\n") if e and e != b"data: [DONE]"]
 
@@ -1794,3 +1796,89 @@ def test_one_image_prompt_with_n_samples():
     reqs = _Call(Server(_FakeEngine(), _sp_tokenizer(), model_path="m"), p).open()
     assert len(reqs) == 2 and all(r.images == [item] and r.input_ids == p.prompts[0] for r in reqs)
     assert all(r.sampling["max_new_tokens"] == 4 for r in reqs)
+
+
+# ----------------------------------------------------------- review round 12
+def test_a_stop_that_the_arrival_hook_takes_ends_the_loop():
+    """``Scheduler._hold`` polls the arrival hook while a step runs, and the hook takes whatever is in the inbox. A stop taken
+    there, in the step that ends the last request, left the loop waiting for its next message: its thread never ended."""
+    engine = strong_engine("ouro", ouro_config(vocab_size=V, eos_token_id=V - 1), max_loops=3)
+    sch, answered, stopper = engine.scheduler, threading.Event(), []
+    loop = EngineLoop(engine, sink=lambda out: answered.set() if any(o[3] for o in out) else None).start()
+    assert loop.ready.wait(30)
+    step = sch.step
+
+    def held():
+        r = sch.running[0] if sch.running else None
+        if not stopper and sch._inflight is not None and r is not None and len(r.output_ids) + 1 == r.sampling_params.max_new_tokens:
+            stopper.append(threading.Thread(target=loop.shutdown, args=(5,)))
+            stopper[0].start()
+            while loop._inbox.empty():
+                time.sleep(1e-3)
+            sch.arrival_hook()  # (what ``_hold`` does on a GPU, where the step in flight takes time)
+        return step()
+
+    sch.step = held
+    loop.submit([GenerateRequest("a", [1, 2, 3], dict(max_new_tokens=5, temperature=0.0, ignore_eos=True))])
+    assert answered.wait(30)
+    stopper[0].join()
+    assert not loop._thread.is_alive()
+
+
+BIG = b"9" * 400  # (a JSON integer past what a float holds)
+
+
+@pytest.mark.parametrize("path, raw", [
+    ("/v1/completions", b'{"prompt":[1],"temperature":' + BIG + b"}"),
+    ("/v1/completions", b'{"prompt":[1],"top_p":' + BIG + b"}"),
+    ("/v1/completions", b'{"prompt":' + b"[" * 200_000 + b"]" * 200_000 + b"}"),
+    ("/v1/completions", b'{"prompt":"a\\ud800b","max_tokens":2}'),
+    ("/v1/completions", b'{"prompt":[1],"\\ud800":1}'),
+], ids=["temperature past a float", "top_p past a float", "nested too deep", "half a surrogate pair", "a field named by one"])
+def test_every_bad_body_is_answered_400_in_openais_shape(path, raw):
+    """These raised in the handler: a plain "Internal Server Error" 500, and a traceback in the log."""
+    async def test(app, engine, tok):
+        status, r, _ = await call(app, "POST", path, raw)
+        assert status == 400 and set(r["error"]) == {"message", "type", "param", "code"}
+
+    serve_tiny(test)
+
+
+@pytest.mark.parametrize("kwargs", [dict(truncation=True, max_length=5), dict(padding="max_length", max_length=200)],
+                         ids=["truncation", "padding"])
+def test_chat_template_kwargs_reach_the_template_only(kwargs):
+    """They are "passed to the chat template"; the tokenizer took its own among them: ``truncation`` cut the prompt without a word,
+    ``padding`` with a ``max_length`` of 30 million took 4 GB and 4.5 s of the event loop for a request of 150 bytes, without a bound."""
+    async def test(app, engine, tok):
+        if tok.pad_token is None:
+            tok.pad_token = "<eos>"
+        body = dict(messages=MSG, max_tokens=2, temperature=0)
+        whole = (await call(app, "POST", "/v1/chat/completions", body))[1]["usage"]["prompt_tokens"]
+        status, r, _ = await call(app, "POST", "/v1/chat/completions", {**body, "chat_template_kwargs": kwargs})
+        assert status == 400 or r["usage"]["prompt_tokens"] == whole
+
+    serve_tiny(test)
+
+
+def test_a_native_stream_that_is_not_read_keeps_its_output_once():
+    """Every event of a ``/generate`` stream holds the text (and the log-probabilities) so far. The front kept every event a client had
+    not read yet, bytes by the square of the output, all but the newest of no use, and framed each on the event loop: 128 streams of
+    4,096 tokens to one client that does not read took 3 GB and stopped every other client's stream for seconds."""
+    class Deaf(Conn):
+        async def _send(self, msg):
+            await super()._send(msg)
+            if msg["type"] == "http.response.body":  # (uvicorn's ``send`` returns once the socket takes more)
+                await self.gone.wait()
+
+    async def test(app, engine, tok):
+        c = await Deaf(app, "POST", "/generate", dict(input_ids=[1, 2, 3], stream=True, return_logprob=True, sampling_params=dict(
+            max_new_tokens=400, temperature=0, ignore_eos=True))).start()
+        kept, stream = [], next(iter(app.streams.values()))
+        while app.streams:
+            await asyncio.sleep(0.01)
+        kept = [len(x) for x in stream.call.out]
+        c.disconnect()
+        await c.task
+        assert sum(kept) < 5 * kept[-1] + 100 * 400, (len(kept), sum(kept), kept[-1])
+
+    serve_tiny(test, max_total_tokens=8192)

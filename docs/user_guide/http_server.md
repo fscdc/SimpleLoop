@@ -80,7 +80,7 @@ A field that the engine implements is validated and used. A field that it does n
 | `kv_policy` | accepted only when it names the policy the server runs: the policy sizes the KV pool, so it is chosen at start-up (`--kv-policy`) |
 | `top_k`, `min_p`, `stop_token_ids`, `ignore_eos` | as in [sampling parameters](../reference/sampling_params.md) |
 | `skip_special_tokens` | default `true`: special tokens are left out of the text |
-| `add_generation_prompt`, `chat_template_kwargs` (chat) | passed to the chat template |
+| `add_generation_prompt`, `chat_template_kwargs` (chat) | passed to the chat template (the tokenizer's own arguments, such as `truncation`, are refused) |
 | `add_special_tokens` (completions) | default `true`: the tokenizer adds its special tokens to a text prompt |
 
 **Refused unless neutral:**
@@ -131,7 +131,7 @@ curl http://127.0.0.1:30000/generate -d '{"text": "The capital of France is",
 
 - **Request:** `text` (a string or a list) or `input_ids` (a list of token ids or a list of lists), `sampling_params` (the fields of [`SamplingParams`](../reference/sampling_params.md), plus `stop` and `skip_special_tokens`), `stream`, and for a model that takes images `image_data` (one entry per prompt; for a single prompt its image or list of images, whatever `n`; [Image inputs](multimodal.md#over-http)).
 - **Response:** `{"text", "output_ids", "meta_info"}`, a list of them for a list of prompts or `n > 1`. `meta_info` has `id`, `prompt_tokens`, `completion_tokens`, `cached_tokens`, `finish_reason` (`{"type": "stop", "matched": ...}` or `{"type": "length", "length": ...}` with the prompt's budget), `loop_schedule`, and `output_token_logprobs` with `return_logprob`.
-- **Stream:** each event has the text so far (cumulative, as SGLang's), the token ids added since the last event, and `meta_info` with the counts so far; `finish_reason` is `null` until the last event.
+- **Stream:** each event has the text so far (cumulative, as SGLang's), the token ids added since the last event, and `meta_info` with the counts so far; `finish_reason` is `null` until the last event. A client that reads slower than the engine generates gets fewer events, each with the tokens of several steps.
 
 ## Cancellation and limits
 
