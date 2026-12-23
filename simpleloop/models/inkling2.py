@@ -1248,7 +1248,7 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
                     tuned[key] = mod.w2.bmm_data is not None and trtllm_moe.tune_all(mod.w13, mod.w2)
                     if tuned[key]:  # compile the glue kernels for every token tile now
                         moe = next(m for m in self.modules() if isinstance(m, InklingMoE) and m.experts is mod)
-                        trtllm_moe.warm_up(mod.w13, mod.w2, moe.top_k, moe.gate_cap, moe.up_cap, approx)
+                        trtllm_moe.warm_up(mod.w13, mod.w2, moe.gate.bias, moe.top_k, moe.gate_cap, moe.up_cap, approx)
                 if not tuned[key]:
                     trtllm_moe.drop(mod.w13)
                     trtllm_moe.drop(mod.w2)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import random
 import subprocess
 import sys
 import threading
@@ -342,6 +343,41 @@ def test_cuda_a_side_stream_prompt_does_not_wait_for_pages_evicted_behind_the_ru
     assert sum(took[-15:]) <= 2, took
 
 
+def test_a_window_shorter_than_a_page_keeps_its_lock_until_the_page_is_whole():
+    """IQuest-Coder-V1-40B-Loop-Instruct (a window of 64) with ``page_size=128``; here 4 and 16. A long prompt's last chunk that starts
+    a window past the cached pages and ends inside a page reads only its own windowed rows, so the cached ones were unlocked at its
+    launch; its commit then locks them again (the whole pages end where they did). An eviction in between, for the next prompt,
+    freed them: "windowed rows missing in a usable prefix" ended the scheduler loop."""
+    engine = strong_engine("iquest", page_size=16, chunked_prefill_size=48, max_running_requests=4, max_total_tokens=2048)
+    sch = engine.scheduler
+    assert engine.runner.families[1].window < engine.runner.allocators[1].page_size
+    launch = sch._launch_prefill
+
+    def launched(reqs, chunks):
+        out = launch(reqs, chunks)
+        sch.tree_cache.evict_window(1, 10**9)  # (what ``_ensure`` does for a prompt admitted while this one runs)
+        return out
+
+    sch._launch_prefill = launched
+    outs = engine.generate(input_ids=[list(range(1, 23)), list(range(30, 60))], sampling_params=dict(max_new_tokens=4, temperature=0.0))
+    assert all(len(o["output_ids"]) == 4 or o["meta_info"]["finish_reason"] == "stop" for o in outs)
+
+
+def test_pages_evicted_ahead_for_the_side_stream_are_a_small_part_of_the_cache():
+    """What a prompt on the side stream took is evicted for the next one, a thirty-second of the pool at most. (As much as any admitted
+    prompt took, a long document in chunks too, cost small pools 20-40% more prompt tokens.)"""
+    engine = strong_engine("dory", page_size=16, max_running_requests=4, max_total_tokens=16384)
+    sch, pool = engine.scheduler, engine.runner.allocators[1]
+    engine.generate(input_ids=random_prompts(60, 60, 60, seed=5), sampling_params=greedy(4))
+    pool.alloc_pages(len(pool.free_list) - 1)  # (cached prefixes hold the rest)
+    share, cached = pool.size // 32, sch.tree_cache.window_size(1)
+    assert share >= 32 and cached > 4 * share
+    for took, ready in ((16, 16), (10**6, share)):  # (one page of headroom for the next request, as at its admission)
+        sch._evict_ahead([took, took])
+        assert ready + 16 <= pool.available_size() < ready + 32
+    assert sch.tree_cache.window_size(1) >= cached - share - 32
+
+
 @cuda
 def test_cuda_engines_of_one_gpu_keep_their_own_rule_for_plans_with_a_workspace():
     """A cuBLASLt plan's workspace is the device's: not for an engine that runs two streams at once. The engine built last decided
@@ -349,7 +385,8 @@ def test_cuda_engines_of_one_gpu_keep_their_own_rule_for_plans_with_a_workspace(
     from simpleloop.kernels import cublaslt
 
     kw = dict(**BF16, max_running_requests=4, max_total_tokens=2048)
-    two, one = (strong_engine("nanbeige", CONFIGS["nanbeige"](**SIDE_CFG), **kw, prefill_side_stream=side) for side in (True, False))
+    cfg = CONFIGS["nanbeige"](**SIDE_CFG)
+    two, one = (strong_engine("nanbeige", cfg, **kw, prefill_side_stream=side) for side in (True, False))
     device = two.runner.device.index
     assert device not in cublaslt._OVERLAP
     for engine in (two, one, two):
@@ -468,6 +505,38 @@ def test_a_sampling_value_out_of_range_is_refused(bad):
     for ids in ([1], {1}, frozenset([1]), range(1, 3), {1: "end"}.keys()):
         assert len(engine.generate(input_ids=[5, 6, 7], sampling_params={"max_new_tokens": 3, "temperature": 0.8, "top_p": 1.0,
                                                                          "min_p": 1.0, "stop_token_ids": ids})["output_ids"]) <= 3
+
+
+def as_others_leave(engine, params, seed):
+    """Random prompts that arrive while others decode, one request joining the batch as another leaves it: the finished requests."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    sch, r, rng = engine.scheduler, engine.runner, random.Random(seed)
+    reqs = [Req(rid=str(i), origin_input_ids=ids, num_loops=p.get("num_loops", r.default_loops), kv_policy=r.runtime.kv_policy,
+                sampling_params=SamplingParams.from_dict(p)) for i, (ids, p) in enumerate(zip(random_prompts(len(params), 5, 9, seed=seed), params))]
+    late = list(reqs)
+    while late or sch.has_work():
+        if late and rng.random() < 0.6:
+            sch.add_request(late.pop(0))
+        sch.step()
+    sch.flush()
+    return reqs
+
+
+def sampled_and_greedy(n, depths=(None,)):
+    """Requests sampled at a high temperature and, every other one, greedy at the same (``top_k`` 1)."""
+    return [dict(max_new_tokens=2 + 5 * i % 7, temperature=8.0, ignore_eos=True, top_k=1 if i % 2 else -1,
+                 **({"num_loops": depths[i % len(depths)]} if depths[0] else {})) for i in range(n)]
+
+
+def test_a_request_that_takes_anothers_place_is_sampled_with_its_own_parameters():
+    """A decode step takes the sampling parameters of the step before while its batch is the same requests, not while it has as many."""
+    engine, params = strong_engine("ouro", max_running_requests=3), sampled_and_greedy(40)
+    outs = [q.output_ids for q in as_others_leave(engine, params, seed=1)]
+    want = tokens(engine.generate(input_ids=random_prompts(40, 5, 9, seed=1), sampling_params=[dict(p, temperature=0.0) for p in params]))
+    assert outs[1::2] == want[1::2]
+    assert sum(x != y for x, y in zip(outs[::2], want[::2])) >= 15
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")

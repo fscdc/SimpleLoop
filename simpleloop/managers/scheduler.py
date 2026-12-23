@@ -42,7 +42,12 @@ What the two streams share, and who waits; a launch added to either keeps to it:
   ``_finish_prefill``) before it is given anything that reads, frees or caches them;
 * the prefill graphs' inputs, memory pool and workspaces: a replay waits for the last one on the other stream
   (``CudaGraphRunner.replay_prefill``), a capture on first use for the device;
-* the kernels' scratch (``kernels._SCRATCH``), which has no such rule: the models whose kernels use it do not use the side stream.
+* a tensor made on one stream that a launch on the other reads, to copy it included: ``record_stream``, or the caching allocator
+  hands its storage out again before that launch has run (``TokenToKVPoolAllocator.alloc``: the free list);
+* a GPU's one workspace of the split-K and cuBLASLt GEMMs: no wait. Kernels that need it are refused where two streams run
+  (``cublaslt.streams_overlap``);
+* the kernels' scratch (``kernels._SCRATCH``): no wait either. The models whose kernels use it do not use the
+  side stream.
 
 Loop-split slots (``prefill_split_loops``; where no side stream takes fresh prompts): a slot's
 one fresh prompt, with nothing else waiting, runs as the two halves of its prefill graph, cut at
@@ -863,12 +868,15 @@ class Scheduler:
 
     def _drop_stale_window_locks(self, reqs: list[Req]) -> None:
         """A request whose first query of this step lies a whole window past its cached
-        prefix reads only its own windowed rows: unlock the cached ones."""
-        fams = self.runner.families
+        prefix reads only its own windowed rows: unlock the cached ones. A whole page past it, where a window is
+        shorter: until then the step may end in the page behind the prefix, and ``cache_unfinished_req`` locks the same
+        rows again, which an eviction in between would have freed."""
+        fams, allocs = self.runner.families, self.runner.allocators
         for r in reqs:
             if r.win_locks:
                 for g in range(1, len(fams)):
-                    if r.win_locks[g] is not None and r.kv_committed_len - fams[g].window + 1 >= len(r.prefix_indices):
+                    past = r.kv_committed_len - max(fams[g].window, allocs[g].page_size) + 1
+                    if r.win_locks[g] is not None and past >= len(r.prefix_indices):
                         self.tree_cache.release_window_lock(r, g)
 
     def _remaining(self, req: Req) -> int:
@@ -1049,13 +1057,6 @@ class Scheduler:
             if not self._ensure(needs):
                 self._release_unscheduled(req)
                 break
-            if self._side is not None and len(needs) > 1 and self.runner.allocators[1].page_size > 1:
-                # Pages evicted now are ready for the side stream behind the running step only. Once cached prefixes fill
-                # a windowed family's pool, every prompt took such pages and waited for the step (B200, Dory: first
-                # tokens 5-6% later); as many as this one takes are evicted for the next one, which finds them ready.
-                # (Family 0 keeps the running requests' future tokens free: ``reserved``.)
-                rows = kv_needs(self.runner, [req], [n], sparse=True)
-                self._ensure([needs[0], *(x + y for x, y in zip(needs[1:], rows[1:]))])
             admitted.add(i)
             reqs.append(req)
             chunks.append(n)
@@ -1514,13 +1515,26 @@ class Scheduler:
                     and not reqs[0].mm_items  # (not with images: their encoder would run on the side stream)
                     and self.runner.graph_runner.prefill_graph_ready(chunks[0], reqs[0].num_loops)):
                 return batch
+            rows = kv_needs(self.runner, reqs, chunks, sparse=True)
             self._settle(self._side)
             with torch.cuda.stream(self._side):
                 self._side_prefills.append(self._launch_prefill(reqs, chunks))
             self._side_prefills[-1].left = self.runner.graph_runner.prefill_cost(chunks[0])
             self.num_side_prefills += 1
             launched += 1
+            self._evict_ahead(rows)
         return None
+
+    def _evict_ahead(self, rows: list[int]) -> None:
+        """Behind a prompt launched on the side stream, which took ``rows`` of each KV family: evict as many windowed pages
+        for the next one. Evicted when that one is admitted, they are ready for the side stream behind the running step
+        only: once cached prefixes filled the pool, every prompt waited for the step (B200, Dory: first tokens 4-7% later).
+        At most a thirty-second of the pool, which costs a small pool (4-16 running requests) up to 3% more prompt tokens
+        computed. (Family 0 keeps the running requests' future tokens free: ``_reserved``.)"""
+        allocs = self.runner.allocators
+        if len(allocs) > 1 and allocs[1].page_size > 1:
+            heads = len(self.running) + len(self._ahead()) + 1
+            self._ensure([0, *(a.page_size * heads + min(n, a.size // 32) for a, n in zip(allocs[1:], rows[1:]))])
 
     def _settle(self, stream) -> None:
         """Before ``stream`` is given work on a request row or on token slots: let it wait

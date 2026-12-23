@@ -1065,9 +1065,9 @@ _FUSED_ROUTE = os.environ.get("SIMPLELOOP_FUSED_ROUTE", "1") == "1"
 # the fused launch's top-k rounds as one max over packed keys (``_route_place_kernel``'s PACK); SIMPLELOOP_ROUTE_PACKED=0:
 # argmax and sum per round
 ROUTE_PACKED = os.environ.get("SIMPLELOOP_ROUTE_PACKED", "1") == "1"
-# token counts that reach the fused launch's other configurations (several tokens; token tile 16); the classes of its token
-# and CTA counts are compiled from these at the end of the start-up (``jit_variants.VARYING``)
-_WARM_FUSED_TOKENS = (2, 32)  # (64, tile 16, is in _WARM_TOKENS)
+# a token count that reaches the fused launch's other configuration (several tokens; 64, token tile 16, is in _WARM_TOKENS);
+# the classes of its token and CTA counts are compiled from these at the end of the start-up (``jit_variants.VARYING``)
+_WARM_FUSED_TOKENS = (2,)
 _SYNC: dict = scratch_dict()
 
 
@@ -1084,9 +1084,10 @@ def _route_sync(device, num_experts: int) -> torch.Tensor | None:
     return c
 
 
-def warm_up(w13, w2, top_k: int, gate_cap: float, up_cap: float, approx: bool = False) -> None:
+def warm_up(w13, w2, router_b, top_k: int, gate_cap: float, up_cap: float, approx: bool = False) -> None:
     """Run the MoE once per token tile on synthetic rows: compiles every glue kernel variant
-    at load, so no serving step waits for a compile when a new batch shape shows up."""
+    at load, so no serving step waits for a compile when a new batch shape shows up. ``router_b``: the
+    layer's routing bias (or None), which the routing kernels are compiled with or without."""
     e, _, hid_in = w13.shape
     dev = w13.bmm_data.device
     g = torch.Generator(device=dev).manual_seed(0)
@@ -1095,10 +1096,10 @@ def warm_up(w13, w2, top_k: int, gate_cap: float, up_cap: float, approx: bool = 
         if token_tile(t * top_k, e) != tile:
             continue
         x = torch.randn(t, hid_in, device=dev, generator=g).to(torch.bfloat16)
-        trtllm_moe(x, router, None, top_k, 1.0, w13, w2, gate_cap, up_cap, approx=approx)
+        trtllm_moe(x, router, router_b, top_k, 1.0, w13, w2, gate_cap, up_cap, approx=approx)
     for t in _WARM_FUSED_TOKENS:
         x = torch.randn(t, hid_in, device=dev, generator=g).to(torch.bfloat16)
-        trtllm_moe(x, router, None, top_k, 1.0, w13, w2, gate_cap, up_cap, approx=approx)
+        trtllm_moe(x, router, router_b, top_k, 1.0, w13, w2, gate_cap, up_cap, approx=approx)
     torch.cuda.synchronize(dev)
 
 

@@ -215,8 +215,8 @@ def test_align_warm_up_runs_each_path_and_block_size(monkeypatch):
 
 @pytest.mark.parametrize("num_experts,top_k", [(128, 8), (256, 8), (64, 4)])
 def test_the_routing_of_few_tokens_is_compiled_for_every_count(num_experts, top_k):
-    """``_route_place_kernel`` (up to 64 tokens in one launch): the start-up launches it once per token tile, for one token and for
-    several, and the classes of its two counts are compiled from there. (Counts from 17 to 63, a prompt's rest behind a
+    """``_route_place_kernel`` (up to 64 tokens in one launch): the start-up launches it once per token tile, for one token
+    and for several, and the classes of its two counts are compiled from there. (Counts from 17 to 63, a prompt's rest behind a
     prefix-cache hit, were compiled while serving: a step of 4.4 s on B200.)"""
     M = pytest.importorskip("simpleloop.kernels.trtllm_moe")
     listed = JV.VARYING["simpleloop.kernels.trtllm_moe:_route_place_kernel"]
