@@ -304,6 +304,45 @@ def test_cuda_pages_freed_behind_a_running_step_are_not_handed_to_another_stream
 
 
 @cuda
+def test_cuda_a_side_stream_prompt_does_not_wait_for_pages_evicted_behind_the_running_step():
+    """Once cached prefixes fill the pool of a windowed family, a prompt's pages are evicted for it: at the prompt before, so that
+    the step that may still read them has ended by the time it comes."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    from test_layer_split import KERNEL_SHAPES, _cfg
+
+    engine = strong_engine("dory", _cfg("dory", **KERNEL_SHAPES["dory"]), **BF16, attention_backend="flashinfer", page_size=16,
+                           prefill_side_stream=True, max_running_requests=4, max_total_tokens=2048)
+    sch, r = engine.scheduler, engine.runner
+    pool, took, evicted = r.allocators[1], [], []
+    alloc, evict = pool.alloc_pages, sch.tree_cache.evict_window
+    sch.tree_cache.evict_window = lambda g, n: (evicted.append(n), evict(g, n))
+
+    def recorded(n):
+        if n and torch.cuda.current_stream() == sch._side:
+            took.append(n > len(pool.free_list) + sum(len(p) for _, event, p in pool.behind if event.query()))
+        return alloc(n)
+
+    alloc(len(pool.free_list) - 16)  # (a small pool: four pages a prompt)
+    pool.alloc_pages = recorded
+    prompts = random_prompts(41, 60, 60, seed=31)
+    reqs = [Req(rid=str(i), origin_input_ids=p, num_loops=r.default_loops, kv_policy=r.runtime.kv_policy,
+                sampling_params=SamplingParams.from_dict(greedy(4 if i else 430))) for i, p in enumerate(prompts)]
+    sch.add_request(reqs[0])
+    for q in reqs[1:]:
+        for _ in range(8):
+            sch.step()
+        torch.cuda._sleep(20_000_000)  # (the step that runs when the prompt comes takes some 10 ms)
+        sch.add_request(q)
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert len(took) == 40 and len(evicted) >= 10, (len(took), evicted, pool.size)
+    assert sum(took[-15:]) <= 2, took
+
+
+@cuda
 def test_cuda_engines_of_one_gpu_keep_their_own_rule_for_plans_with_a_workspace():
     """A cuBLASLt plan's workspace is the device's: not for an engine that runs two streams at once. The engine built last decided
     for both; now the one that has the device does."""

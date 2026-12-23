@@ -1065,7 +1065,8 @@ _FUSED_ROUTE = os.environ.get("SIMPLELOOP_FUSED_ROUTE", "1") == "1"
 # the fused launch's top-k rounds as one max over packed keys (``_route_place_kernel``'s PACK); SIMPLELOOP_ROUTE_PACKED=0:
 # argmax and sum per round
 ROUTE_PACKED = os.environ.get("SIMPLELOOP_ROUTE_PACKED", "1") == "1"
-# token counts that reach the fused launch's other variants (several tokens; token tile 16)
+# token counts that reach the fused launch's other configurations (several tokens; token tile 16); the classes of its token
+# and CTA counts are compiled from these at the end of the start-up (``jit_variants.VARYING``)
 _WARM_FUSED_TOKENS = (2, 32)  # (64, tile 16, is in _WARM_TOKENS)
 _SYNC: dict = scratch_dict()
 

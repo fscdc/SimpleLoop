@@ -211,3 +211,18 @@ def test_align_warm_up_runs_each_path_and_block_size(monkeypatch):
     assert {bm for bm, _ in calls} == {8, 16, 32, 64, 128}
     assert {p for _, p in calls} == {"small", "atomic", "parallel"}
     assert int(K._ALIGN_COUNTERS[(dev, 128)].abs().sum()) == 0  # reset, as after any call
+
+
+@pytest.mark.parametrize("num_experts,top_k", [(128, 8), (256, 8), (64, 4)])
+def test_the_routing_of_few_tokens_is_compiled_for_every_count(num_experts, top_k):
+    """``_route_place_kernel`` (up to 64 tokens in one launch): the start-up launches it once per token tile, for one token and for
+    several, and the classes of its two counts are compiled from there. (Counts from 17 to 63, a prompt's rest behind a
+    prefix-cache hit, were compiled while serving: a step of 4.4 s on B200.)"""
+    M = pytest.importorskip("simpleloop.kernels.trtllm_moe")
+    listed = JV.VARYING["simpleloop.kernels.trtllm_moe:_route_place_kernel"]
+    warm = {t for t in (*M._WARM_FUSED_TOKENS, *M._WARM_TOKENS.values()) if t <= M.FUSED_ROUTE_MAX_TOKENS}
+    launched = {(M.token_tile(t * top_k, num_experts), t > 1) for t in warm}
+    for t in range(1, M.FUSED_ROUTE_MAX_TOKENS + 1):
+        tile = M.token_tile(t * top_k, num_experts)
+        assert (tile, t > 1) in launched, t
+        assert t in warm or (JV._cls(t) in listed["T"] and JV._cls(M.max_ctas(t * top_k, tile, num_experts)) in listed["ctas"]), t

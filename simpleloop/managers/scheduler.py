@@ -1049,6 +1049,13 @@ class Scheduler:
             if not self._ensure(needs):
                 self._release_unscheduled(req)
                 break
+            if self._side is not None and len(needs) > 1 and self.runner.allocators[1].page_size > 1:
+                # Pages evicted now are ready for the side stream behind the running step only. Once cached prefixes fill
+                # a windowed family's pool, every prompt took such pages and waited for the step (B200, Dory: first
+                # tokens 5-6% later); as many as this one takes are evicted for the next one, which finds them ready.
+                # (Family 0 keeps the running requests' future tokens free: ``reserved``.)
+                rows = kv_needs(self.runner, [req], [n], sparse=True)
+                self._ensure([needs[0], *(x + y for x, y in zip(needs[1:], rows[1:]))])
             admitted.add(i)
             reqs.append(req)
             chunks.append(n)

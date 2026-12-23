@@ -147,6 +147,11 @@ B200, empty Triton cache, each run on its own (one node, base / ours alternating
 The start-up pays 9.3–9.7 s for the 50 variants (8 threads) and 6.0 s for the pointer kernel's 4 on an empty cache;
 with a warm cache the 50 load in 0.1 s. (The rest of the to-ready difference above is the weight read's spread.)
 
+The MoE's routing of up to 64 tokens (`_route_place_kernel`: `T`, `ctas`) joined the list later. TML-d24-varloop, empty cache, two
+prompts of different depths behind a cached opening, 2 to 64 new tokens in one eager forward: it had compiled 4 variants while serving,
+steps of 5.0 and 6.2 s; now none. The list is then 117 variants, 35 s at start-up instead of 22 s for 81, once per cache (0.4 s
+from a warm one). What is still compiled at first use there is the small-M GEMM of a new row count (`_gemm_split3_kernel`), 0.5–1.2 s each.
+
 On H200 Inkling's experts run `quantized_moe` (Hopper's 4-bit and byte-code GEMMs) instead of TRT-LLM-gen's, and their
 routing and activation kernels add their own variants: `moe_align`'s kernels (`_align_count_kernel`,
 `_align_offsets_kernel`, `_align_place_kernel`: the routed rows `tk`, the blocks `nblk`), the activation rows

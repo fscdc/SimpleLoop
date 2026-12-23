@@ -47,7 +47,9 @@ VARYING: dict[str, dict[str, str]] = {
     "simpleloop.kernels.rel_bias_attention_triton:_merge_far_kernel": {"T": "dn", "s_lfh": "dn"},
     # attention residuals over token tiles
     "simpleloop.kernels.inkling_triton:_attn_res_tile_kernel": {"T": "dn"},
-    # the TRT-LLM-gen MoE's glue: CTAs of the expert GEMMs (from the routed rows per expert), tokens
+    # the TRT-LLM-gen MoE's glue: CTAs of the expert GEMMs (from the routed rows per expert), tokens (the routing and
+    # placement of up to 64 tokens: a prompt's rest behind a prefix-cache hit)
+    "simpleloop.kernels.trtllm_moe:_route_place_kernel": {"T": "dn", "ctas": "dn"},
     "simpleloop.kernels.trtllm_moe:_bmm_offsets_kernel": {"ctas": "1dn"},
     "simpleloop.kernels.trtllm_moe:_swiglu_quant_kernel": {"ctas": "1dn"},
     "simpleloop.kernels.trtllm_moe:_swiglu_nvfp4_rows_kernel": {"ctas": "1dn"},
