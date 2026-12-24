@@ -1029,6 +1029,48 @@ def test_trtllm_long_context_decode_graphs(monkeypatch):
     assert err <= noise + 0.01 and agree >= 0.85, (err, noise, agree)
 
 
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
+def test_a_recovery_leaves_another_engines_device_alone():
+    """Two engines of one process on two GPUs, each served by a thread: the recovery of one waits for its own GPU only,
+    so the kernels' scratch of the other's (which a launch in flight there may have counted in) stays as it is."""
+    from conftest import interrupts
+    from simpleloop import kernels
+
+    engine = strong_engine("ouro", _cfg("ouro"), **{**BF16, "device": "cuda:1"}, max_running_requests=4)
+    prompts, sp = random_prompts(4, 6, 20, seed=3), {"max_new_tokens": 6, "temperature": 0.0, "return_logprob": True}
+
+    def outs():
+        return [(o["output_ids"], o["meta_info"]["output_token_logprobs"]) for o in engine.generate(input_ids=prompts, sampling_params=sp)]
+
+    want = outs()
+    counted = {d: torch.full((4,), 3, dtype=torch.int32, device=d) for d in ("cuda:0", "cuda:1")}
+    kernels._SCRATCH.append(counted)
+    try:
+        with interrupts(2000) as hit, pytest.raises(KeyboardInterrupt):
+            engine.generate(input_ids=prompts, sampling_params=sp)
+        assert hit and counted["cuda:0"].tolist() == [3] * 4 and counted["cuda:1"].tolist() == [0] * 4
+        assert [o[0] for o in outs()] == [o[0] for o in want]
+    finally:
+        kernels._SCRATCH.remove(counted)
+
+
+def test_prompts_behind_a_cached_prefix_time_no_gemm_while_serving(monkeypatch):
+    """A prompt behind a prefix-cache hit runs eagerly with as many rows in its layers as it has new tokens, each count a
+    GEMM shape of its own: they run cuBLAS (timed beside a full KV pool, they stalled every request and ended in an
+    out-of-memory error)."""
+    from simpleloop.kernels import gemm
+
+    monkeypatch.setattr(gemm, "_CHOICE", {})
+    eng = strong_engine("dory", _cfg("dory"), **BF16, max_running_requests=4, cuda_graph_max_bs=4)
+    prefix, sp = random_prompts(1, 140, 140, seed=41)[0], {"max_new_tokens": 3, "temperature": 0.0}  # (two KV pages of 64)
+    eng.generate(input_ids=prefix + [7], sampling_params=sp)
+    before, cached = gemm.STATS["timed"] + gemm.STATS["cached"], 0
+    for n in range(1, 30, 3):
+        out = eng.generate(input_ids=prefix + random_prompts(1, n, n, seed=n)[0], sampling_params=sp)
+        cached += out["meta_info"]["cached_tokens"] > 0
+    assert cached >= 5 and gemm.STATS["timed"] + gemm.STATS["cached"] == before
+
+
 def test_shared_prefix_decode_stays_in_the_graphs():
     """Requests behind one cached prefix each have an index entry per position of it, so a decode batch's entries can
     outnumber the KV pool's tokens: FlashInfer's decode graphs still take it (round 8's merge bounded their index
@@ -1345,7 +1387,7 @@ def test_depth_graphs_captured_at_startup_without_warmup_runs(arch, backend, mon
     default depth and of max_loops), without warm-up runs where a decode graph of their batch size exists (one with
     FlashInfer's per-loop wrappers): the same outputs, bit for bit, as graphs captured on first use after two warm-up
     runs."""
-    from simpleloop.model_executor.depth_graph import DepthGraphs
+    from simpleloop.model_executor.cuda_graph_runner import CudaGraphRunner
 
     prompts = random_prompts(6, 6, 20, seed=34)
     sp = [{"max_new_tokens": 8, "temperature": 0.0, "return_logprob": True, "num_loops": d} for d in (3, 1, 2, 3, 2, 1)]
@@ -1355,8 +1397,7 @@ def test_depth_graphs_captured_at_startup_without_warmup_runs(arch, backend, mon
     assert {(bs, d) for bs in gr.batch_sizes for d in (2, 3)} == set(gr.depth.graphs)
     first = eng.generate(input_ids=prompts, sampling_params=sp)
     gr.depth.graphs.clear()
-    capture = DepthGraphs.capture
-    monkeypatch.setattr(DepthGraphs, "capture", lambda self, bs, depth, warmups=None: capture(self, bs, depth, 2))
+    monkeypatch.setattr(CudaGraphRunner, "warmups_for", staticmethod(lambda depth, captured: 2))
     again = eng.generate(input_ids=prompts, sampling_params=sp)
     assert gr.depth.graphs and gr.depth.replays > 0
     for a, b in zip(first, again):
@@ -1389,8 +1430,8 @@ def test_graphs_of_another_depth_without_warmup_runs(arch, backend, monkeypatch)
     eng = strong_engine(arch, _cfg(arch), attention_backend=backend, max_loops=3, disable_radix_cache=True, **BF16)
     gr, depth = eng.runner.graph_runner, 3 if eng.runner.default_loops != 3 else 1
     sp = [{"max_new_tokens": 8, "temperature": 0.0, "return_logprob": True, "num_loops": depth} for _ in prompts]
-    capture_one, capture_prefill = CudaGraphRunner._capture_one, CudaGraphRunner._capture_prefill
-    calls = []
+    capture_one, rule = CudaGraphRunner._capture_one, CudaGraphRunner.warmups_for
+    calls, warmups = [], []
     runs = []
     for old_way in (False, True):
         for key in [k for k in gr.graphs if k[1] == depth]:
@@ -1401,16 +1442,17 @@ def test_graphs_of_another_depth_without_warmup_runs(arch, backend, monkeypatch)
             for key in [k for k in gr.depth.graphs if k[1] == depth]:
                 del gr.depth.graphs[key]
         if old_way:
-            monkeypatch.setattr(CudaGraphRunner, "_capture_one",
-                                lambda self, bs, d, long=False, warmups=2, into=None: capture_one(self, bs, d, long, 2))
-            monkeypatch.setattr(CudaGraphRunner, "_capture_prefill", lambda self, n, d, warmups=2: capture_prefill(self, n, d, 2))
+            monkeypatch.setattr(CudaGraphRunner, "warmups_for", staticmethod(lambda depth, captured: 2))
+            monkeypatch.setattr(CudaGraphRunner, "_capture_one", lambda self, *a, into=None: capture_one(self, *a))
         else:
-            monkeypatch.setattr(CudaGraphRunner, "_capture_one", lambda self, *a, **kw: calls.append(kw) or capture_one(self, *a, **kw))
+            monkeypatch.setattr(CudaGraphRunner, "warmups_for",
+                                staticmethod(lambda depth, captured: warmups.append(rule(depth, captured)) or warmups[-1]))
+            monkeypatch.setattr(CudaGraphRunner, "_capture_one", lambda self, *a, into=None: calls.append(into) or capture_one(self, *a, into=into))
         # (one prompt alone replays a prefill graph; the batch, a decode graph of 8 rows)
         alone = [eng.generate(input_ids=[p], sampling_params=[q])[0] for p, q in zip(prompts[:2], sp)]
         runs.append(alone + eng.generate(input_ids=prompts, sampling_params=sp))
         assert any(k[1] == depth for k in gr.graphs) and any(k[1] == depth for k in gr.prefill_graphs)
-    assert calls and all(kw["warmups"] == 0 and kw["into"] is not None for kw in calls)
+    assert calls and all(into is not None for into in calls) and warmups and not any(warmups)
     for a, b in zip(*runs):
         assert a["output_ids"] == b["output_ids"]
         assert a["meta_info"]["output_token_logprobs"] == b["meta_info"]["output_token_logprobs"]
@@ -2377,10 +2419,13 @@ def test_cublaslt_plans_with_a_workspace_are_refused_where_streams_overlap():
         cublaslt._OVERLAP.discard(0)
 
 
-def test_side_stream_slots_keep_their_storage_until_read():
+@pytest.mark.parametrize("taken", [0, 1], ids=["view", "copy"])
+def test_side_stream_slots_keep_their_storage_until_read(taken):
     """Slots handed to a side-stream forward are a view of the free list's storage. A release replaces the free list
     (torch.cat on the main stream); once the view is dropped, the caching allocator must not hand that storage to the
-    main stream while the side stream may still read the slots (``TokenToKVPoolAllocator.alloc``: record_stream)."""
+    main stream while the side stream may still read the slots (``TokenToKVPoolAllocator.alloc``: record_stream). Nor while it
+    may still copy them (at an odd offset into the list the slots are a copy, made on the side stream): the prompt got rows that
+    were still free, or another request's."""
     from simpleloop.mem_cache.memory_pool import TokenToKVPoolAllocator
 
     a = TokenToKVPoolAllocator(4096, torch.device("cuda"))
@@ -2388,21 +2433,28 @@ def test_side_stream_slots_keep_their_storage_until_read():
     side = torch.cuda.Stream()
     a.free(a.alloc(8))  # (the ops below launched once: a first launch loads its kernel, which takes time)
     torch.empty(4096, dtype=torch.int64, device="cuda").sum()
+    a.alloc(taken)
+    want = a.free_slots[:64].tolist()
+    a.free_slots[:64].clone()
     torch.cuda.synchronize()
     storage = a.free_slots.untyped_storage().data_ptr()
     with torch.cuda.stream(side):
         torch.cuda._sleep(2_000_000_000)  # the side stream is busy (about a second) ...
         loc = a.alloc(64)  # ... and reads the slots after that
-        assert loc.data_ptr() == storage  # (a view of the free list, not a copy)
+        assert (loc.data_ptr() == storage) == (taken == 0)  # (a view of the free list, or a copy)
         loc.sum()
+        read = loc.clone()
     a.free(torch.arange(5000, 5010, device="cuda"))  # a release: a new free list
     assert a.free_slots.untyped_storage().data_ptr() != storage
     del loc
     fresh = [torch.empty(4096, dtype=torch.int64, device="cuda") for _ in range(4)]  # the old list's size
     reused = any(t.data_ptr() == storage for t in fresh)
+    for t in fresh:
+        t.zero_()
     assert not side.query(), "the side stream finished before the check: it proved nothing"
     assert not reused
     torch.cuda.synchronize()
+    assert read.tolist() == want
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs two GPUs")
@@ -2486,3 +2538,47 @@ def test_a_longer_engine_keeps_the_rope_tables_of_the_graphs_before_it(monkeypat
     del junk
     assert [o["output_ids"] for o in again] == [o["output_ids"] for o in first]
     assert [o["meta_info"]["output_token_logprobs"] for o in again] == [o["meta_info"]["output_token_logprobs"] for o in first]
+
+
+_THREAD_CAPTURE = r"""
+import threading
+import torch
+from simpleloop.model_executor.cuda_graph_runner import CudaGraphRunner
+
+a = torch.randn(64, 64, device="cuda")
+ref = a @ a  # (cuBLAS on the main thread only)
+out, err = {}, []
+
+
+def capture():
+    try:
+        graph, stream = torch.cuda.CUDAGraph(), torch.cuda.Stream()
+        with CudaGraphRunner._capturing(graph, None, stream):
+            out["c"] = a @ a
+        graph.replay()
+        torch.cuda.synchronize()
+    except BaseException as e:  # noqa: BLE001
+        err.append(repr(e))
+
+
+t = threading.Thread(target=capture)
+t.start()
+t.join()
+assert not err, err
+assert torch.equal(out["c"], ref)
+print("ok")
+"""
+
+
+def test_a_thread_that_never_ran_cublas_captures_a_graph():
+    """cuBLAS handles are per thread, and creating one fails while a stream captures: a graph captured without warm-up
+    on a thread that has not run cuBLAS (an ``EngineLoop`` given an ``Engine`` built on another thread, at its first
+    prefill graph captured on first use) failed with CUBLAS_STATUS_NOT_INITIALIZED. ``CudaGraphRunner._capturing``
+    makes the thread's handle first. In a fresh process (a thread that ends hands its handles to later ones)."""
+    import os
+    import subprocess
+    import sys
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    res = subprocess.run([sys.executable, "-c", _THREAD_CAPTURE], capture_output=True, text=True, timeout=300, cwd=root)
+    assert res.returncode == 0 and res.stdout.strip().endswith("ok"), res.stderr[-3000:]

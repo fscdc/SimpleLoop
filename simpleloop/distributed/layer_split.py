@@ -47,6 +47,7 @@ from torch import nn
 
 from simpleloop.layers.basic import RMSNorm
 from simpleloop.model_executor.forward_batch import ForwardBatch
+from simpleloop.utils.device import CAPTURE_MODE, make_blas_handles
 
 logger = logging.getLogger(__name__)
 
@@ -386,7 +387,8 @@ _TRTLLM_LIBS: dict[int, object] = {}  # CUDA device index -> FlashInfer's TRT-LL
 def trtllm_per_device(devices: list[torch.device]) -> None:
     """FlashInfer's TRT-LLM-gen attention library keeps the kernels it has loaded in one
     table for the process, and a loaded kernel belongs to the device it was loaded on: on a
-    second device its launches fail (``CUDA_ERROR_INVALID_HANDLE``). Every device after
+    second device its launches fail (``CUDA_ERROR_INVALID_HANDLE``), or give garbage without an
+    error (kernels loaded on cuda:1 first, launched on cuda:0). Every device after
     device 0 therefore gets a copy of the library under a name of its own (built once by
     FlashInfer's JIT from the same sources, with its tables private to the copy), and
     FlashInfer's lookups of the library are routed by the current CUDA device."""
@@ -447,6 +449,7 @@ class SegmentedGraph:
         if pool is not None:
             self._pools = list(pool)
         self._streams = [stream or split.streams[0], *split.streams[1:]]
+        make_blas_handles(split.devices)
         for dev in split.devices:
             if dev.type == "cuda":
                 torch.cuda.synchronize(dev)
@@ -466,9 +469,9 @@ class SegmentedGraph:
         ctx = torch.cuda.stream(self._streams[d])
         ctx.__enter__()
         if self._pools[d] is None:
-            graph.capture_begin()
+            graph.capture_begin(capture_error_mode=CAPTURE_MODE)
         else:
-            graph.capture_begin(pool=self._pools[d])
+            graph.capture_begin(pool=self._pools[d], capture_error_mode=CAPTURE_MODE)
         self._open = (d, graph, ctx)
 
     def end_segment(self) -> None:

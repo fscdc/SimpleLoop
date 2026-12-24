@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import linecache
 import os
+import sys
 import tempfile
 
 # Tests keep their own kernel cache and measured settings (tuning/cache.py): a fresh directory per
@@ -12,6 +15,7 @@ os.environ.setdefault("SIMPLELOOP_CACHE_DIR", tempfile.mkdtemp(prefix="simpleloo
 import pytest
 import torch
 
+import simpleloop
 from simpleloop import Engine, ServerArgs
 from simpleloop.managers.io_struct import SamplingParams
 from simpleloop.managers.schedule_batch import Req, build_forward_batch, release_req_kv
@@ -209,3 +213,42 @@ def random_prompts(n: int, lo: int, hi: int, seed: int = 0) -> list[list[int]]:
 @pytest.fixture(params=sorted(CONFIGS))
 def arch(request):
     return request.param
+
+
+@contextlib.contextmanager
+def interrupts(line: int, cleanup: int | None = None, within: str | None = None, cleanup_within: str | None = None):
+    """Within the block, a KeyboardInterrupt at the ``line``-th line of the package that runs on this thread, and with
+    ``cleanup`` another at the ``cleanup``-th line of the ``Scheduler.abort`` that follows: a Ctrl-C at any point of a
+    step, and one in the cleanup of the first. ``within`` / ``cleanup_within``: count the lines of the functions of this
+    name only. Not at a ``with`` line: Python reports it once more on the way out, before ``__exit__``, where no signal
+    is handled (a lock would stay held). Yields the list of the places interrupted."""
+    from simpleloop.managers.scheduler import Scheduler
+
+    root = os.path.dirname(simpleloop.__file__)
+    left, hit = [line] + ([] if cleanup is None else [cleanup]), []
+
+    def trace(frame, event, arg):
+        if not left or not frame.f_code.co_filename.startswith(root):
+            return None
+        if (event == "line" and (cleanup_within if hit else within) in (None, frame.f_code.co_name)
+                and not linecache.getline(frame.f_code.co_filename, frame.f_lineno).lstrip().startswith("with ")):
+            left[0] -= 1
+            if left[0] <= 0:
+                left.pop(0)
+                hit.append(f"{os.path.relpath(frame.f_code.co_filename, root)}:{frame.f_lineno}")
+                raise KeyboardInterrupt
+        return trace
+
+    def abort(self, reqs):
+        if hit and left:  # (Python drops a trace function that raised)
+            sys.settrace(trace)
+        return release(self, reqs)
+
+    before, release = sys.gettrace(), Scheduler.abort
+    Scheduler.abort = abort
+    sys.settrace(trace)
+    try:
+        yield hit
+    finally:
+        sys.settrace(before)
+        Scheduler.abort = release

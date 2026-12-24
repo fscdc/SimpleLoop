@@ -25,6 +25,7 @@ import dataclasses
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass
@@ -52,8 +53,11 @@ except ImportError:  # pragma: no cover - old tokenizers
 _INVALID_PREFIX = "Invalid prefix encountered"
 
 MAX_BODY_BYTES = 64 << 20
-# threads that decode request images off the event loop (Pillow releases the interpreter lock while it decodes)
-IMAGE_DECODE_THREADS = 4
+# threads for the slow parts of a request, off the event loop: decoding its images, tokenizing a long prompt (Pillow and
+# the tokenizers release the interpreter lock while they work)
+REQUEST_THREADS = 4
+# A body up to this long is parsed, its prompts tokenized, on the event loop (6 ms at most).
+LOOP_PARSE_BYTES = 16 << 10
 _SSE_HEADERS = [(b"content-type", b"text/event-stream; charset=utf-8"), (b"cache-control", b"no-cache"),
                 (b"x-accel-buffering", b"no")]
 _DONE = b"data: [DONE]\n\n"
@@ -185,11 +189,15 @@ class _Detok:
         return self._step(self._backend, i)
 
 
+# a surrogate in a JSON body, escaped or as (invalid) UTF-8, which ``json.loads`` takes
+_SURROGATE = re.compile(rb"\\u[dD][89a-fA-F]|\xed[\xa0-\xbf]")
+
+
 class _Stream:
     """One engine request (one choice of an HTTP request) on the front."""
 
     __slots__ = ("call", "index", "rid", "budget", "detok", "held", "n_prompt", "n_out", "finish", "owed", "meta",
-                 "matched", "engine_done", "text", "ids", "lps", "pieces", "pos", "head", "usage_head")
+                 "matched", "engine_done", "text", "ids", "lps", "pieces", "pos", "head", "usage_head", "unsent")
 
     def __init__(self, call: "_Call", index: int, rid: str, n_prompt: int, budget: int | None = None):
         self.call, self.index, self.rid, self.n_prompt, self.budget = call, index, rid, n_prompt, budget
@@ -208,6 +216,7 @@ class _Stream:
         self.lps: list[float] = []
         self.pieces: list[str] = []  # each output token's text (logprobs: ``_Detok.push_each``)
         self.pos = 0  # characters of those pieces so far: the next token's text_offset
+        self.unsent: list[int] = []  # tokens in no event yet (a stream of ``/generate``: ``_Call.frame``)
         self.head = b""
         self.usage_head = b',"usage":{"prompt_tokens":' + str(n_prompt).encode() + b',"completion_tokens":'
 
@@ -236,6 +245,10 @@ class _Stream:
         return (buf[:len(buf) - hold] if hold else buf), None
 
 
+def _closing() -> ApiError:
+    return ApiError(503, "the server is shutting down", "server_error")
+
+
 class _Call:
     """One HTTP request: its streams, and its response in the making."""
 
@@ -246,7 +259,12 @@ class _Call:
         self.streams: list[_Stream] = []
         self.left = 0  # streams not finished for the client yet
         self.out: list[bytes] = []  # framed events not written yet (stream)
+        # ``/generate`` streams with output in no event yet -> the reason of their end, once they have one. Each of their
+        # events holds the whole text so far, so one is framed when it can be written (``frame``), for all the steps
+        # since the last: framed per step, a client that reads slowly had the square of its output kept for it.
+        self.news: dict[_Stream, str | None] = {}
         self.waiter: asyncio.Future | None = None
+        self.started = False  # the response's status and headers are sent (stream)
         self.done = False
         self.cancelled = False
         self.error: ApiError | None = None
@@ -297,7 +315,7 @@ class _Call:
                 # a stop string ended it: the engine's end of the request brings its counts and loop record
                 st.owed = False
                 if p.stream:
-                    self.out.append(self._event(st, "", [], None, st.finish))
+                    self._add_event(st, "", [], None, st.finish)
                 self._close()
                 if p.stream or self.done:
                     self._wake()
@@ -355,11 +373,26 @@ class _Call:
             st.finish = reason
             st.owed = not closing
         if p.stream:
-            self.out.append(self._event(st, text, ids, lps, reason if closing else None, pieces, offset))
+            self._add_event(st, text, ids, lps, reason if closing else None, pieces, offset)
         if closing:
             self._close()
         if p.stream or self.done:
             self._wake()
+
+    def _add_event(self, st: _Stream, text: str, ids: list[int], lps: list | None, reason: str | None,
+                   pieces: list[str] | None = None, offset: int = 0) -> None:
+        if self.p.kind == "generate":
+            st.unsent.extend(ids)
+            self.news[st] = reason
+        else:
+            self.out.append(self._event(st, text, ids, lps, reason, pieces, offset))
+
+    def frame(self) -> None:
+        """The events of what the ``/generate`` streams have since their last ones."""
+        for st, reason in self.news.items():
+            self.out.append(self._event(st, "", st.unsent, None, reason))
+            st.unsent = []
+        self.news.clear()
 
     def _close(self) -> None:
         """One stream has ended for the client."""
@@ -533,7 +566,7 @@ class Server:
         self.started = time.time()
         self.http = dict(requests=0, refused_429=0, errors_4xx=0, errors_5xx=0, disconnects=0,
                          front_longest_lag_seconds=0.0, front_steps=0, front_handover_seconds=0.0)
-        self._image_pool = None  # threads that decode images (made on first use)
+        self._pool = None  # the REQUEST_THREADS (made on first use)
         self.chat_template = None
         if self.args.chat_template:
             with open(self.args.chat_template) as f:
@@ -560,12 +593,12 @@ class Server:
 
     async def shutdown(self) -> None:
         self.closing = True
-        if self._image_pool is not None:
-            self._image_pool.shutdown(wait=False)
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=True)
         if self._watchdog is not None:
             self._watchdog.cancel()
         for st in list(self.streams.values()):
-            st.call.fail(ApiError(503, "the server is shutting down", "server_error"))
+            st.call.fail(_closing())
         await asyncio.get_running_loop().run_in_executor(None, self.engine.shutdown)
 
     async def _watch_engine(self) -> None:
@@ -661,7 +694,9 @@ class Server:
         if not template:
             raise ApiError(400, "this checkpoint's tokenizer has no chat template: start the server with "
                            "--chat-template FILE, or use /v1/completions", code="no_chat_template")
-        reserved = {"tokenize", "return_dict", "return_tensors", "chat_template", "add_generation_prompt", "conversation"}
+        # (the arguments of ``apply_chat_template`` that are not the template's: ``truncation`` would cut the prompt)
+        reserved = {"tokenize", "return_dict", "return_tensors", "chat_template", "add_generation_prompt", "conversation",
+                    "padding", "truncation", "max_length", "tokenizer_kwargs", "return_assistant_tokens_mask"}
         if set(kwargs) & reserved:
             raise bad(f"'chat_template_kwargs' must not set {sorted(set(kwargs) & reserved)[0]!r}", "chat_template_kwargs")
         try:
@@ -730,7 +765,8 @@ class Server:
         await send({"type": "http.response.body", "body": body})
 
     @staticmethod
-    async def _read_json(receive) -> dict:
+    async def _read_json(receive) -> tuple[dict, int]:
+        """(a request's body, its bytes)"""
         chunks, size = [], 0
         while True:
             msg = await receive()
@@ -742,55 +778,71 @@ class Server:
                 raise ApiError(413, f"the request body is larger than {MAX_BODY_BYTES} bytes")
             if not msg.get("more_body"):
                 break
+        raw = b"".join(chunks)
         try:
-            body = json.loads(b"".join(chunks))
-        except ValueError as e:
+            body = json.loads(raw)
+            if _SURROGATE.search(raw):  # (a pair is one character by now, half of one is no text: nothing can encode it)
+                json.dumps(body, ensure_ascii=False).encode()
+        except UnicodeEncodeError:
+            raise bad("the request body holds half of a surrogate pair, which is no character") from None
+        except (ValueError, RecursionError) as e:
             raise bad(f"the request body is not valid JSON: {e}") from None
         if not isinstance(body, dict):
             raise bad("the request body must be a JSON object")
-        return body
+        return body, size
 
     # ------------------------------------------------------------- generation
     async def _chat(self, scope, receive, send) -> None:
-        body = await self._read_json(receive)
-        p = parse_chat(body, self._ready(), self._render_chat)
+        p = await self._parse(receive, parse_chat, self._render_chat)
         await self._decode_images(p)
         await self._run(p, receive, send)
 
     async def _completions(self, scope, receive, send) -> None:
-        body = await self._read_json(receive)
-        await self._run(parse_completion(body, self._ready(), self._encode), receive, send)
+        await self._run(await self._parse(receive, parse_completion, self._encode), receive, send)
 
     async def _native(self, scope, receive, send) -> None:
-        body = await self._read_json(receive)
-        p = parse_generate(body, self._ready(), self._encode)
+        p = await self._parse(receive, parse_generate, self._encode)
         await self._decode_images(p)
         await self._run(p, receive, send)
 
+    async def _parse(self, receive, parse, encode) -> Parsed:
+        """Read a request and ``parse`` it, which tokenizes its prompts: a long one on a request thread, since every stream
+        of the server stands still while the event loop tokenizes (1 MB of text: 0.5 s)."""
+        body, size = await self._read_json(receive)
+        lim = self._ready()
+        if size <= LOOP_PARSE_BYTES:
+            return parse(body, lim, encode)
+        return (await self._on_threads([(parse, body, lim, encode)]))[0]
+
+    async def _on_threads(self, calls: list[tuple]) -> list:
+        """The results of ``calls`` (function, arguments), made on the request threads."""
+        if self._pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._pool = ThreadPoolExecutor(REQUEST_THREADS, thread_name_prefix="request")
+        loop = asyncio.get_running_loop()
+        try:
+            out = await asyncio.gather(*(loop.run_in_executor(self._pool, *c) for c in calls))
+        except asyncio.CancelledError:  # (uvicorn, once the graceful time is up: see ``_run``)
+            raise _closing() from None
+        self._ready()  # (the engine may have gone meanwhile)
+        return out
+
     async def _decode_images(self, p: Parsed) -> None:
-        """Decode a request's images on the image threads (not the event loop), then expand its
-        prompts' placeholders (``attach_images``)."""
+        """Decode a request's images on the request threads, then expand its prompts' placeholders
+        (``attach_images``)."""
         if not p.images:
             return
-        from concurrent.futures import ThreadPoolExecutor
-
         from simpleloop.multimodal import ImageError, ImageSpec, make_item
 
         lim = self._ready()
         spec = ImageSpec(**lim.image)
         paths = self.args.allowed_local_media_path or False
-        if self._image_pool is None:
-            self._image_pool = ThreadPoolExecutor(IMAGE_DECODE_THREADS, thread_name_prefix="images")
-        loop = asyncio.get_running_loop()
         try:
-            futs = [[loop.run_in_executor(self._image_pool, make_item, src, spec, paths) for src in srcs]
-                    for srcs in p.images]
-            items = []
-            for fs in futs:  # (a loop: an async comprehension inside another one needs Python 3.11)
-                items.append([await f for f in fs])
+            items = iter(await self._on_threads([(make_item, src, spec, paths) for srcs in p.images for src in srcs]))
         except ImageError as e:
             raise bad(str(e), p.image_param) from None
-        attach_images(p, items, lim)
+        attach_images(p, [[next(items) for _ in srcs] for srcs in p.images], lim)
 
     async def _run(self, p: Parsed, receive, send) -> None:
         if p.model is not None and p.model != self.model_name:
@@ -809,10 +861,14 @@ class Server:
         self.engine.submit(call.open())
         watcher = asyncio.ensure_future(self._watch(receive, call))
         try:
-            if p.stream:
-                await self._stream(call, send)
-            else:
-                await self._unary(call, send)
+            respond = self._stream if p.stream else self._unary
+            try:
+                await respond(call, send)
+            except asyncio.CancelledError:
+                # (uvicorn cancels the handlers that still run when the graceful time is up, then tells the app to shut
+                # down: the client gets the end ``shutdown`` gives the others)
+                call.fail(_closing())
+                await respond(call, send)
         finally:
             watcher.cancel()
             call.cancel()  # a handler that ends early (an exception, a cancelled task) leaves nothing running
@@ -838,24 +894,27 @@ class Server:
         await self._send_json(send, call.result())
 
     async def _stream(self, call: _Call, send) -> None:
-        await send({"type": "http.response.start", "status": 200, "headers": _SSE_HEADERS})
         out = call.out
-        if call.p.kind == "chat":
-            out.insert(0, call.role_events())
+        if not call.started:  # (else: called again to end the stream, see ``_run``)
+            await send({"type": "http.response.start", "status": 200, "headers": _SSE_HEADERS})
+            call.started = True
+            if call.p.kind == "chat":
+                out.insert(0, call.role_events())
         while True:
-            if not out and not call.done:
+            if not out and not call.news and not call.done:
                 call.waiter = fut = self.loop.create_future()
                 await fut
             if call.cancelled:
                 return
-            data = b"".join(out)
-            out.clear()
+            call.frame()
+            n, data = len(out), b"".join(out)
             final = call.done
             if final:
                 if call.error is not None:
                     data += b"data: " + _dump(call.error.payload()) + b"\n\n"
                 data += _DONE
             await send({"type": "http.response.body", "body": data, "more_body": not final})
+            del out[:n]  # (once sent: a cancelled ``send``, waiting for a slow reader, has written nothing)
             if final:
                 return
 

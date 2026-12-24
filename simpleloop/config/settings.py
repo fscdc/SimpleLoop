@@ -311,9 +311,8 @@ def chunk_rule(device, windowed: bool) -> int:
 def resolve_side_stream(runner, args) -> bool:
     """``prefill_side_stream`` of one engine: off with several devices, else the caller's, else the
     value measured on this machine, else the capability rule. This is also how the graph runner lays
-    out the prefill graphs (their own pool and stream when True), exactly as before the registry:
-    features that keep the scheduler from using the side stream (speculative decoding, state slots,
-    ...) do not change it; the report says so (``ModelRunner._record_after_graphs``). Records the
+    out the prefill graphs (their own pool and stream when True, but for split prefill graphs): features
+    that keep the scheduler from using the side stream (state slots, ...) do not change it; the report says so (``ModelRunner._record_after_graphs``). Records the
     decision on ``runner.settings``."""
     st = runner.settings
     name = "prefill_side_stream"
@@ -374,7 +373,7 @@ def split_loops_blocker(runner, args) -> str | None:
         return "one loop: no boundary to cut at"
     if getattr(getattr(runner, "model", None), "image_spec", None) is not None:
         return "a model that takes images"
-    if getattr(runner, "prefill_side_stream", False):
+    if getattr(runner, "prefill_side_stream", False) and side_stream_blocker(runner, args) is None:
         return "the side stream takes fresh prompts"
     return None
 

@@ -562,6 +562,12 @@ class InklingLayer(nn.Module):
         dtype = pending.dtype if pending is not None else h.dtype
         (t, hid), dev = ref.shape, ref.device
         res_eps = ATTN_RES_EPS
+        # the convs' window slots and offsets, made by launches of their own at the forward's first visit: here, not at
+        # the prologue that reads them before its PDL wait, so that the projections' launches lie between
+        dyn, k_state = a.k_sconv.dynamic, layout.state_slot(self.layer_id, loop_idx, "k")
+        k_taps = a.k_sconv.static_w if dyn else f.k_taps  # [KW, C]
+        fb.token_window(k_taps.shape[0], fb.state_family(k_state))
+        fb.extend_offsets()
 
         def attn_inputs(queries, norm_weight, norm_eps, copies=1, **outs):
             # AttnRes over [blocks..., h] for the attention inputs; a deferred MLP-output conv
@@ -623,7 +629,6 @@ class InklingLayer(nn.Module):
             yq, yk, yv = (linear(x, w) for x, w in zip(xs, f.w_all.split(f.sizes)))
         # ---- q / rel clip, k / v convs, KV write
         kv_slot = layout.slot(self.layer_id, loop_idx)
-        dyn = a.k_sconv.dynamic
         kv_dense = None
         if fb.forward_mode != ForwardMode.DECODE and f.proj_stag is not None:
             from simpleloop.kernels import rel_bias_attention_triton as RB
@@ -637,8 +642,7 @@ class InklingLayer(nn.Module):
                 kv_dense = tuple(torch.empty(t, a.kv_heads, a.head_dim, dtype=kv_dtype, device=dev) for _ in range(2))
         q, rel = K.attn_prologue(
             yq, yk, yv, rel_col=f.rel_col, dyn_col=f.dyn_col, q_scale=a.q_l2_clip.scale, rel_scale=a.rel_l2_clip.scale,
-            k_weight=a.k_sconv.static_w if dyn else f.k_taps, v_weight=a.v_sconv.static_w if dyn else f.v_taps,
-            fb=fb, k_state_slot=layout.state_slot(self.layer_id, loop_idx, "k"),
+            k_weight=k_taps, v_weight=a.v_sconv.static_w if dyn else f.v_taps, fb=fb, k_state_slot=k_state,
             v_state_slot=layout.state_slot(self.layer_id, loop_idx, "v"), kv_slot=kv_slot,
             heads=a.heads, kv_heads=a.kv_heads, head_dim=a.head_dim, d_rel=a.rel_l2_clip.scale.shape[1],
             q_thr=a.q_l2_clip.threshold, rel_thr=a.rel_l2_clip.threshold, k_thr=a.qk_clip, v_eps=a.eps,
@@ -837,6 +841,7 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         self.swiglu_math = runtime.swiglu_math
         tc = self.tc = text_config(config)
         self.loop_start, self.loop_end, _, _ = loop_range(tc)
+        self._fused_msg_queries: torch.Tensor | None = None  # (``_pack_message_queries``)
         self.model = nn.Module()
         self.model.llm = InklingTextModel(tc)
         # (registered after the text model: its parameters come first, so dummy weights are drawn as before)
@@ -879,16 +884,23 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         qs, kvs = llm.middle_cycle_cross_pass_queries, llm.middle_cycle_cross_pass_kv_queries
         return torch.stack([qs[2 * j], kvs[2 * j], kvs[2 * j + 1], qs[2 * j + 1]])
 
+    @torch.no_grad()
+    def _pack_message_queries(self) -> None:
+        """[L, 4, H]: every loop layer's message queries, which ``_fused_messages`` reads together; made at load, or
+        refreshed in place. (Made at its first use, the copy of an engine whose default depth is 1 was a node of its first
+        depth graph, and every other forward of two loops or more read it before that graph had run.)"""
+        q = torch.stack([self._message_queries(k) for k in range(self.loop_end - self.loop_start)])
+        if self._fused_msg_queries is None:
+            self._fused_msg_queries = q
+        else:
+            self._fused_msg_queries.copy_(q)
+
     def _fused_messages(self, prev_blocks, prev_h, layers: slice, eps: float):
         """Messages of the loop layers ``layers`` for the next pass: (m32 [L, 4, T, H] fp32,
         g_in [L, 4, T, 2H] with the normalised messages in the second halves)."""
         from simpleloop.kernels import inkling_triton as K
 
-        cache = getattr(self, "_fused_msg_queries", None)
-        if cache is None:
-            n = self.loop_end - self.loop_start
-            cache = self._fused_msg_queries = torch.stack([self._message_queries(k) for k in range(n)])
-        q = cache[layers]
+        q = self._fused_msg_queries[layers]
         nl = q.shape[0]
         t, hid = prev_h.shape
         m32 = torch.empty(nl, 4, t, hid, dtype=torch.float32, device=prev_h.device)
@@ -1164,7 +1176,8 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
                 ew.atoms = scale_atoms(ew.scale)  # for the sorted prefill GEMMs
                 from simpleloop.kernels import trtllm_moe
 
-                if trtllm_moe.available(dev.index or 0) and trtllm_moe.supports(ew):
+                # (its kernels read a row's activations as pairs of bf16 values: another dtype runs on the Triton ones)
+                if dtype == torch.bfloat16 and trtllm_moe.available(dev.index or 0) and trtllm_moe.supports(ew):
                     trtllm_moe.prepare_experts(ew)
         else:
             dense = dequantize_experts(parts, device, dtype)
@@ -1210,10 +1223,15 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
     def prepare_fused(self) -> None:
         """Pack weights for the fused CUDA path (views, no extra memory, except the split
         router / message weights of ``refresh_derived``); after loading."""
+        weight = self.model.llm.embed.weight
+        if weight.dtype in (torch.float16, torch.float64) and use_triton(weight):
+            raise ValueError(f"dtype={str(weight.dtype).split('.')[-1]!r} is not supported on this model's fused kernels: use "
+                             "'bfloat16' (the checkpoint's), or disable_fused_kernels=True")
         for layer in self.model.llm.layers:
             layer._fused = None
             layer.prepare_fused()
         self._fused_msg_queries = None
+        self._pack_message_queries()
         approx = resolve_swiglu_approx(self.swiglu_math, self.model.llm.embed.weight.device)
         for mod in self.modules():
             if isinstance(mod, InklingMoE):
@@ -1230,7 +1248,7 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
                     tuned[key] = mod.w2.bmm_data is not None and trtllm_moe.tune_all(mod.w13, mod.w2)
                     if tuned[key]:  # compile the glue kernels for every token tile now
                         moe = next(m for m in self.modules() if isinstance(m, InklingMoE) and m.experts is mod)
-                        trtllm_moe.warm_up(mod.w13, mod.w2, moe.top_k, moe.gate_cap, moe.up_cap, approx)
+                        trtllm_moe.warm_up(mod.w13, mod.w2, moe.gate.bias, moe.top_k, moe.gate_cap, moe.up_cap, approx)
                 if not tuned[key]:
                     trtllm_moe.drop(mod.w13)
                     trtllm_moe.drop(mod.w2)
@@ -1240,6 +1258,7 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         updates, e.g. a training step; graphs stay valid)."""
         for layer in self.model.llm.layers:
             layer.refresh_derived()
+        self._pack_message_queries()
 
     @torch.no_grad()
     def init_dummy_weights(self, seed: int = 0) -> None:

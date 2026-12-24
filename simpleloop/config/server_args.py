@@ -206,8 +206,8 @@ class ServerArgs:
     cuda_graph_other_depths: bool | None = None
     # This captures their decode graphs too (and implies cuda_graph_other_depths): nothing is captured while serving
     # requests of other depths, for a longer start-up (CudaGraphRunner). Off: a batch of one other depth replays the
-    # depth graph of its size, or captures a decode graph on first use without warm-up runs. Does nothing where
-    # cuda_graph_other_depths cannot apply (a warning says so).
+    # depth graph of its size, or captures a decode graph on first use (without warm-up runs where a graph of its size and
+    # two loops or more has run its kernels). Does nothing where cuda_graph_other_depths cannot apply (a warning says so).
     cuda_graph_all_depths: bool = False
     # Chunk graphs: a prefill forward of several requests, or of one behind KV already cached, padded to a
     # token and a request bucket and replayed as a CUDA graph (model_executor/chunk_graph.py). None (the

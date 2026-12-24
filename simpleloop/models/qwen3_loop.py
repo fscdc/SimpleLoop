@@ -57,7 +57,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from simpleloop.kernels import use_flashinfer, use_triton
+from simpleloop.kernels import fused_kernels_enabled, has_triton, use_flashinfer, use_triton
 from simpleloop.kernels.gemm import linear
 from simpleloop.layers.attention import LoopAttention
 from simpleloop.layers.basic import LMHead, RMSNorm, SiluAndMul, VocabEmbedding
@@ -601,6 +601,11 @@ class Qwen3LoopForCausalLM(LoopCausalLM):
         return name
 
     # ---------------------------------------------------- sparse-MoE expert tensors (per expert in the checkpoint)
+    @property
+    def supports_cuda_graph(self) -> bool:
+        # (the reference loop over a sparse MoE's experts syncs the host: only the fused kernels are capturable)
+        return not self._experts() or (fused_kernels_enabled() and has_triton())
+
     _EXPERT = re.compile(r"^(.*\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
     _STACKED = re.compile(r"^(.*\.mlp\.experts)\.(w13|w2)$")
 

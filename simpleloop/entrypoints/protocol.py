@@ -121,12 +121,16 @@ def _number(body: dict, key: str, lo: float | None = None, hi: float | None = No
     v = _typed(body, key, (int, float), "a number")
     if v is None:
         return None
+    try:
+        v = float(v)
+    except OverflowError:  # (an integer past the largest float)
+        raise bad(f"'{key}' is too large", key) from None
     if not math.isfinite(v):
         raise bad(f"'{key}' must be a finite number, got {v}", key)
     if (lo is not None and (v < lo or (lo_open and v == lo))) or (hi is not None and v > hi):
         rng = f"{'(' if lo_open else '['}{lo}, {hi if hi is not None else 'inf'}{']' if hi is not None else ')'}"
         raise bad(f"'{key}' must lie in {rng}, got {v}", key)
-    return float(v)
+    return v
 
 
 def _integer(body: dict, key: str, lo: int | None = None, hi: int | None = None):

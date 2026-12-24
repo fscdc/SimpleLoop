@@ -45,7 +45,16 @@ returns a list in input order, the `n` samples of each prompt together (an empty
 Every request of a call is checked before any is queued: a prompt needs at least one token (also after tokenization),
 ids inside the embedding table, room in the context, and a depth the engine runs. A call that raises leaves nothing
 behind: no request of it stays queued for the next call. That holds too when a step raises while the call runs (a
-prompt larger than the whole KV pool): the call's requests leave the scheduler and give their memory back.
+prompt larger than the whole KV pool): the call's requests leave the scheduler and give their memory back. After an
+error or a Ctrl-C in the middle of a step the engine starts afresh: every request in it ends (`"abort"`) and the prefix
+cache is empty; the next call is served as usual.
+
+An engine serves one call at a time: calls from several threads take turns. So do the engines of one process on one GPU:
+a call, or building an engine, waits until no other engine there has requests. Engines on different GPUs, each called from
+a thread of its own, run at the same time; they are built one after another. While one is built, the others' steps can
+take up to a second or two where it times GEMM shapes that the [kernel cache](../design/autotuning.md) does not hold yet
+(PyTorch's switch for that is the process's; the outputs are the same): build the engines before they serve. For requests that arrive while others run,
+use the [HTTP server](../user_guide/http_server.md).
 
 ## Result
 

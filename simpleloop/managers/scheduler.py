@@ -34,6 +34,21 @@ with state slots, serial decoding, and every prompt while more requests decode t
 ``prefill_side_max_running`` (two forwards that are both bound by computation only take
 turns).
 
+What the two streams share, and who waits; a launch added to either keeps to it:
+
+* table rows and token slots given back on the main stream: ``_settle`` before each launch on the side stream; pages: the
+  allocator waits by itself (``PagedTokenToKVPoolAllocator``). Both need ``track_releases``;
+* a prompt's table row, KV and first token, written on the side stream: the main stream waits (``_decode_gate``, or the host for
+  ``_finish_prefill``) before it is given anything that reads, frees or caches them;
+* the prefill graphs' inputs, memory pool and workspaces: a replay waits for the last one on the other stream
+  (``CudaGraphRunner.replay_prefill``), a capture on first use for the device;
+* a tensor made on one stream that a launch on the other reads, to copy it included: ``record_stream``, or the caching allocator
+  hands its storage out again before that launch has run (``TokenToKVPoolAllocator.alloc``: the free list);
+* a GPU's one workspace of the split-K and cuBLASLt GEMMs: no wait. Kernels that need it are refused where two streams run
+  (``cublaslt.streams_overlap``);
+* the kernels' scratch (``kernels._SCRATCH``): no wait either. The models whose kernels use it do not use the
+  side stream.
+
 Loop-split slots (``prefill_split_loops``; where no side stream takes fresh prompts): a slot's
 one fresh prompt, with nothing else waiting, runs as the two halves of its prefill graph, cut at
 a loop boundary (``CudaGraphRunner``, split prefill graphs), and the decode step the running
@@ -83,10 +98,12 @@ retraction and speculative decoding run on the serial path.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import itertools
 import logging
 import time
+import weakref
 from array import array
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -94,9 +111,17 @@ from dataclasses import dataclass
 import torch
 
 from simpleloop.config.server_args import ServerArgs
+from simpleloop.kernels import zero_scratch
 from simpleloop.layers.sampler import SamplingBatchInfo
 from simpleloop.loop.depth_head import decide
-from simpleloop.managers.schedule_batch import Req, build_forward_batch, kv_needs, sort_by_depth, trim_windows
+from simpleloop.managers.schedule_batch import (
+    Req,
+    build_forward_batch,
+    free_rows_past,
+    kv_needs,
+    sort_by_depth,
+    trim_windows,
+)
 from simpleloop.mem_cache.radix_cache import NoPrefixCache, RadixCache
 from simpleloop.model_executor.forward_batch import ForwardMode
 from simpleloop.model_executor.model_runner import ModelRunner
@@ -307,14 +332,34 @@ ADMIT_WHOLE_PROMPT = True
 SPLIT_PENDING = 2
 
 
+class CannotSchedule(RuntimeError):
+    """There is pending work and nothing of it can be scheduled (``Scheduler.step``); the scheduler is as it was."""
+
+
+def whole(method):
+    """A method of ``Scheduler`` that launches forwards and commits them. One that raises on its way, or is interrupted,
+    leaves requests whose rows are not known (taken and not recorded, or recorded and not written by any forward): the
+    scheduler is torn, until ``Scheduler.recover``."""
+
+    @functools.wraps(method)
+    def run(self, *args, **kw):
+        torn, self._torn = self._torn, True
+        try:
+            out = method(self, *args, **kw)
+        except CannotSchedule:
+            self._torn = torn
+            raise
+        self._torn = torn
+        return out
+
+    return run
+
+
 class Scheduler:
     def __init__(self, args: ServerArgs, runner: ModelRunner, eos_token_ids: set[int]):
         self.args = args
         self.runner = runner
         self.eos_token_ids = eos_token_ids
-        self.waiting: deque[Req] = deque()
-        self.running: list[Req] = []
-        self.chunked_req: Req | None = None
         cache_cls = NoPrefixCache if args.disable_radix_cache else RadixCache
         self.tree_cache = cache_cls(runner.req_to_token_pool, runner.token_allocator, runner.allocators,
                                     [f.window for f in runner.families], state_ckpt=runner.state_ckpt)
@@ -322,21 +367,13 @@ class Scheduler:
         self.num_retractions = 0
         self.num_kv_truncations = 0  # requests ended early because the KV pool held no more of them
         c = args.schedule_conservativeness
-        self.new_token_ratio = self.init_new_token_ratio = min(1.0, INIT_NEW_TOKEN_RATIO * c)
+        self.init_new_token_ratio = min(1.0, INIT_NEW_TOKEN_RATIO * c)
         self.min_new_token_ratio = min(1.0, MIN_NEW_TOKEN_RATIO * c)
         self.new_token_ratio_decay = (self.init_new_token_ratio - self.min_new_token_ratio) / NEW_TOKEN_RATIO_DECAY_STEPS
         # a request that cannot stop early (ignore_eos, no stop tokens) generates all it may
         self.certain_ratio = min(1.0, c)
         self.overlap = not args.disable_overlap_schedule and self.spec_worker is None
-        self._inflight: _InflightDecode | None = None
-        # interleaved prefill: the previous forward was a prefill and the decoding requests
-        # have not been stepped since (an interleaved one: its batch was formed that way)
-        self._prefilled_last = False
-        self._last_interleaved = False
-        self._inflight_prefill: _InflightPrefill | None = None
-        self._slot_left = 0  # tokens further requests may add to the interleaved prefill slot being run
-        # side-stream prefill: the stream, the prefills launched on it (oldest first), and the
-        # two decode steps in flight when a step returned a side prefill's token first
+        # side-stream prefill: its stream
         graphs = runner.graph_runner
         self._side = None
         if (self.overlap and graphs is not None and getattr(graphs, "side_stream", None) is not None
@@ -346,9 +383,7 @@ class Scheduler:
             self._side = graphs.side_stream
             for pool in (runner.req_to_token_pool, *runner.allocators):
                 pool.track_releases = True
-        self._side_prefills: deque[_InflightPrefill] = deque()
         self.num_side_prefills = 0
-        self._early: tuple[_InflightDecode, _InflightDecode | None] | None = None
         # mixed steps: where mixed graphs exist (the runner decided), in the decode pipeline
         self._mixed = graphs if (self.overlap and graphs is not None and getattr(graphs, "mixed_ok", False)) else None
         # a model whose eager prefill is launch-bound (Inkling 2 Mini): its text prompts behind a prefix-cache hit
@@ -361,12 +396,6 @@ class Scheduler:
         self.num_side_joins = 0
         self.num_side_overlaps = 0
         self.num_split_prefills = 0  # loop-split slots whose decode step ran between the halves (``_advance_split``)
-        # a loop-split slot's decode step between the halves, read back early: the requests that finished in it, which
-        # stay running (and keep their memory) until the decode step after the second half is launched or the pipeline
-        # is flushed, as they would with that step still in flight (``_advance_split``); None otherwise
-        self._riding: dict[int, Req] | None = None
-        self._first_pending: set[int] = set()  # requests decoding whose first token is not committed yet
-        self._ride: Req | None = None  # a request whose prompt rides in mixed steps and has chunks left
         # late commit: requests that arrive while a step waits come through this hook (it adds
         # them with ``add_request`` and returns how many); durations of steps by key, the host
         # time of a launch, and the commits a step's end overtook
@@ -378,18 +407,50 @@ class Scheduler:
         self.num_late = 0
         self.refill_min = (args.prefill_refill_min if args.prefill_refill_min is not None
                            else default_refill_min(args.max_running_requests))
-        self._prefill_full = False  # the last admission used its whole token budget
-        # backlog prefill: the forward launched by the previous step and not read back yet
-        self._inflight_backlog: _InflightPrefill | None = None
         self.num_pipelined_prefills = 0  # backlog forwards launched behind one in flight
         self.num_refills_behind_decode = 0  # prefill-first forwards launched behind a decode step in flight
-        # num_loops="auto": requests whose depth the depth head has not chosen yet (``_run_auto``), and the
-        # continue-scores of prompts decided before (by the length and a digest of the decision window)
-        self.auto_waiting: deque[Req] = deque()
+        # num_loops="auto": the continue-scores of prompts decided before (by the length and a digest of the decision
+        # window)
         self._decisions: OrderedDict[tuple, list[float]] = OrderedDict()
         self.num_auto_forwards = 0  # automatic-depth prefill forwards
         self.num_auto_probes = 0  # requests decided by a probe (then admitted at their depth)
         self.num_auto_reused = 0  # requests decided by an earlier decision on the same prompt
+        self._empty()
+
+    def _empty(self) -> None:
+        """The state of a scheduler without requests: nothing queued, running or in flight."""
+        # every request added since, while something refers to it: the lists below miss one between its admission and
+        # the launch of its forward (``recover`` ends them all)
+        self._requests: weakref.WeakValueDictionary[int, Req] = weakref.WeakValueDictionary()
+        self.waiting: deque[Req] = deque()
+        self.running: list[Req] = []
+        self.chunked_req: Req | None = None
+        # requests whose depth the depth head has not chosen yet (``num_loops="auto"``, ``_run_auto``)
+        self.auto_waiting: deque[Req] = deque()
+        self.new_token_ratio = self.init_new_token_ratio
+        self._inflight: _InflightDecode | None = None
+        # interleaved prefill: the previous forward was a prefill and the decoding requests
+        # have not been stepped since (an interleaved one: its batch was formed that way)
+        self._prefilled_last = False
+        self._last_interleaved = False
+        self._inflight_prefill: _InflightPrefill | None = None
+        self._slot_left = 0  # tokens further requests may add to the interleaved prefill slot being run
+        self._prefill_full = False  # the last admission used its whole token budget
+        # backlog prefill: the forward launched by the previous step and not read back yet
+        self._inflight_backlog: _InflightPrefill | None = None
+        # the prefills launched on the side stream (oldest first), and the two decode steps in flight when a step
+        # returned a side prefill's token first
+        self._side_prefills: deque[_InflightPrefill] = deque()
+        self._early: tuple[_InflightDecode, _InflightDecode | None] | None = None
+        # a loop-split slot's decode step between the halves, read back early: the requests that finished in it, which
+        # stay running (and keep their memory) until the decode step after the second half is launched or the pipeline
+        # is flushed, as they would with that step still in flight (``_advance_split``); None otherwise
+        self._riding: dict[int, Req] | None = None
+        self._first_pending: set[int] = set()  # requests decoding whose first token is not committed yet
+        self._ride: Req | None = None  # a request whose prompt rides in mixed steps and has chunks left
+        # a step (or a flush) has begun and not returned: it is running, or it raised or was interrupted, and what the
+        # requests hold is then not known (``whole``, ``recover``). Last: until here a recovery is not done
+        self._torn = False
 
     # ------------------------------------------------------------------ intake
     def check_request(self, req: Req) -> None:
@@ -422,6 +483,7 @@ class Scheduler:
 
     def add_request(self, req: Req) -> None:
         self.check_request(req)
+        self._requests[id(req)] = req
         # (a backlog forward in flight: its requests decode by the time it is read back)
         req.backlog = not self.running and self._inflight_backlog is None
         if req.depth_pending:
@@ -495,6 +557,7 @@ class Scheduler:
         return out
 
     # -------------------------------------------------------------------- step
+    @whole
     def step(self) -> list[Req]:
         """Run one forward; return the requests that finished in it.
 
@@ -598,7 +661,7 @@ class Scheduler:
             self._side_prefills[0].done.synchronize()
             return self._poll_side()[0]
         if self.has_work():
-            raise RuntimeError(
+            raise CannotSchedule(
                 "cannot schedule pending requests: KV pool or request slots exhausted "
                 f"(free tokens={self.runner.token_allocator.available_size()})"
             )
@@ -805,12 +868,15 @@ class Scheduler:
 
     def _drop_stale_window_locks(self, reqs: list[Req]) -> None:
         """A request whose first query of this step lies a whole window past its cached
-        prefix reads only its own windowed rows: unlock the cached ones."""
-        fams = self.runner.families
+        prefix reads only its own windowed rows: unlock the cached ones. A whole page past it, where a window is
+        shorter: until then the step may end in the page behind the prefix, and ``cache_unfinished_req`` locks the same
+        rows again, which an eviction in between would have freed."""
+        fams, allocs = self.runner.families, self.runner.allocators
         for r in reqs:
             if r.win_locks:
                 for g in range(1, len(fams)):
-                    if r.win_locks[g] is not None and r.kv_committed_len - fams[g].window + 1 >= len(r.prefix_indices):
+                    past = r.kv_committed_len - max(fams[g].window, allocs[g].page_size) + 1
+                    if r.win_locks[g] is not None and past >= len(r.prefix_indices):
                         self.tree_cache.release_window_lock(r, g)
 
     def _remaining(self, req: Req) -> int:
@@ -855,9 +921,20 @@ class Scheduler:
         self.runner.req_to_token_pool.free(req.req_pool_idx)
         req.reset_memory_state()
 
+    def _release(self, *reqs: Req) -> None:
+        """Give the KV of requests that leave the engine (finished, aborted) or are retracted back: to the prefix cache when
+        caching, with a row per token of their prompt and output. A request may own a row past those, of a step launched
+        behind the one that ended it (one that joined from the side stream and stops at its first token is in two steps by
+        then): it goes back first (a cached node of more rows than tokens broke the next prompt that went on from it).
+        Called once per request, by the last step that holds it."""
+        for req in reqs:
+            if req.kv_committed_len > req.fill_len:
+                free_rows_past(self.runner, req, req.fill_len)
+        self.tree_cache.cache_finished_reqs(list(reqs))
+
     def _retract(self, req: Req) -> None:
         """Give a running request's KV back (to the tree when caching) and requeue it."""
-        self.tree_cache.cache_finished_req(req)
+        self._release(req)
         req.reset_memory_state()
         self.waiting.appendleft(req)
         self.num_retractions += 1
@@ -1379,7 +1456,7 @@ class Scheduler:
         in_next = {id(r) for r in nxt.reqs} if nxt is not None else set()
         for r in riding.values():
             if id(r) not in in_next:
-                self.tree_cache.cache_finished_req(r)
+                self._release(r)
         self.running = [r for r in self.running if not r.finished]
 
     def _hold_slot(self, p: _InflightPrefill) -> None:
@@ -1438,13 +1515,26 @@ class Scheduler:
                     and not reqs[0].mm_items  # (not with images: their encoder would run on the side stream)
                     and self.runner.graph_runner.prefill_graph_ready(chunks[0], reqs[0].num_loops)):
                 return batch
+            rows = kv_needs(self.runner, reqs, chunks, sparse=True)
             self._settle(self._side)
             with torch.cuda.stream(self._side):
                 self._side_prefills.append(self._launch_prefill(reqs, chunks))
             self._side_prefills[-1].left = self.runner.graph_runner.prefill_cost(chunks[0])
             self.num_side_prefills += 1
             launched += 1
+            self._evict_ahead(rows)
         return None
+
+    def _evict_ahead(self, rows: list[int]) -> None:
+        """Behind a prompt launched on the side stream, which took ``rows`` of each KV family: evict as many windowed pages
+        for the next one. Evicted when that one is admitted, they are ready for the side stream behind the running step
+        only: once cached prefixes filled the pool, every prompt waited for the step (B200, Dory: first tokens 4-7% later).
+        At most a thirty-second of the pool, which costs a small pool (4-16 running requests) up to 3% more prompt tokens
+        computed. (Family 0 keeps the running requests' future tokens free: ``_reserved``.)"""
+        allocs = self.runner.allocators
+        if len(allocs) > 1 and allocs[1].page_size > 1:
+            heads = len(self.running) + len(self._ahead()) + 1
+            self._ensure([0, *(a.page_size * heads + min(n, a.size // 32) for a, n in zip(allocs[1:], rows[1:]))])
 
     def _settle(self, stream) -> None:
         """Before ``stream`` is given work on a request row or on token slots: let it wait
@@ -1487,7 +1577,11 @@ class Scheduler:
         run beside it). When more requests wait for their first token (queued, or in flight)
         than ``prefill_interleave_waiting``, the step waits for every prompt in flight, up to
         ``prefill_drain_tokens``: beside decode steps the queue would drain no faster than
-        through slots, and a queue this deep keeps growing the time to first token."""
+        through slots, and a queue this deep keeps growing the time to first token.
+
+        The current stream waits for them from here on, before anything else of the step is queued: what the step frees,
+        reads and writes for a request that joins it (``_join_side``: the prefix cache takes the request's rows from its
+        table row, which its prefill writes) must not run beside that request's prefill."""
         ahead = [p for p in self._side_prefills if not p.gated]
         if not ahead:
             return []
@@ -1502,6 +1596,7 @@ class Scheduler:
             return []
         for p in ahead[:n]:
             p.gated = True
+        torch.cuda.current_stream().wait_event(ahead[n - 1].done)
         return ahead[:n]
 
     def _step_time(self, rows: int) -> float | None:
@@ -1624,7 +1719,7 @@ class Scheduler:
             self._commit_tokens(req, [next_ids[i]], [logprobs[i]], allocated=0)
             if req.finished:
                 if self.tree_cache.shares_prefixes:  # (the tree adopts them in request order)
-                    self.tree_cache.cache_finished_req(req)
+                    self._release(req)
                 finished.append(req)
             else:
                 # the prompt is shareable from now on, not only once this request finishes
@@ -1638,7 +1733,7 @@ class Scheduler:
             # 16, B200)
             trim_windows(self.runner, going_on, [r.kv_committed_len for r in going_on])
         if finished and not self.tree_cache.shares_prefixes:
-            self.tree_cache.cache_finished_reqs(finished)  # one free per allocator for all of them
+            self._release(*finished)  # one free per allocator for all of them
         self._order_running()
         return finished
 
@@ -1677,7 +1772,7 @@ class Scheduler:
                     self.tree_cache.cache_unfinished_req(req)
                     new_running.append(req)
             if req.finished:
-                self.tree_cache.cache_finished_req(req)
+                self._release(req)
                 finished.append(req)
         self.running = [r for r in self.running if not r.finished] + new_running
         self._order_running()
@@ -1723,7 +1818,7 @@ class Scheduler:
                                    "it; raise max_total_tokens", req.rid, len(req.output_ids),
                                    self.runner.max_total_tokens)
                     req.finished_reason = "length"
-                    self.tree_cache.cache_finished_req(req)
+                    self._release(req)
                     self.num_kv_truncations += 1
                     self.running = []
                     return [req]
@@ -1769,7 +1864,7 @@ class Scheduler:
                 req.spec_verify_steps += 1
                 req.spec_accepted_tokens += min(len(req.output_ids) - n_out, len(toks) - 1)
             if req.finished:
-                self.tree_cache.cache_finished_req(req)
+                self._release(req)
                 finished.append(req)
             else:
                 still_running.append(req)
@@ -1813,9 +1908,17 @@ class Scheduler:
                         return finished + self._run_decode()
                     # nothing can carry it (a request joined that the graphs do not cover;
                     # without CUDA graphs: the decoding requests ended with the step in
-                    # flight): the rest of the prompt as a prefill forward
-                    self._prefilled_last, self._ride = True, None
-                    return finished + self._run_prefill([new], [new.fill_len - new.kv_committed_len])
+                    # flight): the rest of the prompt as a prefill forward, room made for it
+                    # first (the decode rows may have used what an optimistic admission left;
+                    # the rows of requests that ended went to the prefix cache); where even
+                    # that is short, it goes on in chunks as a long prompt does
+                    self._ride = None
+                    rest = new.fill_len - new.kv_committed_len
+                    if not self._ensure(kv_needs(self.runner, [new], [rest], sparse=True)):
+                        self.chunked_req = new
+                        return finished
+                    self._prefilled_last = True
+                    return finished + self._run_prefill([new], [rest])
             nxt = None
             if fresh is not None and not reqs:
                 # the decoding requests ended with the step in flight: the chunk goes on in the
@@ -1852,16 +1955,12 @@ class Scheduler:
         """Launch a decode step of ``reqs`` and its sampling. ``fresh``: an admitted prefill
         batch of one fresh prompt (``_mixed_fits``); its tokens come first in the forward (a
         mixed step), its request is row 0 of the step and decodes from the next step on.
-        ``gated``: the side-stream prefills the step waits for on the device (None: decided
+        ``gated``: the side-stream prefills the step waits for on the device (``_decode_gate``; None: decided
         here); ``join``: those of them whose requests are in ``reqs`` (``_join_side``)."""
         runner = self.runner
         t_launch = time.perf_counter()
         if gated is None:
             gated = self._decode_gate(prev, len(reqs)) if self._side_prefills else []
-        if gated:
-            # (before anything of this step is queued: what it frees and writes for a request
-            # that joins must not run beside that request's prefill)
-            torch.cuda.current_stream().wait_event(gated[-1].done)
         self._drop_stale_window_locks(reqs)
         joining = {id(p.reqs[0]): p for p in join}
         last = [[0 if id(r) in slot_in_prev or id(r) in joining else r.output_ids[-1]] for r in reqs]
@@ -1956,7 +2055,7 @@ class Scheduler:
         for req, tok, lp in rows:
             if req.finished:  # stopped before this step ran; its token is discarded
                 if id(req) not in in_next:  # (a request that joined may be in the next step as well)
-                    self.tree_cache.cache_finished_req(req)
+                    self._release(req)
                 continue
             req.output_ids.append(int(tok))
             if req.sampling_params.return_logprob:
@@ -1965,7 +2064,7 @@ class Scheduler:
             if req.finished:
                 finished.append(req)
                 if id(req) not in in_next and not riding:
-                    self.tree_cache.cache_finished_req(req)
+                    self._release(req)
         if riding:
             assert self._riding is None
             self._riding = {id(r): r for r in finished} if finished else None
@@ -1975,6 +2074,7 @@ class Scheduler:
             self._order_running()
         return finished
 
+    @whole
     def flush(self) -> list[Req]:
         """Commit what is in flight: the decode step, then an interleaved prefill launched
         behind it (before prefill, retraction, or when a caller needs every launched token
@@ -2018,26 +2118,65 @@ class Scheduler:
         still finish by itself here: it then keeps its own ``finished_reason``. A waiting
         request leaves the queue (it holds no memory), a prompt that is being prefilled in
         chunks and a running request give their KV back as a finished one does (to the
-        prefix cache when caching)."""
+        prefix cache when caching). After a step that raised or was interrupted: ``recover``,
+        which ends every request. Between steps only: an ``arrival_hook`` runs inside one."""
+        if self._torn:
+            self.recover(reqs)
+        elif any(not r.finished for r in reqs):
+            self._stop(reqs)
+
+    @whole
+    def _stop(self, reqs: list[Req]) -> None:
         stop = {id(r) for r in reqs if not r.finished}
-        if not stop:
-            return
         self.flush()
         if any(id(r) in stop for r in self.waiting):
             self.waiting = deque(r for r in self.waiting if id(r) not in stop)
         if any(id(r) in stop for r in self.auto_waiting):
             self.auto_waiting = deque(r for r in self.auto_waiting if id(r) not in stop)
-        chunked = self.chunked_req
+        chunked, ride = self.chunked_req, self._ride
         if chunked is not None and id(chunked) in stop:
             self.chunked_req = None
-            self.tree_cache.cache_finished_req(chunked)
+            self._release(chunked)
+        if ride is not None and id(ride) in stop:
+            self._ride = None
+            self._release(ride)
         for req in self.running:
             if id(req) in stop:
-                self.tree_cache.cache_finished_req(req)
+                self._release(req)
         self.running = [r for r in self.running if id(r) not in stop]
         for req in reqs:
             if id(req) in stop and not req.finished:
                 req.finished_reason = "abort"
+
+    def recover(self, reqs: list[Req] = ()) -> None:
+        """After a step that raised or was interrupted (``whole``; nothing to do otherwise), start afresh, so that the
+        engine serves on: once the devices are idle, every request ends (``reqs`` too; its reason is "abort" unless it had
+        finished), every KV row and request row is free, the prefix cache is empty (it may hold rows no forward wrote),
+        the kernels' scratch on these devices is zero, and the thread is back on the main streams (it may have been stopped
+        at a switch to a side stream)."""
+        if not self._torn:
+            return
+        several = self.runner.split or self.runner.tp
+        devices = several.devices if several is not None else [self.runner.device]
+        if self.runner.tp is not None:
+            self.runner.tp.release()  # (no rank's thread or kernel waits for another's from here on)
+        for i, device in enumerate(map(torch.device, devices)):
+            if device.type != "cuda":
+                continue
+            torch.cuda.synchronize(device)
+            if i and self.runner.split is not None:
+                continue  # (a layer split's own stream is the main one there: ``LayerSplit``)
+            with torch.cuda.device(device):  # (``set_stream`` changes the current device too)
+                torch.cuda.set_stream(torch.cuda.default_stream(device))
+        self.tree_cache.clear()
+        for pool in (self.runner.req_to_token_pool, *self.runner.allocators):
+            pool.clear()
+        zero_scratch(devices)
+        for req in [*self._requests.values(), *reqs]:
+            req.reset_memory_state()
+            if not req.finished:
+                req.finished_reason = "abort"
+        self._empty()
 
     def _free_window_rows_past(self, req: Req, keep: int, end: int) -> None:
         """Free windowed rows of positions [keep, end) (rejected drafts)."""

@@ -145,7 +145,8 @@ class Sampler:
         return torch.multinomial(probs.cpu(), 1, generator=self.generator).squeeze(-1).to(probs.device)
 
     def uniform(self, n: int, device) -> torch.Tensor:
-        return torch.rand(n, generator=self.generator, device=self.generator.device).to(device)
+        # (its dtype named: the process's default is another while an engine is built on another thread)
+        return torch.rand(n, dtype=torch.float32, generator=self.generator, device=self.generator.device).to(device)
 
     def sample(self, logits: torch.Tensor, info: SamplingBatchInfo) -> tuple[torch.Tensor, torch.Tensor]:
         """Return (next_token_ids [B], their raw logprobs [B]); the logprobs are zeros when no

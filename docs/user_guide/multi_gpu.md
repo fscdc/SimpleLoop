@@ -14,7 +14,7 @@ Use the layer split when the goal is to fit; use tensor parallelism for a large 
 `device="cuda:1"` puts a whole engine on that GPU. Kernels, streams and events that name no device follow the calling
 thread's current CUDA device, so the engine makes its GPU the current device while it is built and during each
 `generate` call, then gives the caller's back; the HTTP server's engine thread keeps it. Several engines of one process
-may sit on different GPUs (on Blackwell each GPU after the first builds its own copy of FlashInfer's TRT-LLM-gen
+may sit on different GPUs, each called from a thread of its own (on Blackwell each GPU after the first builds its own copy of FlashInfer's TRT-LLM-gen
 attention library once, as the layer split does). The fused-kernel switch is process-wide: engines of one process
 need the same `disable_fused_kernels`.
 

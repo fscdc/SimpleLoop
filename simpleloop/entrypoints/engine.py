@@ -8,29 +8,38 @@ it can move behind a process boundary (and an HTTP server) without changes.
 from __future__ import annotations
 
 import contextlib
+import copy
 import itertools
 import logging
+import threading
 import time
+import weakref
 from typing import Any
 
+import torch
+
 from simpleloop.config.server_args import ServerArgs
-from simpleloop.kernels import jit_variants
+from simpleloop.kernels import cublaslt, jit_variants, zero_scratch
 from simpleloop.managers.io_struct import SamplingParams
 from simpleloop.managers.schedule_batch import Req, request_depth
 from simpleloop.managers.scheduler import Scheduler
-from simpleloop.model_executor.model_runner import ModelRunner
+from simpleloop.model_executor.model_runner import ModelRunner, engine_devices
 from simpleloop.multimodal import expand_prompt, make_items
+from simpleloop.utils.device import device_turns
 from simpleloop.utils.hf_config import HFConfig, resolve_model_path
 from simpleloop.utils.tokenizer import load_tokenizer
 
 logger = logging.getLogger(__name__)
 
 
+# engines are built one at a time (PyTorch's default dtype, which a build sets, is the process's)
+_BUILDING = threading.RLock()
+_LAST_ON: dict = {}  # device -> the engine that ran there last (a weak reference: ``Engine._take_over``)
+
+
 @contextlib.contextmanager
 def _caller_device():
     """Restore the thread's current CUDA device on exit (the engine binds its own while it is built)."""
-    import torch
-
     prev = torch.cuda.current_device() if torch.cuda.is_initialized() else 0
     try:
         yield
@@ -40,6 +49,8 @@ def _caller_device():
 
 
 class Engine:
+    _started = False  # its start-up has ended
+
     def __init__(self, server_args: ServerArgs | None = None, hf_config: HFConfig | None = None, **kwargs: Any):
         # (an engine on another GPU binds it while it is built, ``ModelRunner.bind_device``: the caller's thread
         # gets its own current device back)
@@ -58,8 +69,24 @@ class Engine:
             # then the settings a search chose for this machine and model (python -m simpleloop.profile MODEL)
             kwargs, self.tuned = tuned.fill_kwargs(kwargs, hf_config)
         else:
+            # (a copy: start-up resolves arguments in place, and the caller's may describe another engine next)
+            server_args = copy.copy(server_args)
             self.tuned = tuned.fill_args(server_args, hf_config)
         self.args = server_args or ServerArgs(**kwargs)
+        self._devices = engine_devices(self.args)
+        self._turns = device_turns(self._devices)
+        self._on_devices(lambda: self._start(hf_config))
+
+    def _start(self, hf_config: HFConfig | None) -> None:
+        """Build the runner and the scheduler of ``args``, and run what start-up runs: one engine at a time, once it has its
+        devices (one that waits for a busy GPU keeps no other from theirs)."""
+        with _BUILDING:
+            self._start_up(hf_config)
+        self._started = True
+
+    def _start_up(self, hf_config: HFConfig | None) -> None:
+        from simpleloop.tuning import tuned
+
         # the Triton kernel variants the start-up's runs miss are compiled at its end, not while serving
         # (kernels/jit_variants.py)
         with jit_variants.recording() as jit_rec:
@@ -90,6 +117,9 @@ class Engine:
         if jit_rec is not None:
             logger.info("start-up: %d Triton kernel variants compiled ahead of serving (%.1fs)", n, secs)
         self._rid = itertools.count()
+        self._serving = threading.Lock()  # one ``generate`` call at a time (calls from several threads take turns)
+        self._server: int | None = None  # the thread of the call that runs
+        self._call: list[Req] = []  # the requests of the ``generate`` call that runs, or did not return (``release_call``)
         # the machine-dependent settings and who decided each (config/settings.py)
         for name in (self.tuning or {}).get("args_applied") or {}:
             d = self.runner.settings.decisions.get(name)
@@ -192,7 +222,7 @@ class Engine:
         for ids, p, items, depth, auto in prepared:
             rid = str(next(self._rid))
             for j in range(p.n):
-                req = Req(
+                reqs.append(Req(
                     rid=rid if p.n == 1 else f"{rid}.{j}",
                     origin_input_ids=list(ids),
                     sampling_params=p,
@@ -201,24 +231,90 @@ class Engine:
                     mm_items=items,
                     auto_depth=auto,
                     returns_together=together,
-                )
-                self.scheduler.add_request(req)
-                reqs.append(req)
+                ))
+        me = threading.get_ident()  # (before the lock: no call in between where a signal handler could run)
+        if self._serving.locked() and self._server == me:
+            raise RuntimeError("generate was called inside a generate call of the same thread (a signal handler?)")
+        self._on_devices(lambda: self._serve(reqs, me))
+        outs = [self._output(r) for r in reqs]
+        # one output per request, prompt-major (all samples of prompt 0, then prompt 1, ...)
+        return outs[0] if single and len(outs) == 1 else outs
+
+    def _run(self, reqs: list[Req]) -> None:
+        """Serve a call's requests until all have ended."""
+        self.release_call()  # (the cleanup of an interrupted call was interrupted too)
+        self._call = reqs
         try:
+            for req in reqs:
+                self.scheduler.add_request(req)
             while not all(r.finished for r in reqs):
                 self.scheduler.step()
             self.scheduler.flush()  # release requests whose last (discarded) step was still in flight
         except BaseException:
-            # (a request that can never be admitted, an interrupt): the call's requests leave the scheduler and
-            # give their memory back, so the engine serves the next call
+            # (a request that can never be admitted, an error or an interrupt inside a step): the call's requests leave
+            # the scheduler and give their memory back, so the engine serves the next call
             try:
-                self.scheduler.abort(reqs)
+                self.release_call()
             except Exception:
                 logger.exception("could not release the requests of a failed generate call")
             raise
-        outs = [self._output(r) for r in reqs]
-        # one output per request, prompt-major (all samples of prompt 0, then prompt 1, ...)
-        return outs[0] if single and len(outs) == 1 else outs
+        self._call = []
+
+    def _serve(self, reqs: list[Req], me: int) -> None:
+        """``_run`` for the thread ``me``, one call at a time. (Inside the devices' turn: every thread takes the two in this
+        order, also one that serves another engine there and calls this one.)"""
+        with self._serving:
+            self._server = me
+            try:
+                self._run(reqs)
+            finally:
+                self._server = None  # (before the lock is free: the next owner has not put its own yet)
+
+    def _on_devices(self, call, turns: list | None = None):
+        """``call()`` once no other engine of the process runs on this one's GPUs, which are its own until it returns
+        (``device_turns``): a build, or a ``generate`` call. The locks' own ``with`` statements, nested: an interrupt between
+        a lock and the code that notes it (a context manager of ours, ``hold_devices``) would leave it locked for good."""
+        turns = self._turns if turns is None else turns
+        if turns:
+            with turns[0]:
+                return self._on_devices(call, turns[1:])
+        self._take_over()
+        return call()
+
+    def hold_devices(self) -> contextlib.ExitStack:
+        """``_on_devices`` for an ``EngineLoop``, which keeps the GPUs while it has requests: until the returned context
+        closes. (On a thread of its own, where no signal handler runs.)"""
+        with contextlib.ExitStack() as held:
+            for turn in self._turns:
+                held.enter_context(turn)
+            self._take_over()
+            return held.pop_all()
+
+    def _take_over(self) -> None:
+        """Zero the kernels' scratch on this engine's devices where the engine that ran there last stopped half-way (in its
+        start-up, or in a step it has not recovered from): kernels leave their counters zeroed for the next launch, and a
+        count left half-way sends the next MoE forward to addresses of nothing. And what the device's kernels go by is this
+        engine's again: whether its streams overlap (``cublaslt.streams_overlap``)."""
+        for device in self._devices:
+            last = _LAST_ON.get(device)
+            before = None if last is None else last()
+            if before is not self and (before is None or not before._started or before.scheduler._torn):
+                if device.type == "cuda":
+                    torch.cuda.synchronize(device)
+                zero_scratch([device])
+            if before is not self and self._started and device.type == "cuda" and device == self.runner.device:
+                cublaslt.streams_overlap(device.index or 0, self.runner.streams_overlap)
+            _LAST_ON[device] = weakref.ref(self)
+
+    def release_call(self) -> None:
+        """Take what is left of the last ``generate`` call out of the scheduler, where it did not return: its requests
+        and the step in flight behind them (after a step that raised or was interrupted: ``Scheduler.recover``)."""
+        if self._call:
+            self.scheduler.abort(self._call)
+            self.scheduler.flush()
+        else:
+            self.scheduler.recover()
+        self._call = []
 
     def _images(self, image_data: Any, n: int, single: bool) -> list:
         """``image_data`` as one list of images (possibly empty) per prompt."""

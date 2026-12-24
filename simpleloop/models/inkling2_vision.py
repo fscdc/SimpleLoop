@@ -39,6 +39,7 @@ from torch import nn
 
 from simpleloop.layers.linear import default_weight_loader
 from simpleloop.multimodal import ImageItem, ImageSpec
+from simpleloop.utils.device import CAPTURE_MODE
 
 logger = logging.getLogger(__name__)
 
@@ -560,7 +561,7 @@ class InklingVisionTower(nn.Module):
         self.graph_replays += 1
         return g.out.clone()
 
-    def _capture(self, bucket: int, pool) -> SimpleNamespace:
+    def _capture(self, bucket: int, pool, stream) -> SimpleNamespace:
         """One encoder graph of ``bucket`` patches (and ``bucket + GRAPH_IMAGES + 1`` tokens): static
         tables and pixels, warmed up twice on the current stream, then captured into ``pool``."""
         from simpleloop.model_executor.cuda_graph_runner import _gc_frozen
@@ -587,7 +588,7 @@ class InklingVisionTower(nn.Module):
             self._body(g.tables, attn)
         torch.cuda.synchronize(dev)
         g.graph = torch.cuda.CUDAGraph()
-        with _gc_frozen(), torch.cuda.graph(g.graph, pool=pool):
+        with _gc_frozen(), torch.cuda.graph(g.graph, pool=pool, stream=stream, capture_error_mode=CAPTURE_MODE):
             g.out = self._body(g.tables, attn)
         return g
 
@@ -602,9 +603,11 @@ class InklingVisionTower(nn.Module):
             return
         t = time.perf_counter()
         graphs, pool = {}, None
+        # (PyTorch's own capture stream is one for the process, on the GPU of its first use)
+        stream = torch.cuda.Stream(device=self.backbone.embeddings.patch_embedding.weight.device)
         try:
             for b in sorted(GRAPH_ROWS, reverse=True):
-                g = self._capture(b, pool)
+                g = self._capture(b, pool, stream)
                 pool = g.graph.pool()
                 graphs[b] = g
         except Exception:  # noqa: BLE001 - the encoder stays eager (correct, slower for small images)

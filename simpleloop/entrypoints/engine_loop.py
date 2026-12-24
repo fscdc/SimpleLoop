@@ -129,6 +129,7 @@ class EngineLoop:
         self._out: list = []  # outputs of the step being run (and of requests refused at intake)
         self._aborts: list = []  # requests to stop at the next turn of the loop
         self._stop = False
+        self._held = None  # the engine's GPUs, while the loop has work (``Engine.hold_devices``)
         self._added = 0  # requests that joined the scheduler
         self._stats = dict(requests=0, finished=0, aborted=0, errors=0, prompt_tokens=0, completion_tokens=0,
                            cached_tokens=0, steps=0, running=0, waiting=0, retractions=0, kv_truncations=0,
@@ -225,24 +226,40 @@ class EngineLoop:
         except BaseException as e:  # noqa: BLE001 - every request gets an answer, then the loop is dead
             logger.exception("the scheduler loop failed")
             self.error = e
+            left = [entry[0] for entry in self._active.values()]
             out = [(rid, [], None, ("error", {"message": f"engine failure: {type(e).__name__}: {e}", "kind": "engine"}))
                    for rid in self._active]
             self._active.clear()
-            if out and self.sink is not None:
-                self.sink(out)
+            try:
+                if out and self.sink is not None:
+                    self.sink(out)
+            finally:
+                try:  # (they leave the scheduler too, wherever the loop died: another loop or call may use the engine)
+                    self.engine.scheduler.abort(left)
+                except Exception:  # noqa: BLE001 - the device may be gone: ``Engine.release_call`` tries again
+                    logger.exception("could not release the requests of a failed loop")
+        finally:
+            if hasattr(self.engine.scheduler, "arrival_hook"):
+                self.engine.scheduler.arrival_hook = None
+            if self._held is not None:
+                self._held.close()
 
     def _warm_logits(self) -> int:
         """The LM head's small-M GEMM kernels for 1 .. ``gemm.MAX_M`` rows: chosen by the engine at
-        start-up now (``ModelRunner._warm_logits``: every caller gets them, from the kernel cache
-        when it has them); this reports how many it chose then. (An eager prefill of a few requests
+        start-up now where its eager forwards time new shapes (``ModelRunner._warm_logits``: every caller gets them, from
+        the kernel cache when it has them); this reports how many it chose then. (An eager prefill of a few requests
         computes logits for M = its request count; over HTTP those counts follow the arrivals, and a
         kernel timed at first use there stalled every running request: B200, Dory / Nanbeige,
         shared prefixes, 0.3 s in the first second.)"""
         return int(getattr(self.engine.runner, "startup", {}).get("lm_head_shapes", 0))
 
     def _loop(self) -> None:
+        from simpleloop.managers.scheduler import CannotSchedule
+
         sch, runner = self.engine.scheduler, self.engine.runner
         self._sch, self._runner, self._policy = sch, runner, runner.runtime.kv_policy
+        self._held = self.engine.hold_devices()
+        self.engine.release_call()  # (an engine whose last ``generate`` call or loop stopped in the middle of a step)
         active, stats = self._active, self._stats
         # The scheduler treats a request queued while others decode as an arrival: its prefill is
         # interleaved with their decode steps, one prompt at a time, which keeps their inter-token
@@ -259,13 +276,17 @@ class EngineLoop:
         idle_at = 0  # the step count when the loop last went idle
         clock = time.perf_counter
         while True:
-            # ---- intake: block only when there is nothing to step
-            block = not sch.has_work()
+            # ---- intake: block only when there is nothing to step (and no stop that the arrival hook took in the last one)
+            block = not sch.has_work() and not self._stop
             if block and idle_at != stats["steps"]:
                 idle_at = stats["steps"]
                 if self.on_idle is not None:
                     self.on_idle()
+            if block:  # (another engine of the process may run on these GPUs while this one waits for requests)
+                self._held.close()
             t_in = self._take(block)
+            if block and sch.has_work():  # (else: no wait for another engine's requests to answer, or to stop)
+                self._held = self.engine.hold_devices()
             stop, aborts = self._stop, self._aborts
             self._aborts = []
             if stop:
@@ -278,8 +299,8 @@ class EngineLoop:
                 t = clock()
                 try:
                     sch.step()
-                except RuntimeError as e:
-                    if "cannot schedule pending requests" not in str(e) or not (sch.waiting or sch.auto_waiting):
+                except CannotSchedule as e:
+                    if not (sch.waiting or sch.auto_waiting):
                         raise
                     # the request at the head of the queue can never be admitted (it needs more
                     # KV than the pools hold): answer it and go on
@@ -328,10 +349,11 @@ class EngineLoop:
             stats["retractions"] = sch.num_retractions
             stats["kv_truncations"] = sch.num_kv_truncations
             stats["gc_seconds"], stats["gc_longest_pause_seconds"] = self._gc.seconds, self._gc.longest
-            if out:
+            if out or not sch.has_work():  # (the last step may hand over nothing and still free rows)
                 stats["kv_free_tokens"] = runner.token_allocator.available_size()
                 cache = sch.tree_cache
                 stats["kv_cached_tokens"] = cache.total_size() if hasattr(cache, "total_size") else 0
+            if out:
                 self._out = []
                 if self.sink is not None:
                     self.sink(out)

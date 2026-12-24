@@ -39,6 +39,7 @@ import triton.language as tl
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
 from simpleloop.kernels.triton_ops import _pdl_wait, _prefetch_l2, _round_to, pdl
+from simpleloop.kernels import scratch_dict
 from simpleloop.kernels import triton_ops as T_OPS
 
 try:
@@ -1996,7 +1997,7 @@ def _align_place_kernel(Ids, Rank, Start, SortedIds, tk, BLOCK: tl.constexpr, US
     tl.store(SortedIds + tl.load(Start + e, mask=m, other=0) + tl.load(Rank + i, mask=m, other=0), i, mask=m)
 
 
-_ALIGN_COUNTERS: dict = {}
+_ALIGN_COUNTERS: dict = scratch_dict()
 
 
 def _align_counters(device, num_experts: int) -> torch.Tensor:

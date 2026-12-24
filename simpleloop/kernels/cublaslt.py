@@ -227,8 +227,8 @@ _PLANS: dict[tuple, _Plan] = {}
 # Devices whose engine replays graphs on two streams at once (side-stream prefill graphs beside decode graphs,
 # ``prefill_side_stream``): the one workspace of a device is shared by its streams, so plans that need one are refused
 # there (the callers fall back to cuBLAS's default, the same bits). B200's plans need none; H200's take 4 bytes, and
-# H200 runs no side stream by default. Set by each engine at start-up for its device (one engine per process; the
-# latest engine on a device decides).
+# H200 runs no side stream by default. Set by the engine that has the device: at its start-up, and with every turn it
+# takes there (``Engine._take_over``).
 _OVERLAP: set[int] = set()
 
 
@@ -238,6 +238,8 @@ def streams_overlap(dev: int, overlap: bool = True) -> None:
     with _LOCK:
         if not overlap:
             _OVERLAP.discard(dev)
+            return
+        if dev in _OVERLAP:
             return
         _OVERLAP.add(dev)
         for key in [k for k, p in _PLANS.items() if k[0] == dev and p.ws_size > 0]:

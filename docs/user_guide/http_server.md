@@ -80,7 +80,7 @@ A field that the engine implements is validated and used. A field that it does n
 | `kv_policy` | accepted only when it names the policy the server runs: the policy sizes the KV pool, so it is chosen at start-up (`--kv-policy`) |
 | `top_k`, `min_p`, `stop_token_ids`, `ignore_eos` | as in [sampling parameters](../reference/sampling_params.md) |
 | `skip_special_tokens` | default `true`: special tokens are left out of the text |
-| `add_generation_prompt`, `chat_template_kwargs` (chat) | passed to the chat template |
+| `add_generation_prompt`, `chat_template_kwargs` (chat) | passed to the chat template (the tokenizer's own arguments, such as `truncation`, are refused) |
 | `add_special_tokens` (completions) | default `true`: the tokenizer adds its special tokens to a text prompt |
 
 **Refused unless neutral:**
@@ -131,7 +131,7 @@ curl http://127.0.0.1:30000/generate -d '{"text": "The capital of France is",
 
 - **Request:** `text` (a string or a list) or `input_ids` (a list of token ids or a list of lists), `sampling_params` (the fields of [`SamplingParams`](../reference/sampling_params.md), plus `stop` and `skip_special_tokens`), `stream`, and for a model that takes images `image_data` (one entry per prompt; for a single prompt its image or list of images, whatever `n`; [Image inputs](multimodal.md#over-http)).
 - **Response:** `{"text", "output_ids", "meta_info"}`, a list of them for a list of prompts or `n > 1`. `meta_info` has `id`, `prompt_tokens`, `completion_tokens`, `cached_tokens`, `finish_reason` (`{"type": "stop", "matched": ...}` or `{"type": "length", "length": ...}` with the prompt's budget), `loop_schedule`, and `output_token_logprobs` with `return_logprob`.
-- **Stream:** each event has the text so far (cumulative, as SGLang's), the token ids added since the last event, and `meta_info` with the counts so far; `finish_reason` is `null` until the last event.
+- **Stream:** each event has the text so far (cumulative, as SGLang's), the token ids added since the last event, and `meta_info` with the counts so far; `finish_reason` is `null` until the last event. A client that reads slower than the engine generates gets fewer events, each with the tokens of several steps.
 
 ## Cancellation and limits
 
@@ -139,7 +139,7 @@ curl http://127.0.0.1:30000/generate -d '{"text": "The capital of France is",
 - **Queue bound.** Up to `max_running_requests` requests decode at once; `--max-queued-requests` more may wait (default: 16 × `max_running_requests`). A request beyond that is answered 429 with `Retry-After: 1`.
 - **Context.** A prompt that leaves no room for one output token is refused (400 `context_length_exceeded`).
 - **Vocabulary.** A prompt's token ids, given as ids or produced by the server's tokenizer or chat template, must index the model's input embedding: an id outside it is refused (400), which also catches a tokenizer that does not match the checkpoint (`--tokenizer-path`, added tokens).
-- **Shutdown.** On SIGINT / SIGTERM the server stops accepting, lets running requests finish for `--timeout-graceful-shutdown` seconds (30), then aborts what is left: a stream then ends with an `error` event and `[DONE]`.
+- **Shutdown.** On SIGINT / SIGTERM the server stops accepting, lets running requests finish for `--timeout-graceful-shutdown` seconds (30), then aborts what is left: a stream then ends with an `error` event and `[DONE]`, a request without a stream with a 503.
 - **Errors** have OpenAI's shape: `{"error": {"message", "type", "param", "code"}}`. 400 a bad or unsupported field, 401 a wrong API key, 404 an unknown model or path, 405 a wrong method for the path, 413 a body over 64 MiB, 429 the queue bound, 500 an engine or server failure, 503 starting or shutting down.
 
 ## Metrics
@@ -170,7 +170,7 @@ curl http://127.0.0.1:30000/generate -d '{"text": "The capital of France is",
 - **One message per scheduler step.** The two exchange plain data: requests as token ids in, and once per step the tokens every request gained. With 256 concurrent streams the front is woken once per step, not once per token; it detokenizes and frames the whole step in one pass, and each stream's handler writes what was framed for it.
 - **Two processes by default** (`engine_process`). The messages are pickled over a pipe, and the front's work per token never holds the interpreter lock the scheduler needs between two launches. `--no-engine-process` runs the engine on a thread of the server's process instead, with the same messages.
 - **A burst is a backlog.** A request that arrives while others decode is normally scheduled as an arrival: its prefill is interleaved with their decode steps, one prompt at a time, to keep their inter-token gaps short ([Chunked prefill and retraction](kv_cache.md#chunked-prefill-and-retraction)). An offline batch sent as a thousand HTTP requests arrives over tens of milliseconds, so a request that finds at least `burst_queue` requests waiting (default `max_running_requests // 4`) is scheduled as part of a backlog: prefill first, in full batches, as `Engine.generate` schedules a batch.
-- **Start-up.** Besides the CUDA graphs, the engine picks the LM head's GEMM kernel for every batch of up to 32 rows before `/health` turns ready (every engine does, offline too). A kernel timed at first use, when a batch of that size first computes logits, stalled every running request for 0.1-0.15 s (B200), and over HTTP the request counts of prefill batches follow the arrivals. The choices are kept in the [kernel cache](../design/autotuning.md#the-kernel-cache), so later starts of the server skip the timing.
+- **Start-up.** Besides the CUDA graphs, the engine chooses its GEMM kernels before `/health` turns ready (every engine does, offline too): for the graphs' batch sizes, and where eager forwards time new shapes (no CUDA graphs, several devices, speculative decoding) for an LM head of every batch of up to 32 rows. A kernel timed at first use, when a batch of that size first computes logits, stalled every running request for 0.1-0.15 s (B200), and over HTTP the request counts of prefill batches follow the arrivals; a one-device engine with graphs runs such a batch's logits on cuBLAS instead. The choices are kept in the [kernel cache](../design/autotuning.md#the-kernel-cache), so later starts of the server skip the timing.
 - **No web framework.** The front is a plain ASGI application (`simpleloop/entrypoints/http_server.py`): uvicorn parses HTTP, the application routes eight paths and checks requests field by field. `simpleloop/entrypoints/engine_loop.py` documents the messages between the front and the engine.
 
 ## Cost of the HTTP layer

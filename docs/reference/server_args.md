@@ -13,7 +13,7 @@ The [HTTP server](../user_guide/http_server.md)'s launcher takes every field as 
 | `model_path` | required | a local checkpoint directory or a Hugging Face Hub repository id |
 | `tokenizer_path` | `None` | where the tokenizer is loaded from; `None` means `model_path` |
 | `load_format` | `"auto"` | `"auto"`: the safetensors in `model_path`. `"dummy"`: random weights, for tests and benchmarks |
-| `dtype` | `"auto"` | `"auto"`: the checkpoint's `torch_dtype` on GPU (bf16 when absent), float32 on CPU. Or one of `"bfloat16"`, `"float16"`, `"float32"`, and `"float64"` (for numerical debugging) |
+| `dtype` | `"auto"` | `"auto"`: the checkpoint's `torch_dtype` on GPU (bf16 when absent), float32 on CPU. Or one of `"bfloat16"`, `"float16"`, `"float32"`, and `"float64"` (for numerical debugging). Inkling 2 / TML on a GPU: `"bfloat16"`, or `"float32"` (slower: its experts run on the Triton kernels); `"float16"` and `"float64"` are refused unless `disable_fused_kernels=True` |
 | `device` | `"auto"` | `"auto"`: CUDA if available, else CPU. Or a torch device string such as `"cuda"`, `"cuda:1"`, `"cpu"` or `"mps"` ([one GPU of several](../user_guide/multi_gpu.md#one-engine-per-gpu)) |
 | `seed` | `0` | seed for dummy weights and for sampling |
 | `skip_tokenizer_init` | `False` | do not load a tokenizer: requests pass `input_ids`, and results have no `text` |

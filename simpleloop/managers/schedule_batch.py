@@ -239,6 +239,18 @@ def kv_needs(runner, reqs: list[Req], new_lens: list[int], sparse: bool = False)
     return needs
 
 
+def free_rows_past(runner, req: Req, keep: int) -> None:
+    """Give back the rows of positions [keep, ``req.kv_committed_len``) that ``req`` owns in every family (a windowed
+    family's from ``win_start`` on: rows before it went back as they left the window) and leave it with ``keep`` committed
+    rows. Pages past them (page size above 1) go back with the request's others (``cache_finished_reqs``)."""
+    end = req.kv_committed_len
+    for g, alloc in enumerate(runner.allocators):
+        start = max(keep, req.win_start[g]) if g and req.win_start else keep
+        if end > start and alloc.page_size == 1:
+            alloc.free(runner.req_to_token_pool.tables[g][req.req_pool_idx, start:end].clone())
+    req.kv_committed_len = min(end, keep)
+
+
 def kv_slots_needed(allocator, reqs: list[Req], new_lens: list[int]) -> int:
     """Allocator slots that appending ``new_lens[i]`` tokens to ``reqs[i]`` consumes
     (tokens with page size 1; whole new pages otherwise)."""

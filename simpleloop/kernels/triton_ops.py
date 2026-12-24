@@ -109,6 +109,18 @@ def _pdl_wait(USE_PDL: tl.constexpr):
         gdc_launch_dependents()  # let the next kernel start its prologue
 
 
+@triton.jit
+def release_dependents(NT: tl.constexpr):
+    """Let the next kernel start, for a kernel (of NT threads a program) whose stores so far that kernel loads before its
+    own wait: the trigger alone does not order them (the next kernel read what was there before, beside a second stream that
+    loads the memory). "A release fence preceding a griddepcontrol.launch_dependents in program-order synchronizes with the
+    start of a dependent grid" (PTX ISA, griddepcontrol; gpu scope, one memory synchronization domain)."""
+    tl.debug_barrier()  # every thread's stores before any thread's fence and trigger
+    tl.inline_asm_elementwise("fence.release.gpu; mov.b32 $0, $1;", "=r,r", [tl.arange(0, NT)], dtype=tl.int32,
+                              is_pure=False, pack=1)
+    gdc_launch_dependents()
+
+
 # --------------------------------------------------------------------------- KV indices
 @triton.jit
 def _kv_indices_kernel(

@@ -32,6 +32,8 @@ import platform
 import threading
 import time
 
+from simpleloop.utils.device import CAPTURE_MODE
+
 PROFILE_KIND = "hardware"
 
 # Profiles of the machines the defaults were tuned on (this profiler, 2026-12-09): the rules of
@@ -282,12 +284,12 @@ def _launches(dev) -> dict:
     # (no eager kernel on another stream before this: on H200 one such kernel slows every later launch of the
     # process by ~0.2 us, which is what these numbers measure; the capture below runs nothing)
     g = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g):
+    with torch.cuda.graph(g, capture_error_mode=CAPTURE_MODE):
         for _ in range(400):
             torch.add(y, 1, out=y)
     out["graph_kernel_us"] = round(1e6 * _best(g.replay, 20, sync) / 400, 3)
     g1 = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(g1):
+    with torch.cuda.graph(g1, capture_error_mode=CAPTURE_MODE):
         torch.add(y, 1, out=y)
     t = time.perf_counter()
     for _ in range(500):

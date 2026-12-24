@@ -671,7 +671,7 @@ def test_cuda_trtllm_fused_route_matches_three_launches(fmt, monkeypatch):
     on both sides of every boundary (one token: no waiting; 8 / 9: router GEMV / GEMM; token tiles 8
     and 16; 64: the last mask bit; 65: back to three launches), with and without the selection
     bias, with every token routed alike (full segments), twice in a row (the launch's words are
-    cleared), and with the dependent launch started early or at exit. Inkling 2 Mini's shapes
+    cleared). Inkling 2 Mini's shapes
     (hidden 2304, 128 experts, top-8): the kernel's layouts and the order of the 8-score sum
     depend on them."""
     from simpleloop.kernels import trtllm_moe as T
@@ -687,9 +687,8 @@ def test_cuda_trtllm_fused_route_matches_three_launches(fmt, monkeypatch):
     rw_neg[:, 0] = -1.0  # with x[:, 0] = 4: every logit about 4 lower, the top ones negative
     rb = (torch.randn(E, generator=g) * 0.1).cuda()
 
-    def run(x, router, bias, fused, early=True):
+    def run(x, router, bias, fused):
         monkeypatch.setattr(T, "_FUSED_ROUTE", fused)
-        monkeypatch.setattr(T, "_FUSED_ROUTE_EARLY", early)
         down, rows, (ids, wts) = T.trtllm_moe(x, router, bias, TOPK, 8.0, w13, w2, 4.0, 25.0, return_routing=True)
         assert rows.unique().numel() == x.shape[0] * TOPK
         return down[rows.long()].clone(), ids.clone(), wts.clone()
@@ -706,8 +705,8 @@ def test_cuda_trtllm_fused_route_matches_three_launches(fmt, monkeypatch):
             router = rw_neg if trial == 3 else rw
             for bias in (rb, None):
                 d0, i0, w0 = run(x, router, bias, False)
-                for early in (True, True, False):
-                    d1, i1, w1 = run(x, router, bias, True, early)
+                for _ in range(2):
+                    d1, i1, w1 = run(x, router, bias, True)
                     assert torch.equal(i0, i1), (tokens, trial)
                     assert torch.equal(w0.view(torch.int32), w1.view(torch.int32)), (tokens, trial)
                     assert torch.equal(d0.view(torch.int16), d1.view(torch.int16)), (tokens, trial)

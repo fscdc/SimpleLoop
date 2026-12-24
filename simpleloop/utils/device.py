@@ -9,11 +9,31 @@ PyTorch's caching host allocator keeps the pinned block alive until the copy is 
 
 from __future__ import annotations
 
+import threading
+
 import torch
 
 
 def _cuda(device) -> bool:
     return torch.device(device).type == "cuda"
+
+
+# How every CUDA graph is captured: what other threads do meanwhile is no error. PyTorch's default ("global") makes their
+# CUDA calls that a capture could not hold fail, and the capture with them: an engine that serves on another GPU from its own
+# thread. (An engine captures and runs on one thread, and no other engine runs on its GPU then: ``device_turns``.)
+CAPTURE_MODE = "thread_local"
+
+_TURNS: dict[int, "threading.RLock"] = {}  # CUDA device index -> the lock of the engine that runs there
+
+
+def device_turns(devices) -> list:
+    """The locks of the CUDA devices among ``devices``, in one order for every caller. One engine of a process runs on a
+    device at a time (``Engine._on_devices``, ``hold_devices``): the kernels' scratch (counters, sync words) is per device, not per
+    engine, so the launches of two engines, each driven by a thread of its own, would interleave on the device and read
+    each other's (two engines generating at once on one GPU ended in illegal memory accesses). Re-entrant: one thread's
+    launches do not interleave."""
+    index = {d.index for d in map(torch.device, devices) if _cuda(d)}  # (``_pick_device``: every engine's has one)
+    return [_TURNS.setdefault(i, threading.RLock()) for i in sorted(index)]
 
 
 def pinned(data, dtype: torch.dtype) -> torch.Tensor:
@@ -44,6 +64,17 @@ def h2d(data, dtype: torch.dtype, device) -> torch.Tensor:
         t = data if isinstance(data, torch.Tensor) else torch.tensor(data, dtype=dtype)
         return t.to(device=device, dtype=dtype)
     return pinned(data, dtype).to(device, non_blocking=True)
+
+
+def make_blas_handles(devices) -> None:
+    """The calling thread's cuBLAS handle on each CUDA device of ``devices``: before a graph is captured there. A
+    handle is per thread and device, made by the thread's first cuBLAS call on it, which fails while a stream captures
+    (CUBLAS_STATUS_NOT_INITIALIZED): a graph captured without warm-up runs by a thread that has not run cuBLAS yet (the
+    engine built on one thread and served from another, its first graph captured on first use)."""
+    for d in devices:
+        if _cuda(d):
+            with torch.cuda.device(d):
+                torch.cuda.current_blas_handle()
 
 
 def copy_h2d(dst: torch.Tensor, data, dtype: torch.dtype) -> torch.Tensor:

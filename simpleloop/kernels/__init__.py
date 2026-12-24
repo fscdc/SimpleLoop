@@ -24,6 +24,25 @@ _enabled = True
 # ``set_fused_kernels`` call (a test, an oracle), which chooses for every engine
 _setter: object | None = None
 _HALF = (torch.float16, torch.bfloat16)
+_SCRATCH: list[dict] = []  # the kernels' per-device scratch (``scratch_dict``)
+
+
+def scratch_dict() -> dict:
+    """A kernel module's per-device scratch tensors by key: counters and sync words that each call leaves zeroed for the
+    next (``zero_scratch``)."""
+    _SCRATCH.append({})
+    return _SCRATCH[-1]
+
+
+def zero_scratch(devices) -> None:
+    """Zero the scratch tensors of ``devices`` (idle ones) again: a call stopped between the launch that counts and the one
+    that leaves the counters zeroed (an exception, an interrupt) would spoil the next call's. Not other devices': an engine
+    of its own may run there."""
+    idle = {(d.type, d.index or 0) for d in map(torch.device, devices)}
+    for tensors in tuple(_SCRATCH):
+        for t in tuple(tensors.values()):  # (another GPU's thread may add its own meanwhile)
+            if (t.device.type, t.device.index or 0) in idle:
+                t.zero_()
 
 
 def set_fused_kernels(enabled: bool, setter: object | None = None) -> None:
