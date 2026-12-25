@@ -1,0 +1,19 @@
+{
+  "task": "LoopMap multi-view 3D reconstruction",
+  "source": "https://raw.githubusercontent.com/yyfz/Pi3/a65e87ee9fb84ee4fd7a15ff8d8a26d16119da99/examples/gradio_examples",
+  "frame_shape": [384, 672, 3],
+  "scenes": {
+    "house": {
+      "views": 8,
+      "mp4_sha256": "a77b5e44ac7db0e8d1393ef727ef840580bbd3b61fab9b33f6e1df208a7f804f"
+    },
+    "valley": {
+      "views": 11,
+      "mp4_sha256": "01a0b3d4eafc9d012b59f120e408a909ea4f9ab0e2f01f144d24e34af245e129"
+    },
+    "parkour": {
+      "views": 6,
+      "mp4_sha256": "1618c992c2f87fe019e90e489457cec0b0e2bcbc8e27768cd36a08fdf7e923db"
+    }
+  }
+}

@@ -11,6 +11,10 @@ On CPU, the CUDA-only tests are skipped. Some CUDA tests need a specific archite
 
 Every pull request and every push to main runs the CPU suite on GitHub Actions (`.github/workflows/tests.yml`) twice: on Python 3.13 with the torch and transformers versions the GPU suite is run with, and on the oldest versions the package supports (Python 3.11, torch 2.15.0, transformers 5.24.0).
 
+## LoopMap 3D reconstruction
+
+`tests/test_scenes.py` compares fixed and adaptive inference with the official LoopMapper on three Pi3 video sequences. See `tests/data/loopmap/README.md` for input preparation and checkpoint setup. These six optional CUDA tests run offline. The separate HM3D evaluation used 16 locally rendered scenes. `tests/data/loopmap/hm3d_views.csv` records the 128 RGB images in model input order.
+
 ## Two kinds of oracle
 
 ### Model math

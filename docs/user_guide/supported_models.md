@@ -1,5 +1,8 @@
 # Supported models
 
+For single-scene 3D reconstruction, see [LoopMap](#loopmap-3d-reconstruction) below.
+The table lists language models supported by `Engine`.
+
 | Model | Vendor | Checkpoint | `architectures` | Depth | Notes |
 |---|---|---|---|---|---|
 | Ouro-1.4B | ByteDance Seed | `ByteDance/Ouro-1.4B` | `OuroForCausalLM` | default 4, trained range 1–4 | carries an exit gate; per-token exit is not served yet |
@@ -85,6 +88,68 @@ equals it bit for bit at depths 1–3 (prefill logits and 9 x 64 greedy tokens, 
 | Qwen3-30B-A3B-Base | trtllm-gen, Triton grouped expert GEMMs | 1.2e-4, 99.84% | 1.8e-4, 99.87% |
 
 The checks of Ouro, Dory, Nanbeige, IQuest and Inkling 2 Mini are reproducible with `scripts/check_real_model.py` (`--arch ouro|dory|nanbeige|iquest|inkling`; [Testing](../developer_guide/testing.md#real-weight-checks)). The SenseNova-Loop-9B comparison and the retrofit sources' comparison against HF are not in the repository; the retrofits' identity check is `scripts/check_retrofit_identity.py`.
+
+## LoopMap 3D reconstruction
+
+`LoopRunner.run_refinement` runs non-autoregressive models on one input at a time.
+For [LoopMap](https://github.com/facebookresearch/loopmap), that input is a set of
+views of one scene. The runner encodes the views once, updates the scene latent
+at each pass and decodes geometry once at the final depth. This Python API runs
+on one device and bypasses the text scheduler and KV cache.
+
+Install SimpleLoop first. LoopMap is optional and has its own
+[research license](https://github.com/facebookresearch/loopmap/blob/main/LICENSE).
+Request access to [facebook/loopmap](https://huggingface.co/facebook/loopmap)
+and authenticate with Hugging Face, or use a local checkpoint. The adapter uses
+version-specific refinement methods, so install the tested revision.
+
+```bash
+python -m pip install "git+https://github.com/facebookresearch/loopmap.git@7f1723b2d8b5a0f3895d989c10513406e456e738"
+```
+
+```python
+from loopmap import LoopMap, load_images
+from simpleloop.loop.runner import LoopRunner
+from simpleloop.models.loopmap import LoopMapAdapter
+
+model = LoopMap.from_pretrained("facebook/loopmap", device="cuda").eval()
+images = load_images(["view1.jpg", "view2.jpg"])
+runner = LoopRunner()
+scene = runner.run_refinement(LoopMapAdapter(model), images, num_loops=4)
+print(scene.refinement_steps, scene.camera_to_world.shape, scene.depth.shape)
+
+# With a cutoff, num_loops caps the number of passes.
+adaptive = LoopMapAdapter(model, cutoff=0.2)
+scene = runner.run_refinement(adaptive, images, num_loops=16)
+```
+
+The input is float RGB in `[0, 1]` with shape `[views, 3, height, width]` and
+patch-aligned dimensions. The result is LoopMap's `Reconstruction`, with OpenCV
+`camera_to_world` poses relative to the first view, `intrinsics` at inference
+resolution, camera Z `depth`, world `points` and the actual `refinement_steps`.
+Scale is arbitrary. With LoopMap installed, `python -m pytest -q tests/test_refinement.py`
+compares a small random model against the official mapper offline.
+
+The results equal `LoopMapper.loop`'s bit for bit in each of LoopMap's schedules.
+To use the memory-efficient or accelerated schedule, configure the model through
+`LoopMapper(model, accelerate=..., memory_efficient=...)` and pass `mapper.model`.
+A pass that cannot be the endpoint keeps no dense cached layers. In the standard
+schedule the adapter runs the aggregator itself. It computes the patch RoPE once
+per call and casts the aggregator's linear weights to the autocast dtype once,
+where LoopMap casts them again in every pass. The cast weights stay with the model
+(about 1.2 GB in bf16 at LoopMap's default size) until
+`simpleloop.models.loopmap.clear_cache(model)` frees them.
+
+`LoopMapAdapter(model, cuda_graph=True)` replays a CUDA graph for each pass of the
+standard schedule on CUDA. The graphs are captured at the first call with a given
+input shape, and each model keeps those of its latest shape. They pay off over
+repeated calls with the same number of views and resolution.
+
+To adapt another looped 3D model, implement the `RefinementModel` protocol in
+`simpleloop/loop/runner.py`. `encode(inputs, num_loops)` creates per-call state
+with the requested budget. `loop_step(state, loop_idx)` updates it in place and
+returns whether to stop after this zero-based iteration. `decode(state, num_loops)`
+receives the actual number of completed passes.
 
 ## Notes per model
 
