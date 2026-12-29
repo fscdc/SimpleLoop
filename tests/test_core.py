@@ -418,7 +418,7 @@ def test_cuda_major_is_torchs_answer_asked_once_per_device(monkeypatch):
 def test_host_cdiv_and_next_power_of_2_are_tritons():
     """``triton_ops.cdiv`` / ``next_power_of_2``: Triton's own functions called without their constexpr wrapper (the
     host code of the kernels' launches), the same values everywhere, zero and negative arguments included."""
-    import triton
+    triton = pytest.importorskip("triton")  # not installed with the CPU wheel of torch
 
     from simpleloop.kernels.triton_ops import cdiv, next_power_of_2
 

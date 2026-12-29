@@ -548,6 +548,7 @@ def test_message_gate_products_keep_bmms_bits(dev):
     """The message gates' batched products (``inkling_triton._bmm``: ``torch.bmm`` into an output of its own, which
     skips the Python router torch keeps in front of ``aten::bmm``) give ``torch.bmm``'s values bit for bit, in the
     shapes and layouts the gates take (a slice of the stacked gate inputs, the transposed down / up weights)."""
+    pytest.importorskip("triton")  # the module imports Triton (not installed with the CPU wheel of torch)
     from simpleloop.kernels import inkling_triton as K
 
     g = torch.Generator(device="cpu").manual_seed(0)
