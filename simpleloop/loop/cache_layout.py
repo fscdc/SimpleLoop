@@ -135,6 +135,39 @@ class CacheLayout:
         """All bound visits as (layer_id, loop_idx, slot)."""
         return [(layer, loop, slot) for (layer, loop), slot in self._visits.items()]
 
+    def pass_stacks(self) -> tuple[list[list[int]], list[list[int]]]:
+        """(KV, state) slots of each layer (and state kind) that owns a slot of its own per pass, in pass order:
+        the slots a pool may keep stacked (``LoopKVPool(stacked=True)``). Layers visited once, and layouts whose
+        passes share or read slots, have none."""
+        def stacks(visits):
+            by_key: dict = {}
+            for key, slot in visits.items():
+                by_key.setdefault(key[:1] + key[2:], {})[key[1]] = slot
+            out = []
+            for _, passes in sorted(by_key.items()):
+                slots = [passes.get(p) for p in range(len(passes))]
+                if len(slots) > 1 and None not in slots and len(set(slots)) == len(slots):
+                    out.append(slots)
+            return out
+
+        if self._read_only or self._extra_reads:
+            return [], []
+        return stacks(self._visits), stacks(self._state_visits)
+
+    def unstacked(self, layer_ids: Iterable[int]) -> list[str]:
+        """Visits of the layers ``layer_ids`` whose passes do not each own a slot of one stack (``pass_stacks``): "layer
+        L KV" / "layer L state K". A mixed-stage pass (``loop/stage.py``) reaches every pass through the pass-0 slot
+        of a stack, so it needs none."""
+        kv, state = self.pass_stacks()
+        kv_heads, state_heads = {s[0] for s in kv}, {s[0] for s in state}
+        out = []
+        for lid in layer_ids:
+            if self._visits.get((lid, 0)) not in kv_heads:
+                out.append(f"layer {lid} KV")
+            out += [f"layer {lid} state {kind}" for (layer, loop, kind), slot in self._state_visits.items()
+                    if layer == lid and loop == 0 and slot not in state_heads]
+        return out
+
     @property
     def num_slots(self) -> int:
         return len(self.slots)

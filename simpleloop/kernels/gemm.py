@@ -29,7 +29,7 @@ the engine's warm-up forward runs every captured batch size eagerly first. Shape
 seen inside an eager forward of a one-device engine with CUDA graphs (``no_tuning``,
 ``ModelRunner.eager_gemms``) run cuBLAS there instead of being timed (a shape
 ``UNTIMED`` lists takes its listed algorithm there too, see below): a prefill's logits for M = its
-request count, a decode step of a batch past the graphs. A timing there (0.1-0.2 s on B200)
+request count, a decode or stage step of a batch past the graphs. A timing there (0.1-0.2 s on B200)
 stalls every running request. The other engines time a shape at first use, and choose the LM head's
 kernel for 1 .. ``MAX_M`` rows at start-up (``ModelRunner._warm_logits``).
 Only inference uses this path: with autograd on, or off CUDA, it is ``F.linear``.
@@ -298,6 +298,14 @@ def _run(backend: str, x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 TIMING_BUDGET_S = 3e-3
 
 
+@functools.cache
+def _timing_stream(device_index: int):
+    """The stream that every timing on the device is captured on. FlashInfer keeps a workspace of 40 MiB for each stream its
+    kernels have run on: with a stream of its own for each timing, a first start left one on every stream of PyTorch's pool
+    (1.2 GiB, which TML with stage graphs at 5 loops then lacked)."""
+    return torch.cuda.Stream(device_index)
+
+
 def _graph_us(fn, reps: int = 10, iters: int = 20, weights: list | None = None) -> float:
     """us per call of ``fn()`` in a CUDA graph of ``reps`` calls; with ``weights``, ``fn(w)``
     over the copies in turn (each call reads its weight from HBM, as a decode step does)."""
@@ -311,7 +319,7 @@ def _graph_us(fn, reps: int = 10, iters: int = 20, weights: list | None = None) 
     # (fork online-h200 and fork autotune-r4, 2026-12-03). Captures and replays on another stream do not.
     calls[0]()
     calls[-1]()
-    stream = torch.cuda.Stream()
+    stream = _timing_stream(torch.cuda.current_device())
     stream.wait_stream(torch.cuda.current_stream())
     graph = torch.cuda.CUDAGraph()
     # (on a stream of this device: torch.cuda.graph's default capture stream is one stream for
@@ -1157,3 +1165,43 @@ def _listed(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor | None:
 def tuned_choices() -> dict[tuple, str]:
     """(M, N, K, device) -> backend, for logs and benchmarks."""
     return dict(_CHOICE)
+
+
+# Every this many rows, the start-up's first uses of the kernels cuBLAS picks for an eager forward's products
+# (``warm_up_rows``); 0: none
+WARM_ROWS_STEP = int(os.environ.get("SIMPLELOOP_WARM_ROWS", "64"))
+
+
+def warm_up_rows(products, step: int | None = None) -> tuple[int, float]:
+    """Run each of ``products`` at every ``step``-th row count of its range and at its last, so that eager forwards
+    find the kernels cuBLAS picks for their row counts loaded. Returns (products run, seconds).
+
+    cuBLAS picks a kernel per (M, N, K), and over the row counts of prefill forwards that is dozens of kernels per
+    weight, some for a few row counts only (B200, cuBLAS 13.4, its nvjet kernels: TML's attention projections take
+    32-89 over 257-16384 rows, its products 457 in all). It loads a kernel at its first use, and the load waits for
+    the device's queue: about 2 ms at an idle device, but behind the steps an eager forward is queued after the host
+    waits for all of them (48 ms behind 50 ms queued), and the GPU then idles while the host launches again.
+    ``CUDA_MODULE_LOADING`` does not change it (cuBLAS loads its kernels itself). TML's first offline load of 512
+    requests in a process met 71 new kernels, 0.92 s of host time and about 0.5 s of its 14.9 s; a repeat met none.
+
+    ``products``: (run, rows) pairs, ``run(m)`` issuing one product at ``m`` rows the way an eager forward does (in
+    the forward's GEMM context, ``ModelRunner.eager_gemms``; the model's ``prefill_products``), ``rows`` the range of
+    row counts it can take. Every 64th row count from the first reaches the kernels of 98% of the row counts (each
+    count weighted alike; TML, B200): 1,796 products in 0.67 s of start-up, and the first offline load ran in 14.37 s
+    instead of 15.02 (a repeat: 14.18); some kernels serve single row counts, so no step short of 1 reaches them all.
+    The kernels and bits of every product stay as they were; only the time of the loads moves. ``step``: None,
+    ``WARM_ROWS_STEP``."""
+    step = WARM_ROWS_STEP if step is None else step
+    if step <= 0 or not products:
+        return 0, 0.0
+    t, n = time.perf_counter(), 0
+    with torch.no_grad():
+        for run, rows in products:
+            if len(rows) == 0:
+                continue
+            for m in (*rows[::step], *([rows[-1]] if (len(rows) - 1) % step else [])):
+                run(m)
+                n += 1
+    if torch.cuda.is_initialized():
+        torch.cuda.synchronize()
+    return n, time.perf_counter() - t

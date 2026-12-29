@@ -36,7 +36,13 @@ class LoopRunner:
         """``run`` from loop ``start`` on: ``state`` is what loops ``[0, start)`` left over ``fb``'s tokens
         (``run_loops``), each request runs on to its own depth (``fb.num_loops``, at least ``start``), then
         the coda. A request whose depth is decided after its first loops (``num_loops="auto"``) resumes here."""
-        for loop_idx in range(start, max(fb.num_loops)):
+        return model.coda(self.run_range(model, fb, state, start, max(fb.num_loops)), fb)
+
+    def run_range(self, model: "LoopCausalLM", fb: "ForwardBatch", state: LoopState, start: int,
+                  stop: int) -> LoopState:
+        """Loops ``[start, stop)`` of ``run_from``: each request only up to its own depth, the coda not run. A
+        prefill forward run a loop at a time (``ModelRunner.prefill_pieces``) gives the state ``run_from`` would."""
+        for loop_idx in range(start, stop):
             n_active = fb.num_active(loop_idx)
             if n_active == fb.batch_size:
                 state = model.loop_step(state, loop_idx, fb)
@@ -55,7 +61,7 @@ class LoopRunner:
                 continue
             head = model.loop_step({k: v[:n_tok] for k, v in state.items()}, loop_idx, view)
             state = {k: _rejoin(head[k], v[n_tok:]) for k, v in state.items()}
-        return model.coda(state, fb)
+        return state
 
     def run_masked(self, model: "LoopCausalLM", fb: "ForwardBatch", views: list["ForwardBatch"],
                    active: torch.Tensor) -> torch.Tensor:

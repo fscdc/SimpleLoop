@@ -32,7 +32,9 @@ class Req:
     kv_committed_len: int = 0  # leading tokens of fill_ids whose KV is in the row
     prefix_indices: torch.Tensor = field(default_factory=lambda: torch.empty(0, dtype=torch.int64))
     last_node: Any = None
-    cached_prefix_len: int = 0  # prompt tokens served from the prefix cache (stats)
+    cached_prefix_len: int = 0  # prompt tokens served from the prefix cache, at its first admission (stats)
+    retracted: bool = field(default=False, repr=False, compare=False)  # it gave its KV back once and was queued again
+    order: int = field(default=0, repr=False, compare=False)  # its place among all requests queued (``Scheduler.add_request``)
     # page_size > 1: page ids backing positions [0, len(kv_pages) * P), host side; the
     # first len(prefix_indices) // P are shared prefix-cache pages, the rest are owned
     kv_pages: list[int] = field(default_factory=list)
@@ -72,6 +74,11 @@ class Req:
     # continue-scores once it has decided (``Scheduler._run_auto``)
     auto_depth: bool = False
     depth_scores: list[float] | None = None
+    # ``depth_schedule="carry"`` (``loop/stage.py``): loop passes done of the token in progress at the end of the
+    # last stage step launched (0: at a token boundary). The request then owns the KV rows of positions
+    # [0, stage_rows_end(req)): its committed ones and, with a token in progress, that token's row at position
+    # ``kv_committed_len``, allocated and not committed (``alloc_stage_rows`` / ``free_rows_past``).
+    stage_phase: int = 0
 
     @property
     def depth_pending(self) -> bool:
@@ -128,6 +135,41 @@ class Req:
         self.win_pages = []
         self.win_locks = []
         self.state_sparse = []
+        self.stage_phase = 0
+
+
+class Unfinished:
+    """True while any of ``reqs`` has not ended, asked after every step (``while Unfinished(reqs): step()``, kept in a
+    name). A request never starts again once ended, so those found ended are not looked at again: ``all(r.finished for r
+    in reqs)`` looked at every ended one after every step (10k requests: 1.9 ms a step, CPU)."""
+
+    def __init__(self, reqs: list[Req]) -> None:
+        self.reqs, self.done = reqs, 0
+
+    def __bool__(self) -> bool:
+        reqs, i = self.reqs, self.done
+        while i < len(reqs) and reqs[i].finished:
+            i += 1
+        self.done = i
+        return i < len(reqs)
+
+
+class RowsTaken:
+    """The positions in ``reqs`` of those that took a request row (``add``: the scheduler's ``admit_hook``), in the order
+    they took one, each once (again after a retraction too): only they produce tokens, the others wait in the queue,
+    thousands deep near and past capacity, so a driver looks for outputs at ``active`` (and drops the ended ones from it)
+    instead of at every request after every step."""
+
+    def __init__(self, reqs: list[Req]) -> None:
+        self._where = {id(q): j for j, q in enumerate(reqs)}
+        self._seen = [False] * len(reqs)
+        self.active: list[int] = []
+
+    def add(self, req: Req) -> None:
+        j = self._where[id(req)]
+        if not self._seen[j]:
+            self._seen[j] = True
+            self.active.append(j)
 
 
 def request_depth(runner, num_loops: int | str | None) -> tuple[int, bool]:
@@ -178,12 +220,30 @@ def _win_trim(runner, g: int, req: Req, first_query: int) -> tuple[int, int] | N
     return None
 
 
+def _rows_at(segs: list[tuple]) -> torch.Tensor:
+    """[2, n] int64: (request row, position) of every row of ``segs`` ((row, (a, b)) or (row, positions)), in order. Ranges
+    alone (no sparse span) are built at once: two tensors per request were most of a decode step's host time in this
+    (TML, B200: 1.7 ms a step with 180 requests, cProfile)."""
+    if all(isinstance(p, tuple) for _, p in segs):
+        if all(p[1] - p[0] == 1 for _, p in segs):  # (a decode step: one position each)
+            return torch.tensor([[r for r, _ in segs], [p[0] for _, p in segs]], dtype=torch.int64)
+        rows = torch.tensor([r for r, _ in segs], dtype=torch.int64)
+        lo = torch.tensor([p[0] for _, p in segs], dtype=torch.int64)
+        n = torch.tensor([p[1] - p[0] for _, p in segs], dtype=torch.int64)
+        before = torch.cumsum(n, 0) - n  # (entries ahead of each range)
+        pos = torch.arange(int(n.sum()), dtype=torch.int64) + torch.repeat_interleave(lo - before, n)
+        return torch.stack([torch.repeat_interleave(rows, n), pos])
+    pos = [torch.arange(*p, dtype=torch.int64) if isinstance(p, tuple) else p for _, p in segs]
+    return torch.stack([torch.cat([torch.full((len(x),), r, dtype=torch.int64) for (r, _), x in zip(segs, pos)]),
+                        torch.cat(pos)])
+
+
 def trim_windows(runner, reqs: list[Req], first_queries: list[int]) -> None:
     """Return windowed rows that left every request's window to their allocators (of a sparse
     span, the rows it holds: ``state_rows.owned_positions``)."""
     ckpt = getattr(runner, "state_ckpt", None)
     for g in range(1, len(runner.allocators)):
-        rows, pos = [], []
+        segs = []  # (request row, positions: a range (a, b) or a tensor), in the requests' order
         for r, q in zip(reqs, first_queries):
             rng = _win_trim(runner, g, r, q)
             if rng is None:
@@ -191,12 +251,11 @@ def trim_windows(runner, reqs: list[Req], first_queries: list[int]) -> None:
             a, b = rng
             p = state_rows.owned_positions(ckpt, r, g, a, b)
             if p is None:
-                p = torch.arange(a, b, dtype=torch.int64)
-            if p.numel():
-                rows.append(torch.full((p.numel(),), r.req_pool_idx, dtype=torch.int64))
-                pos.append(p)
-        if rows:
-            idx = h2d(torch.stack([torch.cat(rows), torch.cat(pos)]), torch.int64, runner.device)
+                segs.append((r.req_pool_idx, rng))
+            elif p.numel():
+                segs.append((r.req_pool_idx, p))
+        if segs:
+            idx = h2d(_rows_at(segs), torch.int64, runner.device)
             runner.allocators[g].free(runner.req_to_token_pool.tables[g][idx[0], idx[1]])
     if ckpt is not None:
         for r in reqs:
@@ -239,16 +298,61 @@ def kv_needs(runner, reqs: list[Req], new_lens: list[int], sparse: bool = False)
     return needs
 
 
+def stage_rows_end(req: Req) -> int:
+    """The end of the KV rows a request owns under ``depth_schedule="carry"`` (positions [0, end) in every family, a
+    windowed family's from ``win_start``): its committed rows, and the row of its token in progress (``stage_phase``)."""
+    return req.kv_committed_len + bool(req.stage_phase)
+
+
+def alloc_stage_rows(runner, reqs: list[Req], counts: list[int]) -> None:
+    """KV rows in every family (page size 1) for ``counts[i]`` tokens of ``reqs[i]`` from ``stage_rows_end`` on,
+    written to the request tables: the tokens a stage step starts (``loop/stage.py``), whose inputs are sampled on
+    the device during the step. First the windowed rows no query from ``kv_committed_len`` on reads go back
+    (``kv_needs`` counted them; the scheduler made room for the rest)."""
+    assert all(a.page_size == 1 for a in runner.allocators)
+    if len(runner.allocators) > 1:
+        trim_windows(runner, reqs, [r.kv_committed_len for r in reqs])
+    total = sum(counts)
+    if not total:
+        return
+    rows = [r.req_pool_idx for r, n in zip(reqs, counts) for _ in range(n)]
+    pos = [stage_rows_end(r) + k for r, n in zip(reqs, counts) for k in range(n)]
+    idx = h2d([rows, pos], torch.int64, runner.device)
+    for g, alloc in enumerate(runner.allocators):
+        loc = alloc.alloc(total)
+        if loc is None:
+            raise RuntimeError(f"KV family {g} is out of rows")
+        runner.req_to_token_pool.tables[g][idx[0], idx[1]] = loc
+
+
+def free_unstarted_rows(runner, reqs: list[Req], starts: list[int], ends: list[int]) -> None:
+    """Give back the KV rows of positions [starts[i], ends[i]) of ``reqs[i]`` in every family (stage steps run with
+    page size 1): those ``alloc_stage_rows`` took for tokens that a stage step ended early did not start
+    (``StagePlan.cut``). No pass of the step reads or writes them. Unlike ``free_rows_past`` no windowed family's rows
+    are clamped at ``win_start``: these positions lie past the step's first, ``stage_rows_end`` at its launch, which is
+    at or past every ``win_start`` (a window trims only rows before a request's committed tokens)."""
+    assert all(not r.win_start or a >= max(r.win_start) for r, a in zip(reqs, starts)), "rows a window already gave back"
+    spans = [(r.req_pool_idx, a, b) for r, a, b in zip(reqs, starts, ends) if b > a]
+    if not spans:
+        return
+    idx = h2d([[row for row, a, b in spans for _ in range(a, b)], [p for _, a, b in spans for p in range(a, b)]],
+              torch.int64, runner.device)
+    for g, alloc in enumerate(runner.allocators):
+        alloc.free(runner.req_to_token_pool.tables[g][idx[0], idx[1]])
+
+
 def free_rows_past(runner, req: Req, keep: int) -> None:
-    """Give back the rows of positions [keep, ``req.kv_committed_len``) that ``req`` owns in every family (a windowed
-    family's from ``win_start`` on: rows before it went back as they left the window) and leave it with ``keep`` committed
-    rows. Pages past them (page size above 1) go back with the request's others (``cache_finished_reqs``)."""
-    end = req.kv_committed_len
+    """Give back the rows of positions [keep, stage_rows_end(req)) that ``req`` owns in every family (a windowed
+    family's from ``win_start`` on: rows before it went back as they left the window), and leave it at a token
+    boundary with at most ``keep`` committed rows (``Scheduler._release``: its whole tokens). Pages past them (page size
+    above 1) go back with the request's others (``cache_finished_reqs``)."""
+    end = stage_rows_end(req)
+    tables = runner.req_to_token_pool.tables
     for g, alloc in enumerate(runner.allocators):
         start = max(keep, req.win_start[g]) if g and req.win_start else keep
         if end > start and alloc.page_size == 1:
-            alloc.free(runner.req_to_token_pool.tables[g][req.req_pool_idx, start:end].clone())
-    req.kv_committed_len = min(end, keep)
+            alloc.free(tables[g][req.req_pool_idx, start:end].clone())
+    req.kv_committed_len, req.stage_phase = min(req.kv_committed_len, keep), 0
 
 
 def kv_slots_needed(allocator, reqs: list[Req], new_lens: list[int]) -> int:

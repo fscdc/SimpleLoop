@@ -27,7 +27,7 @@ from simpleloop.multimodal import PAD_BASE, ImageError, ImageItem, ImageSpec, ex
 transformers = pytest.importorskip("transformers")
 pytest.importorskip("transformers.models.inkling2_loop")
 
-from test_inkling import ATOL, TINY, random_checkpoint  # noqa: E402
+from test_inkling import ATOL, DENSE_DECODE_ATOL, TINY, _no_leak, random_checkpoint  # noqa: E402
 
 IMG = 90  # the tiny vocabulary's image placeholder
 TINY_VISION = dict(model_type="inkling2_vision", text_hidden_size=64, temporal_patch_size=2, native_patch_size=4,
@@ -118,11 +118,11 @@ def _hf_inputs(engine, prompt, items):
     return ids, hf_ids, pv, grid
 
 
-def _mm_logits(engine: Engine, ids: list[int], items: list[ImageItem]) -> torch.Tensor:
-    """Logits at every position of one uncached prefill of an expanded prompt with images."""
+def _mm_logits(engine: Engine, ids: list[int], items: list[ImageItem] | None, depth: int | None = None) -> torch.Tensor:
+    """Logits at every position of one uncached prefill (at ``depth``) of an expanded prompt with images."""
     runner = engine.runner
     req = Req(rid="oracle", origin_input_ids=list(ids), sampling_params=SamplingParams(),
-              num_loops=runner.default_loops, kv_policy=runner.runtime.kv_policy, mm_items=items)
+              num_loops=depth or runner.default_loops, kv_policy=runner.runtime.kv_policy, mm_items=items)
     req.req_pool_idx = runner.req_to_token_pool.alloc()
     for g in range(1, len(runner.allocators)):
         short = len(ids) - runner.allocators[g].available_size()
@@ -222,6 +222,47 @@ def test_generation_with_images_matches_recompute_and_hf(tiny_mm):
         alone = _engine(path, chunked_prefill_size=chunk).generate(
             input_ids=text, sampling_params={"max_new_tokens": 6, "temperature": 0.0})
         assert alone["output_ids"] == outs[1]["output_ids"]
+
+
+@pytest.mark.parametrize("chunk", [6, 512])
+@pytest.mark.parametrize("side", [False, True])
+def test_images_beside_stage_steps(tiny_mm, tmp_path, side, chunk):
+    """``depth_schedule="carry"``: prompts with and without images at depths 1-3 over a bound of 4, so that refills with
+    images (in chunks that end inside one too) run beside stage steps, then each one's next turn (cache hits through
+    their images): every token is the uncached prefill's at its depth, on the checkpoint with every expert routed (as
+    test_inkling ``tiny_dense``); every row comes back."""
+    path, _ = tiny_mm
+    cfg = json.loads((path / "config.json").read_text())
+    cfg["text_config"].update(num_experts_per_tok=cfg["text_config"]["n_routed_experts"],
+                              loop_config={"is_varloop": True})
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    (tmp_path / "model.safetensors").symlink_to(path / "model.safetensors")
+    kw = dict(max_loops=3, state_checkpoint_stride=0)
+    engine = _engine(tmp_path, depth_schedule="carry", stage_side_stream=side, max_running_requests=4,
+                     prefill_refill_min=1, chunked_prefill_size=chunk, **kw)
+    oracle = _engine(tmp_path, disable_radix_cache=True, **kw)
+    depths = [3, 1, 2, 1, 3, 2, 1, 2, 3, 1]
+    images = [None if i % 3 == 2 else [_image(8 * (1 + i % 3), 16, i)] * (1 + i % 2) for i in range(len(depths))]
+    texts = [[t % IMG for t in p] for p in random_prompts(len(depths), 5, 9, seed=2)]  # (no placeholder by chance)
+    prompts = [t if im is None else [IMG, *t[:3]] + [IMG, *t[3:]] * (len(im) - 1) for t, im in zip(texts, images)]
+    params = [dict(max_new_tokens=4 + i % 5, temperature=0.0, return_logprob=True, num_loops=d)
+              for i, d in enumerate(depths)]
+    for turn in range(2):
+        outs = engine.generate(input_ids=prompts, image_data=images, sampling_params=params)
+        for prompt, im, depth, out in zip(prompts, images, depths, outs):
+            items = _items(oracle, *im) if im else None
+            ids = expand_prompt(prompt, items, oracle.image_spec) if items else prompt
+            gen = out["output_ids"]
+            logp = torch.log_softmax(_mm_logits(oracle, ids + gen, items, depth), -1)[len(ids) - 1 : -1]
+            got = logp.gather(1, torch.tensor(gen)[:, None])[:, 0]
+            tol = DENSE_DECODE_ATOL[depth]
+            assert (logp.max(-1).values - got < tol).all(), (turn, depth, gen)
+            assert ((got - torch.tensor(out["meta_info"]["output_token_logprobs"])).abs() < tol).all(), (turn, depth)
+        _no_leak(engine)
+        prompts = [p + [t % IMG for t in o["output_ids"]] + [7, 3] for p, o in zip(prompts, outs)]
+    assert engine.runner.stage.steps > 0
+    # each prompt with images opens with one of 2 or 4 tokens (chunks of 6: windowed pools too small to keep cached rows)
+    assert chunk == 6 or max(o["meta_info"]["cached_tokens"] for o, im in zip(outs, images) if im) > 4
 
 
 def test_prefix_cache_keys_images_by_content(tiny_mm):
@@ -658,6 +699,7 @@ def test_cuda_image_prompts_ride_in_graphs(tiny_mm64, tokens):
     assert hit and gr.p_overlay.mask.any()
     assert eng.generate(input_ids=text, sampling_params=sp)["meta_info"]["output_token_logprobs"] == (
         ref["meta_info"]["output_token_logprobs"])
+
 
 @cuda
 def test_cuda_encoder_graphs(tiny_mm64):

@@ -4,7 +4,7 @@ All benchmarks live in one framework, the package `simpleloop/bench/`, with one 
 
 | Track | Speed | Accuracy |
 |---|---|---|
-| Text | [throughput](#throughput), [serving](#high-concurrency), [long-context](#long-context), [http](#over-http), [depth-mix](#mixed-depths), [lflash](#speculative-decoding) | [gsm8k, mmlu, hellaswag, arc](#text-accuracy), at any loop depth |
+| Text | [throughput](#throughput), [serving](#high-concurrency), [long-context](#long-context), [http](#over-http), [depth-mix](#mixed-depths), [depth-sched](#what-each-depth-gets), [lflash](#speculative-decoding) | [gsm8k, mmlu, hellaswag, arc](#text-accuracy), at any loop depth |
 | Multimodal | [images](#fixed-image-batches), [http with images](#image-chat-over-http) | [mmmu, chartqa](#multimodal-accuracy) |
 
 ## The framework
@@ -29,6 +29,7 @@ python -m simpleloop.bench report results.jsonl                   # markdown tab
 | `scripts/bench_long_context.py` | `text speed long-context` | `bench/text/long_context.py` |
 | `scripts/bench_http.py` | `text speed http`; with `--images`, `multimodal speed http` | `bench/text/http.py` |
 | `scripts/bench_depth_mix.py` | `text speed depth-mix` | `bench/text/depth_mix.py` |
+| `scripts/bench_depth_sched.py` | `text speed depth-sched` | `bench/text/depth_sched.py` |
 | `scripts/bench_lflash.py` | `text speed lflash` | `bench/text/lflash.py` |
 | `scripts/bench_images.py` | `multimodal speed images` | `bench/multimodal/images.py` |
 | `scripts/eval_loop_lm.py` | `text accuracy` | `bench/text/accuracy.py` |
@@ -52,7 +53,7 @@ python -m simpleloop.bench report results.jsonl                   # markdown tab
 
 The report averages and compares records only within one condition. Besides the cell, a row is one model, one GPU and one value of each of the suite's `conditions` (`bench/registry.py`): the dtype, tensor-parallel size, layer split, depth and KV policy for the in-process speed suites, the workload settings outside the cells (tag, temperature, number of prompts, length range, prompts file, `--stop-at-eos`, the prefix shape), and for text accuracy the GSM8K split, `n`, shots, seed and the digest of the items scored. When the records of one cell differ in a condition, a `setup` column names it, and each value gets its own row: a TP=2 run is not averaged with a TP=1 run, and its ratio is not taken against a TP=1 baseline. `unset` is a setting left at its default, `?` a record that does not state it (an older file). Two checkpoints with the same directory name (the `hf/` of two training runs) are told apart by the shortest tail of their paths, and two GPUs with the same short name (an H100 PCIe and an H100 SXM) by their full names.
 
-**Adding a suite or a task.** Suites and accuracy tasks are entries in `bench/registry.py`: a suite names its module (which has a `main(argv)`), its engines, its cell fields and its metrics; a task names its dataset, its metric, its scoring rule and the function that runs it. `list`, the command line and the report read the registry, so they pick up a new entry with no other change.
+**Adding a suite or a task.** Suites and accuracy tasks are entries in `bench/registry.py`: a suite names its module (which has a `main(argv)`), its engines, its cell fields, the report's tables and the conditions that keep records apart; a task names its dataset, its metric, its scoring rule and the function that runs it. `list`, the command line and the report read the registry, so they pick up a new entry with no other change.
 
 ## Text
 
@@ -169,6 +170,22 @@ The prompts, lengths and warm-up are those of the serving suite with the same ar
 #### Mixed depths
 
 `text speed depth-mix` (`scripts/bench_depth_mix.py`, loop models, ours only) times decode steps of batches whose requests run different depths (`--mix 1,2,3,4`, equal shares) against the same requests all at one depth (`--uniform`), and optionally each depth group alone (`--groups`) or under the profiler (`--profile`).
+
+#### What each depth gets
+
+`text speed depth-sched` (`scripts/bench_depth_sched.py`, loop models, ours only) measures what the requests of each depth get when a batch mixes depths, for any depth mix (`--mix 1,2,3,4,5`: equal shares; `--mix 1:0.6,5:0.4`: weights; `--mix NAME=SPEC`; repeatable) and any engine switch (`--set KEY=VALUE`). The depths are apportioned exactly and shuffled with a fixed seed, so every run of a cell (a mix, at a batch size in `fixed` mode) serves the same requests at the same depths, whatever other cells the run has. Modes (`--modes`, one engine for all):
+
+- `fixed`: B requests (`--batch-sizes`) decode for `--steps` steps: the step time, total tok/s and, per depth, the tokens per second each request got (its effective inter-token latency). Tokens are counted, not steps, so a schedule that commits several tokens of a request in one step is measured as it runs. `--save-outputs FILE` keeps every request's tokens and log-probabilities, to compare two engines' outputs;
+- `offline` and `online`: `--num-prompts` requests at once or as Poisson arrivals (`--request-rate`): output tok/s and, per depth, TTFT, the gaps between a request's tokens, its decode rate and end-to-end percentiles, and how its tokens reach the caller (`burst_mean` / `burst_max`: tokens handed over at once; `gap_p50_ms` ... `gap_p99_ms`: the time between two such deliveries), so that a schedule that commits several tokens of a request in one step shows as bursts.
+
+The research script `scripts/depth_sched_costs.py` (the same engine arguments) measures the GPU time of each stage of a decode step (embed and prelude, each loop pass, coda, LM head) inside the depth graphs, from CUDA events captured into them, at every batch size of `--cost-sizes` (every row at the deepest depth) and with masked rows (k of B rows running the later passes, and each mix); the experts each pass's MoE layers touch; the sampler's time; and from these the bounds of schedules in which shallow requests do not wait for deep ones (`schedule_bounds`: its docstring states the assumptions). `--cost-profile all,k1` breaks one later pass of those vectors down by kernel (the PyTorch profiler on the step minus the step one pass shallower).
+
+By default every depth's graphs are captured at start-up (`cuda_graph_other_depths`, `cuda_graph_all_depths`); each record counts the graphs captured while it was timed (`captures`). `--prompts-file` takes real-text token prompts in every mode (random-token prompts route a MoE to far fewer experts), `--slow-steps N` prints the slowest scheduler steps of the offline and online runs.
+
+```bash
+python -m simpleloop.bench text speed depth-sched MODEL_DIR --modes fixed,offline,online --mix 1,2,3,4,5 --mix 3 \
+    --batch-sizes 16,64,256 --num-prompts 1024 --request-rate 16 --json-out results.jsonl
+```
 
 #### Speculative decoding
 

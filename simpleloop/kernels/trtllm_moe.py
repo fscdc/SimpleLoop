@@ -12,7 +12,9 @@ persistent, warp-specialized), driven by ``csrc/trtllm_bmm.cu``. The kernels aro
 * up to 64 tokens (decode batches) those two kernels and the next item's are one cooperative
   launch, a program per token (``_route_place_kernel``): the tokens mark themselves in a
   64-bit mask per expert, wait for each other, and each derives the whole layout from the
-  masks; the same experts, routing weights and expert outputs, bit for bit;
+  masks; the same experts, routing weights and expert outputs, bit for bit. Only where all its
+  programs fit the SMs it runs on at once (``triton_ops.cooperative_fits``: a green context of a
+  few SMs holds fewer than 64, 3 per SM with a used-row mask);
 * each token row is quantized once (the quantizers of ``quantize_rows``) and written to the
   sorted rows of its top-k assignments: codes, block scales in the R128c4 (tiles of 128+
   rows) or R8c4 layout and the NVFP4 GEMM's output scale ``(x_amax * w_amax[e]) * w_rcp``,
@@ -54,8 +56,8 @@ from simpleloop.kernels.block_quant_moe import (
     _router_gemv_kernel, _sigmoid_approx, _tanh_approx, _tanh_f32, hw_e2m1,
 )
 from simpleloop.kernels.inkling_triton import _p2
-from simpleloop.kernels.triton_ops import _pdl_wait, _round_to, pdl, release_dependents
-from simpleloop.kernels import scratch_dict
+from simpleloop.kernels.triton_ops import _pdl_wait, _round_to, cdiv, pdl, release_dependents
+from simpleloop.kernels import lane_scratch
 from simpleloop.kernels import triton_ops as T_OPS
 
 _SOURCE = os.path.join(os.path.dirname(__file__), "csrc", "trtllm_bmm.cu")
@@ -66,7 +68,7 @@ MIN_OPERAND_BYTES = 128 * 1024
 
 def operand(rows: int, *shape: int, dtype: torch.dtype, device) -> torch.Tensor:
     """``torch.empty((rows, *shape))`` backed by at least ``MIN_OPERAND_BYTES``."""
-    row_bytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
+    row_bytes = math.prod(shape) * dtype.itemsize
     alloc = max(rows, -(-MIN_OPERAND_BYTES // max(row_bytes, 1)))
     return torch.empty((alloc, *shape), dtype=dtype, device=device)[:rows]
 
@@ -309,18 +311,26 @@ def _sum_topk(wv):
 @triton.jit
 def _route_count_kernel(Logits, Bias, Ids, Gam, Rank, Counts, T, E, s_lt, route_scale,
                         TOPK: tl.constexpr, TOPKP: tl.constexpr, EP: tl.constexpr, HAS_BIAS: tl.constexpr,
-                        BT: tl.constexpr, USE_PDL: tl.constexpr):
+                        BT: tl.constexpr, USE_PDL: tl.constexpr, Active=None):
     """BT tokens: ``inkling_triton.router_topk`` (sigmoid scores, the biased top-k with ties
     to the lower expert, renormalized weights), then the program's count per expert added
     to Counts (one atomic per expert) and each assignment's rank among its expert's rows
-    (the atomic's base plus the earlier assignments of this program)."""
-    _pdl_wait(USE_PDL)
+    (the atomic's base plus the earlier assignments of this program). ``Active`` (uint8 [T],
+    ``trtllm_moe``'s ``active``): a token where it is 0 is counted nowhere and routed from zero
+    logits (its row of the logits may be unwritten: NaN would pick no expert, or one past E); a
+    program of such tokens only returns at once (their ids and weights unwritten)."""
     t = tl.program_id(0) * BT + tl.arange(0, BT)
     tm = t < T
+    lm = tm  # (the tokens whose logits are read)
+    if Active is not None:
+        lm = tm & (tl.load(Active + t, mask=tm, other=0) != 0)
+        if tl.max(lm.to(tl.int32), 0) == 0:
+            return
+    _pdl_wait(USE_PDL)
     t64 = t.to(tl.int64)
     oe = tl.arange(0, EP)
     em = oe < E
-    s = tl.sigmoid(tl.load(Logits + t64[:, None] * s_lt + oe[None, :], mask=tm[:, None] & em[None, :], other=0.0))
+    s = tl.sigmoid(tl.load(Logits + t64[:, None] * s_lt + oe[None, :], mask=lm[:, None] & em[None, :], other=0.0))
     ch = s
     if HAS_BIAS:
         ch = s + tl.load(Bias + oe, mask=em, other=0.0)[None, :]
@@ -338,6 +348,8 @@ def _route_count_kernel(Logits, Bias, Ids, Gam, Rank, Counts, T, E, s_lt, route_
     a = t64[:, None] * TOPK + ok[None, :]
     tl.store(Ids + a, iv, mask=m2)
     tl.store(Gam + a, wv / (tl.sum(wv, 1)[:, None] + 1e-20) * route_scale, mask=m2)
+    if Active is not None:  # (a stopped token's assignments take no row)
+        m2 = m2 & lm[:, None]
     flat = tl.reshape(tl.where(m2, iv, EP), [BT * TOPKP])  # EP: no expert
     hot = (flat[:, None] == oe[None, :]).to(tl.int32)  # [BT * TOPKP, EP]
     local = tl.sum(hot, 0)
@@ -412,10 +424,13 @@ def _store_chunk(Q, S, rows64, rmask, codes, scales, q0, g0, KQ, KS, TILE: tl.co
 @triton.jit
 def _place_quant_kernel(X, s_x, Ids, Rank, Start, AQ, AS, RS, WA, WR, Src2Dst, Dst2Src, T,
                         KA: tl.constexpr, KB: tl.constexpr, TOPK: tl.constexpr, FMT: tl.constexpr,
-                        TILE: tl.constexpr, BR: tl.constexpr, HW: tl.constexpr, USE_PDL: tl.constexpr):
+                        TILE: tl.constexpr, BR: tl.constexpr, HW: tl.constexpr, USE_PDL: tl.constexpr,
+                        Active=None):
     """BR token rows quantized once, each written to the sorted rows of its TOPK
     assignments (Start[expert] + rank): codes, block scales in the tile layout and (NVFP4)
-    the gate/up GEMM's output scale (amax * w_amax[e]) * w_rcp; both row maps."""
+    the gate/up GEMM's output scale (amax * w_amax[e]) * w_rcp; both row maps. ``Active``: a
+    token where it is 0 writes nothing but its assignments' row 0 in Src2Dst (a program of
+    such tokens only, nothing else)."""
     _pdl_wait(USE_PDL)
     PK: tl.constexpr = 2 if FMT == 0 else 1
     G: tl.constexpr = 16 if FMT == 0 else 32
@@ -423,6 +438,13 @@ def _place_quant_kernel(X, s_x, Ids, Rank, Start, AQ, AS, RS, WA, WR, Src2Dst, D
     t = tl.program_id(0) * BR + tl.arange(0, BR)
     tm = t < T
     t64 = t.to(tl.int64)
+    if Active is not None:
+        live = tm & (tl.load(Active + t, mask=tm, other=0) != 0)
+        for k in tl.static_range(TOPK):
+            tl.store(Src2Dst + t64 * TOPK + k, tl.zeros([BR], tl.int32), mask=tm & ~live)
+        if tl.max(live.to(tl.int32), 0) == 0:
+            return
+        tm = live
     xa = tl.load(X + t64[:, None] * s_x + tl.arange(0, KA)[None, :], mask=tm[:, None], other=0.0).to(tl.float32)
     amax = tl.max(tl.abs(xa), 1)
     if KB > 0:
@@ -677,17 +699,23 @@ def _store_blocks(Q, S, row, codes, scales, c0, REP: tl.constexpr, K: tl.constex
 def _place_rows_kernel(Xw, s_xw, Ids, Rank, Start, AQ, AS, RS, WA, WR, Src2Dst, Dst2Src,
                        KA: tl.constexpr, KB: tl.constexpr, TOPK: tl.constexpr, FMT: tl.constexpr,
                        TILE: tl.constexpr, NT: tl.constexpr, LA: tl.constexpr, LB: tl.constexpr,
-                       HW: tl.constexpr, USE_PDL: tl.constexpr):
+                       HW: tl.constexpr, USE_PDL: tl.constexpr, Active=None):
     """``_place_quant_kernel`` with one token row per program on NT threads, read as 32-bit
     words (two bf16 columns each) in the row layout above: quantized once and written to the
     sorted rows of its TOPK assignments, with both row maps (B200, 8k tokens: 99 -> 45 us
-    NVFP4, 48 -> 38 us MXFP8)."""
+    NVFP4, 48 -> 38 us MXFP8). ``Active``: as ``_place_quant_kernel``'s (a stopped token's
+    program stores its row 0s and returns)."""
     _pdl_wait(USE_PDL)
     K: tl.constexpr = KA + KB
     G: tl.constexpr = 16 if FMT == 0 else 32
     NBA: tl.constexpr = KA // G
     RA: tl.constexpr = NT // (NBA * LA)
     t64 = tl.program_id(0).to(tl.int64)
+    if Active is not None:
+        if tl.load(Active + t64) == 0:  # its assignments read row 0 (whatever they read, its output is not used)
+            for k in tl.static_range(TOPK):
+                tl.store(Src2Dst + t64 * TOPK + k, 0)
+            return
     base = t64 * s_xw
     wa = _row_part(Xw, base, 0, NBA, LA, RA, G // 2)
     xla = (wa << 16).to(tl.float32, bitcast=True)
@@ -743,7 +771,7 @@ def _route_place_kernel(Xw, s_xw, Logits, s_lt, Bias, Sync, Ids, Gam, AQ, AS, RS
                         EP: tl.constexpr, HAS_BIAS: tl.constexpr, FMT: tl.constexpr, TILE: tl.constexpr,
                         NTP: tl.constexpr, NT: tl.constexpr, LA: tl.constexpr, LB: tl.constexpr,
                         HW: tl.constexpr, BLOCK: tl.constexpr, XPRE: tl.constexpr,
-                        USE_PDL: tl.constexpr, PACK: tl.constexpr = False):
+                        USE_PDL: tl.constexpr, PACK: tl.constexpr = False, Active=None):
     """Routing and the gate/up operand of up to 64 tokens in one launch, a program per token
     (the three launches of ``_route_count_kernel``, ``_bmm_offsets_kernel`` and
     ``_place_rows_kernel``; the scheme of vLLM's Inkling ``_fused_route_kernel``, Apache-2.0):
@@ -759,7 +787,8 @@ def _route_place_kernel(Xw, s_xw, Logits, s_lt, Bias, Sync, Ids, Gam, AQ, AS, RS
        stores the GEMMs' tile metadata (``_bmm_offsets_kernel``'s); the last program to
        finish clears the masks and the counter.
 
-    The launch is cooperative (programs wait for each other); with one token there is
+    The launch is cooperative (programs wait for each other: ``trtllm_moe`` launches it only where
+    they all fit the SMs at once, ``triton_ops.cooperative_fits``); with one token there is
     nothing to wait for. The dependent launch (the expert GEMM) reads its tile count and the tiles'
     experts before it waits, so it may start only once they are stored and visible: every program
     stores the metadata (the same values) and then lets it start behind a release fence
@@ -774,6 +803,12 @@ def _route_place_kernel(Xw, s_xw, Logits, s_lt, Bias, Sync, Ids, Gam, AQ, AS, RS
     tie rule, the lower expert first) instead of an argmax and a sum; the weights are picked
     once after the rounds. The same experts in the same order and the same weights (each a
     single score picked out of zeros) for scores that are not NaN.
+
+    ``Active`` (uint8 [T], ``trtllm_moe``'s ``active``): a token where it is 0 is routed from zero
+    logits (its row of the logits may be unwritten: NaN would pick no expert, or one past E, whose
+    weight amax is then read out of bounds) but sets no bit (it takes no row, and the experts only it
+    chose are not read) and stores nothing but row 0 as its assignments' rows; it still counts at
+    the barrier.
 
     Compiled without FP fusion, as the row kernels (the quantizer's sums must stay unfused);
     the routing part has no product feeding an add, and its weights equal
@@ -821,10 +856,14 @@ def _route_place_kernel(Xw, s_xw, Logits, s_lt, Bias, Sync, Ids, Gam, AQ, AS, RS
         if KB > 0:
             vb, eb = _mxfp8_rows(tl.reshape(tl.join(xlb, xhb), (RB * NBB, LB, G // LB)))
             qb, sb = vb.to(tl.uint8, bitcast=True), eb.to(tl.uint8)
+    lm = em  # (the logits read)
+    if Active is not None:  # (written before the forward: read beside the static inputs)
+        live = tl.load(Active + token) != 0
+        lm = em & live
     if USE_PDL and XPRE:
         gdc_wait()
     # ---- top-k and routing weights of this token
-    s = tl.sigmoid(tl.load(Logits + t64 * s_lt + oe, mask=em, other=0.0))
+    s = tl.sigmoid(tl.load(Logits + t64 * s_lt + oe, mask=lm, other=0.0))
     ch = s
     if HAS_BIAS:
         ch = s + bias
@@ -856,6 +895,8 @@ def _route_place_kernel(Xw, s_xw, Logits, s_lt, Bias, Sync, Ids, Gam, AQ, AS, RS
         was = tl.load(WA + iv, mask=km, other=0.0)
     # ---- the batch's routing: a bit per token in each expert's mask
     own = em & (ch == float("-inf"))  # this token's experts
+    if Active is not None:
+        own = own & live
     bit = (t64 * 0 + 1) << t64
     if T > 1:
         tl.atomic_or(Sync + oe, bit + oe.to(tl.int64) * 0, mask=own, sem="acq_rel", scope="gpu")
@@ -889,20 +930,43 @@ def _route_place_kernel(Xw, s_xw, Logits, s_lt, Bias, Sync, Ids, Gam, AQ, AS, RS
     if USE_PDL:
         release_dependents(NT)
     dstv = tl.sum(tl.where(iv[:, None] == oe[None, :], pos[None, :], 0), 1)  # [TOPKP]
-    tl.store(Src2Dst + a, dstv, mask=km)
-    tl.store(Dst2Src + dstv, a.to(tl.int32), mask=km)
-    if FMT == 0:
-        tl.store(RS + dstv, (amax * was) * wr, mask=km)
-    for k in tl.static_range(TOPK):
-        dst = tl.sum(tl.where(ok == k, dstv, 0), 0).to(tl.int64)
-        _store_blocks(AQ, AS, dst, qa, sa, 0, RA, K, G, TILE)
-        if KB > 0:
-            _store_blocks(AQ, AS, dst, qb, sb, KA, RB, K, G, TILE)
+    if KB == 0:  # (no tail: placeholders for the helper's unused arguments)
+        qb, sb, RB = qa, sa, RA
+    if FMT != 0:  # (MXFP8: no output scale)
+        was, wr = amax, amax
+    if Active is None:
+        _store_token(a, dstv, km, qa, sa, qb, sb, amax, was, wr, AQ, AS, RS, Src2Dst, Dst2Src, KA, KB, TOPK, FMT, TILE,
+                     RA, RB)
+    elif live:
+        _store_token(a, dstv, km, qa, sa, qb, sb, amax, was, wr, AQ, AS, RS, Src2Dst, Dst2Src, KA, KB, TOPK, FMT, TILE,
+                     RA, RB)
+    else:  # a stopped token: its assignments read row 0 (whatever they read, its output is not used)
+        tl.store(Src2Dst + a, dstv * 0, mask=km)
     if T > 1:
         tl.debug_barrier()
         if tl.atomic_add(Sync + EP + 16, 1, sem="acq_rel", scope="gpu") == 2 * T - 1:
             tl.store(Sync + oe, tl.zeros([EP], tl.int64), mask=em)  # every program has read the masks
             tl.store(Sync + EP + 16, bit * 0)
+
+
+@triton.jit
+def _store_token(a, dstv, km, qa, sa, qb, sb, amax, was, wr, AQ, AS, RS, Src2Dst, Dst2Src, KA: tl.constexpr,
+                 KB: tl.constexpr, TOPK: tl.constexpr, FMT: tl.constexpr, TILE: tl.constexpr, RA: tl.constexpr,
+                 RB: tl.constexpr):
+    """``_route_place_kernel``'s stores of one token: both row maps of its assignments ``a`` (rows ``dstv``), the
+    NVFP4 output scale and its quantized row at each of them."""
+    K: tl.constexpr = KA + KB
+    G: tl.constexpr = 16 if FMT == 0 else 32
+    tl.store(Src2Dst + a, dstv, mask=km)
+    tl.store(Dst2Src + dstv, a.to(tl.int32), mask=km)
+    if FMT == 0:
+        tl.store(RS + dstv, (amax * was) * wr, mask=km)
+    ok = tl.arange(0, dstv.shape[0])
+    for k in tl.static_range(TOPK):
+        dst = tl.sum(tl.where(ok == k, dstv, 0), 0).to(tl.int64)
+        _store_blocks(AQ, AS, dst, qa, sa, 0, RA, K, G, TILE)
+        if KB > 0:
+            _store_blocks(AQ, AS, dst, qb, sb, KA, RB, K, G, TILE)
 
 
 @triton.jit
@@ -986,30 +1050,27 @@ def _row_lanes(k_head: int, k_tail: int, g: int, max_lanes: int, lanes: int = 1)
 
 
 # --------------------------------------------------------------------- MoE
-_COUNTERS: dict = scratch_dict()
-
-
 def _counters(device, num_experts: int) -> torch.Tensor:
-    """Per-device expert counters, zero between calls (``_bmm_offsets_kernel`` resets them)."""
-    key = (device, num_experts)
-    c = _COUNTERS.get(key)
+    """Per-device expert counters, zero between calls (``_bmm_offsets_kernel`` resets them; ``lane_scratch``)."""
+    c = lane_scratch("trtllm_counts", device, (num_experts,), torch.int32)
     if c is None:
-        c = _COUNTERS[key] = torch.zeros(num_experts, dtype=torch.int32, device=device)
+        raise RuntimeError("trtllm_moe: the routing's expert counters are allocated outside graph capture: run the MoE "
+                           "eagerly in this scratch lane before capturing it (tune_all, a warm-up forward)")
     return c
 
 
-def _router_logits(x, router_w, router_w3):
+def _router_logits(x, router_w, router_w3, active=None):
     t, k = x.shape
     if t <= ROUTER_GEMV_MAX_TOKENS and x.stride(1) == 1:
         e = router_w.shape[0]
         logits = torch.empty(t, e, dtype=torch.float32, device=x.device)
         be = 2  # many short programs, each one round of loads (decode sizes)
-        _router_gemv_kernel[(t * triton.cdiv(e, be),)](x, x.stride(0), router_w, logits, k, e, BE=be, BKR=_p2(k),
+        _router_gemv_kernel[(t * cdiv(e, be),)](x, x.stride(0), router_w, logits, k, e, BE=be, BKR=_p2(k),
                                                        PRE=T_OPS.preload("router"), num_warps=4, **pdl(x))
         return logits
     from simpleloop.kernels.split3 import router_logits
 
-    return router_logits(x, router_w, router_w3)
+    return router_logits(x, router_w, router_w3, active)
 
 
 def _bmm(w, projection: int, tile: int, ctas: int, act, a_s, rs, tiles, out):
@@ -1022,31 +1083,30 @@ def _bmm(w, projection: int, tile: int, ctas: int, act, a_s, rs, tiles, out):
                       tiles[:ctas], tiles[ctas : 2 * ctas], tiles[2 * ctas : 2 * ctas + 1], tiles[2 * ctas + 1 :], ctas)
 
 
-def route(x: torch.Tensor, router_w: torch.Tensor, router_b, top_k: int, route_scale: float, num_experts: int,
-          tile: int, router_w3=None):
-    """(ids [T, k] int32, routing weights [T, k] fp32, ranks [T * k], segment starts [E],
-    tile metadata [2 * ctas + 2], ctas): see ``_route_count_kernel`` / ``_bmm_offsets_kernel``."""
-    t = x.shape[0]
+def route(logits: torch.Tensor, router_b, top_k: int, route_scale: float, num_experts: int, tile: int, ctas: int,
+          active=None):
+    """(ids [T, k] int32, routing weights [T, k] fp32, ranks [T * k], segment starts [E], tile metadata [2 * ctas + 2])
+    of at most ``ctas`` tiles (``max_ctas``) from the router logits [T, E] (``_router_logits``): see
+    ``_route_count_kernel`` / ``_bmm_offsets_kernel`` (``active``: ``trtllm_moe``'s, as uint8)."""
+    t = logits.shape[0]
     tk = t * top_k
-    dev = x.device
-    logits = _router_logits(x, router_w, router_w3)
+    dev = logits.device
     ids = torch.empty(t, top_k, dtype=torch.int32, device=dev)
     gam = torch.empty(t, top_k, dtype=torch.float32, device=dev)
     rank = torch.empty(tk, dtype=torch.int32, device=dev)
     counts = _counters(dev, num_experts)
     # launch constants that do not vary with the token count (no compile per batch shape)
-    _route_count_kernel[(triton.cdiv(t, ROUTE_TOKENS),)](
+    _route_count_kernel[(cdiv(t, ROUTE_TOKENS),)](
         logits, router_b if router_b is not None else logits, ids, gam, rank, counts, t, num_experts,
         logits.stride(0), float(route_scale), TOPK=top_k, TOPKP=_p2(top_k), EP=_p2(num_experts),
-        HAS_BIAS=router_b is not None, BT=ROUTE_TOKENS, num_warps=4, **pdl(logits))
-    ctas = max_ctas(tk, tile, num_experts)
+        HAS_BIAS=router_b is not None, BT=ROUTE_TOKENS, num_warps=4, Active=active, **pdl(logits))
     start = torch.empty(num_experts, dtype=torch.int32, device=dev)
     tiles = torch.empty(2 * ctas + 2, dtype=torch.int32, device=dev)
     # (an expert has at most one row per token: at most cdiv(t, tile) tiles; past 16k tokens, a power of two more)
-    ntp = max(MAX_TILES_PER_EXPERT, _p2(triton.cdiv(t, tile)))
+    ntp = max(MAX_TILES_PER_EXPERT, _p2(cdiv(t, tile)))
     _bmm_offsets_kernel[(1,)](counts, start, tiles, ctas, num_experts, EP=_p2(num_experts), TILE=tile,
                               NTP=ntp, BLOCK=128, num_warps=4, **pdl(counts))
-    return ids, gam, rank, start, tiles, ctas
+    return ids, gam, rank, start, tiles
 
 
 ROUTE_TOKENS = 8
@@ -1059,7 +1119,7 @@ MAX_TILES_PER_EXPERT = 64
 # a token count per token tile (``token_tile`` with 128 experts, top-8), for the warm-up
 _WARM_TOKENS = {8: 1, 16: 64, 32: 256, 64: 512, 128: 2048, 256: 8192}
 # up to this many tokens (a mask bit each), routing and the gate/up operand are one launch
-# (``_route_place_kernel``); SIMPLELOOP_FUSED_ROUTE=0 keeps the three launches
+# (``_route_place_kernel``, where its programs fit the SMs at once); SIMPLELOOP_FUSED_ROUTE=0 keeps the three launches
 FUSED_ROUTE_MAX_TOKENS = 64
 _FUSED_ROUTE = os.environ.get("SIMPLELOOP_FUSED_ROUTE", "1") == "1"
 # the fused launch's top-k rounds as one max over packed keys (``_route_place_kernel``'s PACK); SIMPLELOOP_ROUTE_PACKED=0:
@@ -1068,20 +1128,13 @@ ROUTE_PACKED = os.environ.get("SIMPLELOOP_ROUTE_PACKED", "1") == "1"
 # a token count that reaches the fused launch's other configuration (several tokens; 64, token tile 16, is in _WARM_TOKENS);
 # the classes of its token and CTA counts are compiled from these at the end of the start-up (``jit_variants.VARYING``)
 _WARM_FUSED_TOKENS = (2,)
-_SYNC: dict = scratch_dict()
 
 
 def _route_sync(device, num_experts: int) -> torch.Tensor | None:
     """The fused routing launch's 64-bit words, zero between calls (its last program clears
-    them): a token mask per expert [EP], then its token counter a 128-byte line further.
-    Allocated outside graph capture (the load-time warm-up does)."""
-    key = (device, num_experts)
-    c = _SYNC.get(key)
-    if c is None:
-        if torch.cuda.is_current_stream_capturing():
-            return None
-        c = _SYNC[key] = torch.zeros(_p2(num_experts) + 32, dtype=torch.int64, device=device)
-    return c
+    them): a token mask per expert [EP], then its token counter a 128-byte line further
+    (``lane_scratch``; None: capturing before the load-time warm-up allocated them, so the three launches)."""
+    return lane_scratch("trtllm_route_sync", device, (_p2(num_experts) + 32,), torch.int64)
 
 
 def warm_up(w13, w2, router_b, top_k: int, gate_cap: float, up_cap: float, approx: bool = False) -> None:
@@ -1104,11 +1157,20 @@ def warm_up(w13, w2, router_b, top_k: int, gate_cap: float, up_cap: float, appro
 
 
 def trtllm_moe(x: torch.Tensor, router_w: torch.Tensor, router_b, top_k: int, route_scale: float, w13, w2,
-               gate_cap: float, up_cap: float, router_w3=None, return_routing: bool = False, approx: bool = False):
+               gate_cap: float, up_cap: float, router_w3=None, return_routing: bool = False, approx: bool = False,
+               active: torch.Tensor | None = None):
     """Checkpoint-precision MoE without the top-k sum: (down [rows, H] bf16 in sorted order,
     src2dst [T * top_k] int32: the row of each (token, slot) assignment) and, with
     ``return_routing``, the (ids, routing weights) it used. approx: the SwiGLU on the
-    approximate instructions (``ServerArgs.swiglu_math``, see ``_swiglu_h``)."""
+    approximate instructions (``ServerArgs.swiglu_math``, see ``_swiglu_h``).
+
+    ``active`` (bool [T] on the device, or None: every token): the tokens whose output is used. The
+    others take no row: no expert's weights are read for them alone, and their assignments read
+    row 0 (whatever ``down`` holds there); their router logits, ids and weights may be left
+    uncomputed (``inkling_triton.active_rows``). An active token's row is computed as without
+    ``active``, in the same tile and kernel configuration, so its output is the same bit for bit;
+    only its place in its expert's segment differs (as between the fused and the three-launch
+    routing)."""
     t, hid_in = x.shape
     tk = t * top_k
     num_e = w13.shape[0]
@@ -1123,14 +1185,9 @@ def trtllm_moe(x: torch.Tensor, router_w: torch.Tensor, router_b, top_k: int, ro
     lanes = _row_lanes(ka, kb, g, 8 if nv else 16, 1 if nv else 2)
     words = lanes is not None and x.stride(0) % 2 == 0 and x.storage_offset() % 2 == 0  # the row as 32-bit words
     sync = _route_sync(dev, num_e) if _FUSED_ROUTE and words and t <= FUSED_ROUTE_MAX_TOKENS else None
-    if sync is not None:
-        logits = _router_logits(x, router_w, router_w3)
-        ids = torch.empty(t, top_k, dtype=torch.int32, device=dev)
-        gam = torch.empty(t, top_k, dtype=torch.float32, device=dev)
-        ctas = max_ctas(tk, tile, num_e)
-        tiles = torch.empty(2 * ctas + 2, dtype=torch.int32, device=dev)
-    else:
-        ids, gam, rank, start, tiles, ctas = route(x, router_w, router_b, top_k, route_scale, num_e, tile, router_w3)
+    act = None if active is None else active.view(torch.uint8)
+    logits = _router_logits(x, router_w, router_w3, active)
+    ctas = max_ctas(tk, tile, num_e)
     rows = ctas * tile
     # gate/up operand: each token row quantized once, placed at its top-k rows
     aq = operand(rows, hid_in // pk, dtype=torch.uint8, device=dev)
@@ -1138,29 +1195,38 @@ def trtllm_moe(x: torch.Tensor, router_w: torch.Tensor, router_b, top_k: int, ro
     rs = operand(rows, dtype=torch.float32, device=dev) if nv else None
     src2dst = torch.empty(tk, dtype=torch.int32, device=dev)
     dst2src = torch.empty(rows, dtype=torch.int32, device=dev)
-    if sync is not None:
-        nt, la, lb = lanes  # routing, layout and placement in one launch
-        _route_place_kernel[(t,)](
-            x.view(torch.int32), x.stride(0) // 2, logits, logits.stride(0),
-            router_b if router_b is not None else logits, sync, ids, gam, aq, a_s, rs if nv else aq,
-            w13.amax if nv else aq, w13.rcp if nv else aq, src2dst, dst2src, tiles, t, num_e, ctas,
-            float(route_scale), KA=ka, KB=kb, TOPK=top_k, TOPKP=_p2(top_k), EP=_p2(num_e),
-            HAS_BIAS=router_b is not None, FMT=FMT[w13.kind], TILE=tile,
-            NTP=triton.cdiv(FUSED_ROUTE_MAX_TOKENS, 8), NT=nt, LA=la, LB=lb, HW=hw, BLOCK=128,
-            XPRE=T_OPS.preload("route_row"), PACK=ROUTE_PACKED,
-            num_warps=nt // 32, enable_fp_fusion=False, launch_cooperative_grid=t > 1, **pdl(x))
-    elif words:
+    if sync is not None:  # routing, layout and placement in one launch, where all its programs fit the SMs at once
+        ids = torch.empty(t, top_k, dtype=torch.int32, device=dev)
+        gam = torch.empty(t, top_k, dtype=torch.float32, device=dev)
+        tiles = torch.empty(2 * ctas + 2, dtype=torch.int32, device=dev)
         nt, la, lb = lanes
-        _place_rows_kernel[(t,)](
-            x.view(torch.int32), x.stride(0) // 2, ids, rank, start, aq, a_s, rs if nv else aq,
-            w13.amax if nv else aq, w13.rcp if nv else aq, src2dst, dst2src, KA=ka, KB=kb, TOPK=top_k,
-            FMT=FMT[w13.kind], TILE=tile, NT=nt, LA=la, LB=lb, HW=hw, num_warps=nt // 32, enable_fp_fusion=False,
-            **pdl(x))
-    else:
-        _place_quant_kernel[(t,)](
-            x, x.stride(0), ids, rank, start, aq, a_s, rs if nv else aq, w13.amax if nv else aq,
-            w13.rcp if nv else aq, src2dst, dst2src, t, KA=ka, KB=kb, TOPK=top_k, FMT=FMT[w13.kind], TILE=tile, BR=1,
-            HW=hw, num_warps=8 if hid_in >= 2048 else 4, enable_fp_fusion=False, **pdl(x))
+        args = (x.view(torch.int32), x.stride(0) // 2, logits, logits.stride(0),
+                router_b if router_b is not None else logits, sync, ids, gam, aq, a_s, rs if nv else aq,
+                w13.amax if nv else aq, w13.rcp if nv else aq, src2dst, dst2src, tiles, t, num_e, ctas,
+                float(route_scale))
+        kw = dict(KA=ka, KB=kb, TOPK=top_k, TOPKP=_p2(top_k), EP=_p2(num_e), HAS_BIAS=router_b is not None,
+                  FMT=FMT[w13.kind], TILE=tile, NTP=cdiv(FUSED_ROUTE_MAX_TOKENS, 8), NT=nt, LA=la, LB=lb,
+                  HW=hw, BLOCK=128, XPRE=T_OPS.preload("route_row"),
+                  PACK=ROUTE_PACKED, Active=act, num_warps=nt // 32, enable_fp_fusion=False,
+                  launch_cooperative_grid=t > 1, **pdl(x))
+        if t > 1 and not T_OPS.cooperative_fits(t, dev, lambda: _route_place_kernel.warmup(*args, grid=(t,), **kw)):
+            sync = None  # (a green context of few SMs: the three launches, the same values)
+        else:
+            _route_place_kernel[(t,)](*args, **kw)
+    if sync is None:
+        ids, gam, rank, start, tiles = route(logits, router_b, top_k, route_scale, num_e, tile, ctas, act)
+        if words:
+            nt, la, lb = lanes
+            _place_rows_kernel[(t,)](
+                x.view(torch.int32), x.stride(0) // 2, ids, rank, start, aq, a_s, rs if nv else aq,
+                w13.amax if nv else aq, w13.rcp if nv else aq, src2dst, dst2src, KA=ka, KB=kb, TOPK=top_k,
+                FMT=FMT[w13.kind], TILE=tile, NT=nt, LA=la, LB=lb, HW=hw, Active=act, num_warps=nt // 32,
+                enable_fp_fusion=False, **pdl(x))
+        else:
+            _place_quant_kernel[(t,)](
+                x, x.stride(0), ids, rank, start, aq, a_s, rs if nv else aq, w13.amax if nv else aq,
+                w13.rcp if nv else aq, src2dst, dst2src, t, KA=ka, KB=kb, TOPK=top_k, FMT=FMT[w13.kind], TILE=tile,
+                BR=1, HW=hw, Active=act, num_warps=8 if hid_in >= 2048 else 4, enable_fp_fusion=False, **pdl(x))
     gu = operand(rows, 2 * inter, dtype=torch.bfloat16, device=dev)
     _bmm(w13, 0, tile, ctas, aq.view(w13.bmm_data.dtype) if not nv else aq,
          a_s.view(torch.float8_e4m3fn) if nv else a_s, rs, tiles, gu)
@@ -1180,7 +1246,7 @@ def trtllm_moe(x: torch.Tensor, router_w: torch.Tensor, router_b, top_k: int, ro
             enable_fp_fusion=False, **pdl(gu))
     else:
         br = 2
-        _swiglu_quant_kernel[(triton.cdiv(rows, br),)](
+        _swiglu_quant_kernel[(cdiv(rows, br),)](
             gu.view(torch.int32), gu.stride(0) // 2, dst2src, gam, tiles, hq, hs, hr if nv else hq,
             w2.amax if nv else hq, w2.rcp if nv else hq, ctas, IA=ia, IB=ib, GATE_CAP=float(gate_cap),
             UP_CAP=float(up_cap), FMT=FMT[w2.kind], TILE=tile, BR=br, HW=hw, APPROX=approx, num_warps=4,

@@ -38,9 +38,10 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
-from simpleloop.kernels.triton_ops import _pdl_wait, _prefetch_l2, _round_to, pdl
-from simpleloop.kernels import scratch_dict
+from simpleloop.kernels.triton_ops import _pdl_wait, _prefetch_l2, _round_to, cdiv, next_power_of_2, pdl
+from simpleloop.kernels import lane_scratch
 from simpleloop.kernels import triton_ops as T_OPS
+from simpleloop.utils.device import cuda_major
 
 try:
     from triton.language.extra import libdevice
@@ -57,7 +58,7 @@ except ImportError:  # pragma: no cover - older Triton
 
 
 def _p2(n: int) -> int:
-    return triton.next_power_of_2(max(int(n), 1))
+    return next_power_of_2(max(int(n), 1))
 
 
 @functools.cache
@@ -66,6 +67,44 @@ def _num_sms(device_index: int) -> int:
 
 
 # ===================================================================== AttnRes
+# A row kernel takes the mask of used rows only for a launch of at least this many waves of programs (x SMs): a smaller
+# launch takes about one program's time whatever the other rows do, and the mask's test only lengthens every program's
+# start (B200, TML depth graphs, every row running: later loops +2% at 16 rows with the test in every launch)
+ACTIVE_MIN_WAVES = 2
+
+
+def active_rows(active: torch.Tensor | None, programs: int | None = None) -> torch.Tensor | None:
+    """The ``Active`` argument of the decode-size kernels here and in ``split3`` / ``trtllm_moe``:
+    ``ForwardBatch.active_rows`` (bool [T] on the device: the rows whose output the forward uses; None:
+    every row) as uint8. Their programs for the other rows return at once (a tile's when none of its
+    rows is used) and leave those rows' outputs unwritten; a used row's values are computed as
+    without the mask. ``programs``: the launch's, None for kernels that need the mask whatever their
+    size; below ``ACTIVE_MIN_WAVES`` x SMs None is returned, and every row is computed (correct: the
+    others' outputs are only not used).
+
+    What the writer of the mask (``DepthGraphs``, ``StageGraphs``) guarantees:
+
+    * it is written before the forward (an H2D copy before a graph's replay), never by a kernel of the
+      forward: the kernels read it before their PDL wait, beside their static inputs;
+    * a launch with no used row has its outputs, and those of the launches its stale reads feed, dropped.
+      Kernels here load data written two launches back before their own wait (the PRE / XPRE preloads), which
+      is safe where the launch in between has a used row: it lets them start only after it has waited for that
+      writer. A launch whose programs all return at once lets its dependent start, and preload, while the
+      writer two back still runs: stale reads (B200, a slow writer, a fully masked launch, a reader that loads
+      before its wait: 60 of 60 runs read stale data; with one used row: 0 of 60). Loads after the wait stay
+      ordered either way, and so do plain PyTorch kernels. Where a
+      launch has no used row: stage graphs never (a part has one request at least; capture warm-ups mark row
+      0); depth graphs in the loops past a batch's deepest depth, which a stand-in replay masks for every row
+      (``DepthGraphs.stand_in``; elsewhere the batch's deepest row runs every loop): the stale reads stay
+      within those loops, whose rows write no KV or state row (or the dummy row) and whose states
+      ``LoopRunner.run_masked`` drops for the copy it kept before the loop (``torch.where``, a plain kernel at
+      each loop boundary)."""
+    if active is None or (programs is not None
+                          and programs < ACTIVE_MIN_WAVES * _num_sms(active.device.index or 0)):
+        return None
+    return active.view(torch.uint8)
+
+
 @triton.jit
 def _load_stack(Blk, Par, t, oh, hm, on, NB, s_bt, s_bn, s_pt):
     """[NBP, BLOCK_H] fp32: rows 0..NB-1 = blocks, row NB = partial, rest 0."""
@@ -262,15 +301,21 @@ def _attn_res_row_kernel(
     scale, eps, norm_eps,
     NBP: tl.constexpr, BLOCK_H: tl.constexpr,
     W32: tl.constexpr, WN: tl.constexpr, WW: tl.constexpr, USE_PDL: tl.constexpr, PRE: tl.constexpr = False,
-    STACK: tl.constexpr = False,
+    STACK: tl.constexpr = False, Active=None,
 ):
     """``_attn_res_kernel`` for BLOCK_H >= H (decode): the stack is loaded once and kept
     in registers through the softmax, the mix and the RMSNorm. PRE: the query and the norm
     weight are loaded before the PDL wait (``triton_ops.PDL_PRELOAD``). STACK (with PRE): the
     finished blocks too; the kernel before this one wrote only the partial (the blocks are
     written at least two launches back, by kernels of ours that let their dependents start
-    only after their own wait, or before them)."""
+    only after their own wait, or before them). ``Active``: see ``active_rows`` (loaded beside the
+    static inputs, tested before the wait)."""
+    if Active is not None:
+        unused = tl.load(Active + tl.program_id(0)) == 0
     if not PRE:  # the load-after-wait kernel, statement for statement
+        if Active is not None:
+            if unused:
+                return
         _pdl_wait(USE_PDL)
     t = tl.program_id(0).to(tl.int64)
     qi = tl.program_id(1).to(tl.int64)
@@ -284,6 +329,9 @@ def _attn_res_row_kernel(
         if STACK:
             xb = tl.load(Blk + t * s_bt + on[:, None] * s_bn + oh[None, :], mask=(on < NB)[:, None] & hm[None, :],
                          other=0.0)
+        if Active is not None:
+            if unused:
+                return
         _pdl_wait(USE_PDL)
     if STACK:
         xp = tl.load(Par + t * s_pt + oh, mask=hm, other=0.0)
@@ -425,11 +473,13 @@ def attn_res(
     norm_eps: float = 0.0,
     norm_weight: torch.Tensor | None = None,
     out_weighted: torch.Tensor | None = None,
+    active: torch.Tensor | None = None,
 ) -> None:
     """blocks [T, NB, H] (any strides over T/NB), partial [T, H], queries [NQ, H] (rows
     may be stride 0). Writes, each [NQ, T, H] with unit stride over H:
     ``out32`` the fp32 mix (= reference ``attn_res(...).transpose(0, 1)``), ``out_norm``
-    its unweighted RMSNorm, ``out_weighted`` ``norm_weight[q] * rmsnorm(mix)``."""
+    its unweighted RMSNorm, ``out_weighted`` ``norm_weight[q] * rmsnorm(mix)``.
+    ``active``: ``ForwardBatch.active_rows`` (see ``active_rows``)."""
     t, nb, h = blocks.shape
     nq = queries.shape[0]
     assert partial.stride(-1) == 1 and queries.stride(-1) == 1 and (nb == 0 or blocks.stride(-1) == 1)
@@ -452,7 +502,8 @@ def attn_res(
         nw = 4 if nbp != 4 and t * nq > n_sms else 8
         pre = T_OPS.preload("attn_res")
         _attn_res_row_kernel[(t, nq)](*args, NBP=nbp, BLOCK_H=_p2(h), **flags, PRE=pre, num_warps=nw,
-                                      STACK=pre and nb > 0 and T_OPS.preload("attn_res_stack"), **pdl(blocks))
+                                      STACK=pre and nb > 0 and T_OPS.preload("attn_res_stack"),
+                                      Active=active_rows(active, t * nq), **pdl(blocks))
         return
     if ATTN_RES_FULL_MIN_TOKENS <= t <= ATTN_RES_FULL_MAX_TOKENS and nq <= 8 and nbp <= 8 and split is not None \
             and split[0] >= 64 \
@@ -469,7 +520,7 @@ def attn_res(
         kind, bt, bh = (one_block and ATTN_RES_PREFILL_ONE_BLOCK.get(key)) or ATTN_RES_PREFILL.get(key, ("tile", 2, 512))
         nqp = _p2(nq)
         if kind == "tile":
-            _attn_res_tile_kernel[(triton.cdiv(t, bt),)](
+            _attn_res_tile_kernel[(cdiv(t, bt),)](
                 blocks, partial, queries, *args[3:7], t, h, *args[9:], NB=nb, NQ=nq, NQP=nqp, NBP=nbp, BT=bt, BH=bh,
                 **flags, num_warps=1, **pdl(blocks))
         else:
@@ -488,7 +539,7 @@ def attn_res(
         # ~1.1x. The per-token kernel stays ahead for nb = 1, 3 and for the fp32 + norm
         # outputs of the message path (tile 0.6-0.9x there).
         bt, bh, nw = ATTN_RES_TILE.get((nb, nq), (16 if nq == 1 else 8, 256, 4))
-        _attn_res_tile_kernel[(triton.cdiv(t, bt),)](
+        _attn_res_tile_kernel[(cdiv(t, bt),)](
             blocks, partial, queries, *args[3:7], t, h, *args[9:], NB=nb, NQ=nq, NQP=_p2(nq), NBP=nbp, BT=bt, BH=bh,
             **flags, num_warps=nw, **pdl(blocks))
         return
@@ -562,15 +613,24 @@ def _gate_combine_kernel(
 def _gate_combine_row_kernel(
     Hx, Msg, FG, NormW, Out, H,
     s_hg, s_ht, s_mg, s_mt, s_fg, s_ft, s_wg, s_og, s_ot, eps, BLOCK_H: tl.constexpr, USE_PDL: tl.constexpr,
-    PRE: tl.constexpr = False,
+    PRE: tl.constexpr = False, First=None, Plain=None, s_pg=0, s_pt=0, SEL: tl.constexpr = False,
+    Active=None,
 ):
     """``_gate_combine_kernel`` for BLOCK_H >= H: one pass, the row stays in registers. PRE
     (``triton_ops.PDL_PRELOAD``): before the PDL wait, the norm weight and the two gate
     inputs are loaded: h and the message were written two or more launches back (the message
     at the pass boundary: it has left L2 since), and the launches in between, kernels of
     ours or cuBLAS's, let this one start only after they have waited for those writers.
-    Only the gate pre-activations (the predecessor's output) follow the wait."""
+    Only the gate pre-activations (the predecessor's output) follow the wait. SEL: rows whose
+    ``First`` (int8 [T]) is set store their ``Plain`` row instead (a mixed-stage pass's rows at
+    their first pass, ``message_gates``' ``first``). ``Active``: see ``active_rows`` (loaded
+    beside the static inputs, tested before the wait)."""
+    if Active is not None:
+        unused = tl.load(Active + tl.program_id(0)) == 0
     if not PRE:  # the load-after-wait kernel, statement for statement
+        if Active is not None:
+            if unused:
+                return
         _pdl_wait(USE_PDL)
     t = tl.program_id(0).to(tl.int64)
     g = tl.program_id(1).to(tl.int64)
@@ -580,6 +640,9 @@ def _gate_combine_row_kernel(
         w = tl.load(NormW + g * s_wg + oh, mask=hm, other=0.0).to(tl.float32)
         hx = tl.load(Hx + g * s_hg + t * s_ht + oh, mask=hm, other=0.0)
         m = tl.load(Msg + g * s_mg + t * s_mt + oh, mask=hm, other=0.0)
+        if Active is not None:
+            if unused:
+                return
         _pdl_wait(USE_PDL)
     if not PRE:
         hx = tl.load(Hx + g * s_hg + t * s_ht + oh, mask=hm, other=0.0)
@@ -590,7 +653,10 @@ def _gate_combine_row_kernel(
         w = tl.load(NormW + g * s_wg + oh, mask=hm, other=0.0).to(tl.float32)
     x = (1.0 - _tanh_f32(f)) * hx + _tanh_f32(gn) * m
     r = tl.math.rsqrt(tl.sum(x * x, 0) / H + eps)
-    tl.store(Out + g * s_og + t * s_ot + oh, (w * (x * r)).to(Out.dtype.element_ty), mask=hm)
+    y = (w * (x * r)).to(Out.dtype.element_ty)
+    if SEL:
+        y = tl.where(tl.load(First + t) != 0, tl.load(Plain + g * s_pg + t * s_pt + oh, mask=hm, other=0.0), y)
+    tl.store(Out + g * s_og + t * s_ot + oh, y, mask=hm)
 
 
 @triton.jit
@@ -695,7 +761,7 @@ def gate_blend_ok(ng: int, t: int, h: int, rank: int, up3, g: torch.Tensor) -> b
     if t < GATE_BLEND_MIN_TOKENS[3 if ng >= 3 else 1] or not g.is_cuda:
         return False
     bm, bn, _ = GATE_BLEND_TILE
-    return (torch.cuda.get_device_capability(g.device)[0] in GATE_BLEND_ARCHS and h % bn == 0 and rank % 16 == 0
+    return (cuda_major(g.device) in GATE_BLEND_ARCHS and h % bn == 0 and rank % 16 == 0
             and rank <= 128 and g.is_contiguous() and up3.is_contiguous())
 
 
@@ -732,13 +798,14 @@ def _gate_blend_kernel(Gd, Wd, Hd, Md, Xd, T, TPAD, HX_G, zero,
 
 @triton.jit
 def _gate_norm_row_kernel(X, NormW, Out, H, s_xg, s_xt, s_wg, s_og, s_ot, eps, zero, BLOCK_H: tl.constexpr,
-                          USE_PDL: tl.constexpr):
+                          USE_PDL: tl.constexpr, First=None, Plain=None, s_pg=0, s_pt=0, SEL: tl.constexpr = False):
     """The blended rows' RMSNorm: ``_gate_combine_row_kernel`` (load after the wait) called with h = message =
     the blended row X[g, t] and zero gate pre-activations, statement for statement (the same row layout and
     reduction: the same bits), except that the row is loaded once and the factors 1 - tanh(0) and tanh(0) come
     from one runtime zero (``zero``: the compiler cannot see that they are 1 and 0, so it keeps the blend), not
     from a row of zeros, one tanh pair per element: those had made the norm compute-bound (B200, 16k tokens,
-    3 gates: 331 -> 118 us, 1 gate: 115 -> 42 us). The blend then returns the row (an infinity: NaN, as there)."""
+    3 gates: 331 -> 118 us, 1 gate: 115 -> 42 us). The blend then returns the row (an infinity: NaN, as there).
+    SEL: as ``_gate_combine_row_kernel``'s."""
     _pdl_wait(USE_PDL)
     t = tl.program_id(0).to(tl.int64)
     g = tl.program_id(1).to(tl.int64)
@@ -751,7 +818,10 @@ def _gate_norm_row_kernel(X, NormW, Out, H, s_xg, s_xt, s_wg, s_og, s_ot, eps, z
     hx = tl.load(X + g * s_xg + t * s_xt + oh, mask=hm, other=0.0)
     x = a * hx + b * hx
     r = tl.math.rsqrt(tl.sum(x * x, 0) / H + eps)
-    tl.store(Out + g * s_og + t * s_ot + oh, (w * (x * r)).to(Out.dtype.element_ty), mask=hm)
+    y = (w * (x * r)).to(Out.dtype.element_ty)
+    if SEL:
+        y = tl.where(tl.load(First + t) != 0, tl.load(Plain + g * s_pg + t * s_pt + oh, mask=hm, other=0.0), y)
+    tl.store(Out + g * s_og + t * s_ot + oh, y, mask=hm)
 
 
 def _gate_blend(x32: torch.Tensor, msg32: torch.Tensor, g: torch.Tensor, up1: torch.Tensor) -> torch.Tensor:
@@ -761,7 +831,7 @@ def _gate_blend(x32: torch.Tensor, msg32: torch.Tensor, g: torch.Tensor, up1: to
     ng, t, h = msg32.shape
     rank = g.shape[-1]
     bm, bn, warps = GATE_BLEND_TILE
-    tpad = triton.cdiv(t, bm) * bm
+    tpad = cdiv(t, bm) * bm
     x = torch.empty(ng, tpad, h, dtype=torch.float32, device=g.device)
     shared = x32.stride(0) == 0  # one h for every gate (q / k / v of a sliding-window layer)
     hx2 = x32[0] if shared else x32.reshape(ng * t, h)
@@ -772,10 +842,18 @@ def _gate_blend(x32: torch.Tensor, msg32: torch.Tensor, g: torch.Tensor, up1: to
     xd = TensorDescriptor.from_tensor(x.view(ng * tpad, h), [bm, bn])
     tpp, stages = GATE_BLEND_LOOP
     ntiles = tpad // bm
-    _gate_blend_kernel[(ng, triton.cdiv(ntiles, tpp), h // bn)](
+    _gate_blend_kernel[(ng, cdiv(ntiles, tpp), h // bn)](
         gd, wd, hd, md, xd, t, tpad, 0 if shared else t, 0.0, NH=h, BM=bm, BN=bn, TPP=tpp, STAGES=stages,
         num_warps=warps, **pdl(g))
     return x
+
+
+def _bmm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``torch.bmm(a, b)``, written into an output of its own (``out=``): the same ATen kernel (cuBLAS), without the
+    Python router that torch puts in front of ``aten::bmm`` for its outer-product override (``torch._native``), which
+    tests each call and took about 70 us of host time a call (B200, Inkling 2 Mini prefill: 5,232 calls in two offline
+    loads, 0.37 s); none of these products is an outer product (their inner dimension is the rank or 2H)."""
+    return torch.bmm(a, b, out=torch.empty(a.shape[0], a.shape[1], b.shape[2], dtype=a.dtype, device=a.device))
 
 
 def message_gates(
@@ -788,6 +866,9 @@ def message_gates(
     eps: float,
     out_dtype,
     up3: torch.Tensor | None = None,
+    first: torch.Tensor | None = None,
+    plain: torch.Tensor | None = None,
+    active: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """G stacked message gates followed by their RMSNorms.
 
@@ -795,7 +876,11 @@ def message_gates(
     [norm(h); norm(m)] in the model dtype; down [G, rank, 2H]; up [G, 2H, rank] fp32
     (forget rows, then gain rows); norm_weight [G, H] (rows may be stride 0); up3:
     optional ``split3(up)`` [3, G, 2H, rank] (the fp32 up GEMM on bf16 tensor cores).
-    Returns norm_weight[g] * rmsnorm((1 - tanh f) h + tanh(g) m) as [G, T, H]."""
+    Returns norm_weight[g] * rmsnorm((1 - tanh f) h + tanh(g) m) as [G, T, H]; with ``first``
+    (int8 [T]) and ``plain`` ([G, T, H] in ``out_dtype``, rows may be stride 0), ``plain``'s rows
+    where ``first`` is set (a mixed-stage pass, ``InklingLayer.forward_fused``), in the norm's kernel.
+    ``active``: ``ForwardBatch.active_rows`` (see ``active_rows``)."""
+    sel = {} if first is None else dict(First=first, Plain=plain, s_pg=plain.stride(0), s_pt=plain.stride(1), SEL=True)
     ng, t, h = x32.shape
     rank = down.shape[1]
     if t <= MSG_TRITON_MAX_TOKENS and _p2(rank) == rank and g_in.stride(-1) == 1:
@@ -803,15 +888,15 @@ def message_gates(
         g = torch.empty(ng, t, rank, dtype=torch.float32, device=x32.device)
         br, line = 4, 128 // down.element_size()  # elements per 128-byte line
         unroll = MSG_DOWN_UNROLL and down.shape[2] <= MSG_DOWN_UNROLL_MAX_K and _unroll_arch()
-        _msg_down_kernel[(ng, t, triton.cdiv(rank, br))](
+        _msg_down_kernel[(ng, t, cdiv(rank, br))](
             g_in, down, g, t, down.shape[2], rank, g_in.stride(0), g_in.stride(1), down.stride(0), down.stride(1),
             BR=br, BKC=1024, PRE=T_OPS.preload("msg_down") and down.stride(2) == 1,
-            PL=_p2(triton.cdiv(down.shape[2], line)), LINE=line,
-            XL=_p2(triton.cdiv(down.shape[2], 128 // g_in.element_size())), XLINE=128 // g_in.element_size(),
+            PL=_p2(cdiv(down.shape[2], line)), LINE=line,
+            XL=_p2(cdiv(down.shape[2], 128 // g_in.element_size())), XLINE=128 // g_in.element_size(),
             KC=down.shape[2] if unroll else 0, num_warps=4, **pdl(g_in))
         fg = torch.empty(ng, t, up.shape[1], dtype=torch.float32, device=x32.device)
         bc = 128
-        _msg_up_kernel[(ng, t, triton.cdiv(up.shape[1], bc))](
+        _msg_up_kernel[(ng, t, cdiv(up.shape[1], bc))](
             g, up, fg, t, rank, up.shape[1], up.stride(0), up.stride(1), fg.stride(0), fg.stride(1),
             BC=bc, PRE=T_OPS.preload("msg_up"), num_warps=4, **pdl(g))
     elif up3 is not None and g_in.dtype == torch.bfloat16 and up3.stride(-1) == 1:
@@ -819,28 +904,30 @@ def message_gates(
         # fusing it into the combine measured slower, 553 us: every token tile re-reads the weights)
         from simpleloop.kernels.split3 import gemm_split3
 
-        g = torch.bmm(g_in, down.transpose(1, 2))  # bf16, as F.linear rounds it
+        g = _bmm(g_in, down.transpose(1, 2))  # bf16, as F.linear rounds it
         if gate_blend_ok(ng, t, h, rank, up3, g) and _p2(h) <= 4096 and msg32.is_contiguous() \
                 and (x32.stride(0) == 0 or x32.is_contiguous()):
             x = _gate_blend(x32, msg32, g, up3[0])
             out = torch.empty(ng, t, h, dtype=out_dtype, device=x32.device)
             _gate_norm_row_kernel[(t, ng)](x, norm_weight, out, h, x.stride(0), x.stride(1), norm_weight.stride(0),
                                            out.stride(0), out.stride(1), eps, 0.0, BLOCK_H=_p2(h), num_warps=8,
-                                           **pdl(x))
+                                           **sel, **pdl(x))
             return out
-        fg = gemm_split3(g, up3)  # [G, T, 2H] fp32
+        fg = gemm_split3(g, up3, active=active)  # [G, T, 2H] fp32
     else:
-        g = torch.bmm(g_in, down.transpose(1, 2)).float()  # bf16 GEMM output, as F.linear rounds it
-        fg = torch.bmm(g, up.transpose(1, 2))  # [G, T, 2H] fp32
+        g = _bmm(g_in, down.transpose(1, 2)).float()  # bf16 GEMM output, as F.linear rounds it
+        fg = _bmm(g, up.transpose(1, 2))  # [G, T, 2H] fp32
     out = torch.empty(ng, t, h, dtype=out_dtype, device=x32.device)
     args = (x32, msg32, fg, norm_weight, out, h, x32.stride(0), x32.stride(1), msg32.stride(0), msg32.stride(1),
             fg.stride(0), fg.stride(1), norm_weight.stride(0), out.stride(0), out.stride(1), eps)
     if _p2(h) <= 4096:  # one pass, the row in registers (prefill: half the traffic of two passes)
         # (decode sizes only: a prefill's early-launched programs would hold SMs of the GEMM before them)
         _gate_combine_row_kernel[(t, ng)](*args, BLOCK_H=_p2(h), PRE=T_OPS.preload("gate") and t <= PRELOAD_MAX_TOKENS,
-                                          num_warps=8, **pdl(x32))
+                                          num_warps=8, Active=active_rows(active, t * ng), **sel, **pdl(x32))
     else:
         _gate_combine_kernel[(t, ng)](*args, BLOCK_H=min(1024, _p2(h)), num_warps=4, **pdl(x32))
+        if first is not None:
+            out = torch.where(first[None, :, None] != 0, plain, out)
     return out
 
 
@@ -903,14 +990,20 @@ def _conv_res_kernel(
     X, S, Res, Out, W, Loc, Slots, Pos, Ext, XRows,
     C, s_xt, s_rt, s_ot, div,
     KW: tl.constexpr, X_TOPK: tl.constexpr, HAS_RES: tl.constexpr, BLOCK_C: tl.constexpr, HAS_ROWS: tl.constexpr,
-    USE_PDL: tl.constexpr, PRE: tl.constexpr = False, RPRE: tl.constexpr = False,
+    USE_PDL: tl.constexpr, PRE: tl.constexpr = False, RPRE: tl.constexpr = False, Active=None,
 ):
     """PRE (KW == 4, ``triton_ops.PDL_PRELOAD``): what the predecessor does not write is
     loaded before the PDL wait: the taps, the step's positions and window slots, and the
     window's state rows (written by earlier forwards); the input rows follow the wait.
     RPRE (with PRE): the residual row too (written two or more launches back, with a kernel
-    of ours in between)."""
+    of ours in between). ``Active``: see ``active_rows`` (an unused row writes no state row; loaded
+    beside the static inputs, tested before the wait)."""
+    if Active is not None:
+        unused = tl.load(Active + tl.program_id(0)) == 0
     if not PRE:  # the load-after-wait kernel, statement for statement
+        if Active is not None:
+            if unused:
+                return
         _pdl_wait(USE_PDL)
     t = tl.program_id(0).to(tl.int64)
     oc = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
@@ -929,6 +1022,9 @@ def _conv_res_kernel(
         sv3 = _conv_state_value(S, 3, ext, pos, tl.load(Slots + t * KW + 3), C, oc, cm)
         if RPRE:
             rv = tl.load(Res + t * s_rt + oc, mask=cm, other=0.0)
+        if Active is not None:
+            if unused:
+                return
         _pdl_wait(USE_PDL)
     else:
         pos = tl.load(Pos + t)
@@ -982,16 +1078,24 @@ def _conv_res_tile_kernel(
     T, C, s_xt, s_rt, s_ot, div,
     KW: tl.constexpr, X_TOPK: tl.constexpr, HAS_RES: tl.constexpr, BT: tl.constexpr, BC: tl.constexpr,
     HAS_ROWS: tl.constexpr, USE_PDL: tl.constexpr, PRE: tl.constexpr = False, RPRE: tl.constexpr = False,
+    Active=None,
 ):
     """``_conv_res_kernel`` over BT consecutive tokens x BC channels per program (prefill):
     the per-token indices load as vectors, and a row read for lag j of token t is the lag
     j + 1 row of token t + 1 (served from L1 within the tile). PRE (KW == 4,
     ``triton_ops.PDL_PRELOAD``): the taps, the step's positions and window slots and the
-    window's state rows are loaded before the PDL wait, as in ``_conv_res_kernel``."""
-    if not PRE:  # the load-after-wait kernel, statement for statement
-        _pdl_wait(USE_PDL)
+    window's state rows are loaded before the PDL wait, as in ``_conv_res_kernel``.
+    ``Active``: see ``active_rows`` (a tile of unused rows only; loaded beside the static inputs,
+    tested before the wait)."""
     t = tl.program_id(0) * BT + tl.arange(0, BT)
     tm = t < T
+    if Active is not None:
+        unused = tl.max(tl.load(Active + t, mask=tm, other=0), 0) == 0
+    if not PRE:  # the load-after-wait kernel, statement for statement
+        if Active is not None:
+            if unused:
+                return
+        _pdl_wait(USE_PDL)
     t64 = t.to(tl.int64)
     oc = tl.program_id(1) * BC + tl.arange(0, BC)
     cm = oc < C
@@ -1010,6 +1114,9 @@ def _conv_res_tile_kernel(
         sv3 = _conv_tile_state(S, Slots, t64, tm, 3, ext, pos, C, oc, m2, KW)
         if RPRE:
             rv = tl.load(Res + t64[:, None] * s_rt + oc[None, :], mask=m2, other=0.0)
+        if Active is not None:
+            if unused:
+                return
         _pdl_wait(USE_PDL)
     else:
         pos = tl.load(Pos + t, mask=tm, other=0)
@@ -1083,7 +1190,8 @@ def conv_residual(
     """``residual + static_short_conv(x)`` (conv output rounded to the model dtype first,
     as the reference does) in ``out_dtype``. ``topk > 0``: x is the [T, topk, C] expert
     output and the conv input is its sum over top-k (fp32), rounded to the model dtype;
-    with ``x_rows`` [T * topk], x is [rows, C] and token t's k-th row is x[x_rows[t * topk + k]]."""
+    with ``x_rows`` [T * topk], x is [rows, C] and token t's k-th row is x[x_rows[t * topk + k]].
+    ``fb.active_rows``: see ``active_rows``."""
     state = fb.kv_pool.state_buffers[slot]
     c = state.shape[1]
     t = fb.num_tokens if x_rows is not None else x.shape[0]
@@ -1097,24 +1205,26 @@ def conv_residual(
     rpre = pre and residual is not None and T_OPS.preload("conv_res")
     if t >= CONV_TILE_MIN_TOKENS:
         bt, bc, nw = CONV_TILE[topk > 0]
-        _conv_res_tile_kernel[(triton.cdiv(t, bt), triton.cdiv(c, bc))](
+        _conv_res_tile_kernel[(cdiv(t, bt), cdiv(c, bc))](
             x, state, residual if residual is not None else x, out, weight, loc, slots, fb.positions,
             fb.extend_offsets(), x_rows if x_rows is not None else loc, t, c, x.stride(0),
             0 if residual is None else residual.stride(0), out.stride(0),
             math.sqrt(kw + 1), KW=kw, X_TOPK=topk, HAS_RES=residual is not None, BT=bt, BC=bc,
             HAS_ROWS=x_rows is not None, PRE=pre and t <= PRELOAD_MAX_TOKENS,
-            RPRE=rpre and t <= PRELOAD_MAX_TOKENS, num_warps=nw, **pdl(x),
+            RPRE=rpre and t <= PRELOAD_MAX_TOKENS,
+            Active=active_rows(fb.active_rows, cdiv(t, bt) * cdiv(c, bc)), num_warps=nw, **pdl(x),
         )
         return out
     # many short programs hide the dependent loads (slot, then window row): one per 128
     # channels at t = 1; 256-channel blocks at prefill sizes (8k tokens: 309 -> 98 us on B200)
     block_c = 256 if t >= 8 else 128
-    _conv_res_kernel[(t, triton.cdiv(c, block_c))](
+    _conv_res_kernel[(t, cdiv(c, block_c))](
         x, state, residual if residual is not None else x, out, weight, loc, slots, fb.positions,
         fb.extend_offsets(), x_rows if x_rows is not None else loc, c, x.stride(0),
         0 if residual is None else residual.stride(0), out.stride(0),
         math.sqrt(kw + 1), KW=kw, X_TOPK=topk, HAS_RES=residual is not None, BLOCK_C=block_c,
-        HAS_ROWS=x_rows is not None, PRE=pre, RPRE=rpre, num_warps=4 if block_c == 256 else 1,
+        HAS_ROWS=x_rows is not None, PRE=pre, RPRE=rpre,
+        Active=active_rows(fb.active_rows, t * cdiv(c, block_c)), num_warps=4 if block_c == 256 else 1,
         **pdl(x),
     )
     return out
@@ -1265,18 +1375,27 @@ def _attn_prologue_kernel(
     q_thr, r_thr, k_thr, v_eps, alpha, n_floor, div,
     H: tl.constexpr, HP: tl.constexpr, D: tl.constexpr, DR: tl.constexpr, DRP: tl.constexpr,
     HKV: tl.constexpr, HKVP: tl.constexpr, KW: tl.constexpr, LOG: tl.constexpr, DYN: tl.constexpr, USE_PDL: tl.constexpr,
-    PRE: tl.constexpr = False, Kd=None, Vd=None, DENSE: tl.constexpr = False,
+    PRE: tl.constexpr = False, Kd=None, Vd=None, DENSE: tl.constexpr = False, Active=None,
 ):
     """PRE (KW == 4, ``triton_ops.PDL_PRELOAD``): the scales, the static taps, the step's
     positions and window slots and the convs' state rows are loaded before the PDL wait,
     the projected rows after it. DENSE (not with PRE): the final k / v rows also to row t
-    of Kd / Vd [T, HKV * D]."""
+    of Kd / Vd [T, HKV * D]. ``Active``: see ``active_rows`` (an unused row writes no K / V
+    and no state row; loaded beside the position, tested before the rest)."""
+    if Active is not None:
+        unused = tl.load(Active + tl.program_id(0)) == 0
     if not PRE:  # the load-after-wait kernel, statement for statement
+        if Active is not None:
+            if unused:
+                return
         _pdl_wait(USE_PDL)
     t = tl.program_id(0).to(tl.int64)
     which = tl.program_id(1)
     if PRE:
         pos = tl.load(Pos + t)
+        if Active is not None:
+            if unused:
+                return
         if which == 0:
             qs = _scale_load(QScale, H, HP, D, D)
             rsc = _scale_load(RScale, H, HP, DR, DRP)
@@ -1325,7 +1444,8 @@ def attn_prologue(
     ``InklingLayer.refresh_derived`` prepares it).
     Writes k/v conv inputs to their state slots and the final k/v to KV slot ``kv_slot``;
     with ``kv_dense`` (k, v [T, kv_heads, head_dim]) also to row t of those, in token order.
-    Returns q [T, H, D] and rel_states [T, H, d_rel] in the model dtype."""
+    Returns q [T, H, D] and rel_states [T, H, d_rel] in the model dtype. ``fb.active_rows``:
+    see ``active_rows``."""
     t = yq.shape[0]
     pool = fb.kv_pool
     kc, vc = pool.get_kv(kv_slot)
@@ -1351,7 +1471,8 @@ def attn_prologue(
         q_thr, rel_thr, k_thr, v_eps, float(alpha), float(n_floor), math.sqrt((2 * kw + 1) if dynamic else (kw + 1)),
         H=heads, HP=_p2(heads), D=head_dim, DR=d_rel, DRP=_p2(d_rel), HKV=kv_heads, HKVP=_p2(kv_heads), KW=kw,
         LOG=log_scaling is not None, DYN=dynamic, PRE=pre, Kd=kv_dense[0] if kv_dense is not None else None,
-        Vd=kv_dense[1] if kv_dense is not None else None, DENSE=kv_dense is not None, num_warps=4, **pdl(yq),
+        Vd=kv_dense[1] if kv_dense is not None else None, DENSE=kv_dense is not None,
+        Active=active_rows(fb.active_rows, 3 * t), num_warps=4, **pdl(yq),
     )
     return q, rel
 
@@ -1381,7 +1502,7 @@ def _rel_attn_decode_kernel(
     H: tl.constexpr, WINDOW: tl.constexpr, GROUP: tl.constexpr, GP: tl.constexpr, D: tl.constexpr,
     DR: tl.constexpr, DRP: tl.constexpr, BLOCK_N: tl.constexpr, SPLITS: tl.constexpr, IEEE: tl.constexpr, USE_PDL: tl.constexpr,
     DYN: tl.constexpr = False, S0: tl.constexpr = 1, MINB: tl.constexpr = 1, PF: tl.constexpr = 0,
-    PW: tl.constexpr = 0, LINE: tl.constexpr = 64,
+    PW: tl.constexpr = 0, LINE: tl.constexpr = 64, Active=None,
 ):
     """DYN (full-attention layers, ``DECODE_DYN_MINB``): SPLITS is the grid's split count, and a request with n key
     blocks uses max(S0, min(SPLITS, n // MINB)) of them (the rest return at once): S0, the batch's configured count,
@@ -1391,12 +1512,18 @@ def _rel_attn_decode_kernel(
     PF > 0 or PW > 0 (``DECODE_PREFETCH``): the K / V rows of the program's first PW key blocks are prefetched
     into L2 before the PDL wait, and each iteration prefetches the block PF ahead; the tables, the sink and
     the gate rows (written two launches back, the prologue in between) are read before the wait too. The
-    loop's statements are the same, so are the values."""
+    loop's statements are the same, so are the values. ``Active``: see ``active_rows`` (a used row's split 0 always
+    runs, so a launch with a used row has a program that waits)."""
     b = tl.program_id(0).to(tl.int64)  # request = token (one query each)
     g = tl.program_id(1)
     sp = tl.program_id(2)
+    if Active is not None:  # (loaded beside the tables; written before the forward, as they are)
+        used = tl.load(Active + b) != 0
     kv0 = tl.load(KvIndptr + b)
     kv1 = tl.load(KvIndptr + b + 1)
+    if Active is not None:
+        if not used:
+            return
     if DYN:
         # (before the wait: the batch's tables are written before its forward, not by the previous kernel; the
         # programs of splits a request does not take leave at once instead of holding a slot through the wait)
@@ -1545,11 +1672,15 @@ def _combine_splits(Opart, Lpart, Gate, O, s_gt, s_ot, b, h, ns, STRIDE: tl.cons
 def _rel_attn_combine_kernel(Opart, Lpart, Gate, O, s_gt, s_ot,
                              H: tl.constexpr, D: tl.constexpr, SPLITS: tl.constexpr, SP: tl.constexpr, USE_PDL: tl.constexpr,
                              KvIndptr=None, DYN: tl.constexpr = False, S0: tl.constexpr = 1, SP0: tl.constexpr = 1,
-                             MINB: tl.constexpr = 1, BLOCK_N: tl.constexpr = 64):
+                             MINB: tl.constexpr = 1, BLOCK_N: tl.constexpr = 64, Active=None):
     """DYN: the request's split count as the split kernel chose it; at S0 (short contexts) the merge of S0 lanes
-    without DYN, value for value (S0 = 1: nothing to merge, the split kernel wrote the output)."""
-    _pdl_wait(USE_PDL)
+    without DYN, value for value (S0 = 1: nothing to merge, the split kernel wrote the output; such a program still
+    waits, so the launch ends after the split kernel). ``Active``: see ``active_rows`` (a used row's programs wait)."""
     b = tl.program_id(0).to(tl.int64)
+    if Active is not None:
+        if tl.load(Active + b) == 0:
+            return
+    _pdl_wait(USE_PDL)
     h = tl.program_id(1)
     if DYN:
         nblk = tl.cdiv(tl.load(KvIndptr + b + 1) - tl.load(KvIndptr + b), BLOCK_N)
@@ -1664,7 +1795,7 @@ def decode_config(batch: int, kv_heads: int, head_dim: int, elem_size: int, devi
     block_n = 64 if head_dim <= 128 else 32
     sms = _num_sms(device.index if device.index is not None else torch.cuda.current_device())
     groups = batch * kv_heads
-    blocks = triton.cdiv(min(window or 1024, 4096), block_n)
+    blocks = cdiv(min(window or 1024, 4096), block_n)
     tile = 2 * block_n * head_dim * elem_size  # one staged K tile + one V tile
     small_tiles = DECODE_CTAS_PER_SM * (2 * tile + (8 << 10)) <= DECODE_SMEM_BYTES
     if groups <= DECODE_CTAS_PER_SM * sms:
@@ -1679,11 +1810,12 @@ def decode_config(batch: int, kv_heads: int, head_dim: int, elem_size: int, devi
 def rel_attn_decode(
     q: torch.Tensor, rel: torch.Tensor, k_buf: torch.Tensor, v_buf: torch.Tensor, rel_proj: torch.Tensor,
     sinks: torch.Tensor, gate: torch.Tensor, *, kv_indices, kv_indptr, kv_pos0, q_pos0, scale: float,
-    window: int | None, splits: int | None = None, **_,
+    window: int | None, splits: int | None = None, active: torch.Tensor | None = None, **_,
 ) -> torch.Tensor:
     """One query per request. q [B, H, D], rel [B, H, d_rel] contiguous; sinks [B, H] and
     gate [B, H * D] may be row-strided. Returns sigmoid(gate) * attention, [B, H * D].
-    ``splits`` overrides the launch config's KV split count (``decode_config``)."""
+    ``splits`` overrides the launch config's KV split count (``decode_config``). ``active``:
+    ``ForwardBatch.active_rows`` (see ``active_rows``)."""
     b, h, d = q.shape
     hkv = k_buf.shape[1]
     dr = rel.shape[-1]
@@ -1701,6 +1833,7 @@ def rel_attn_decode(
     if dyn and q.element_size() == 2:
         stages = max(stages, DECODE_DYN_STAGES)  # (the pipeline's depth: the same operations, the same values)
     dyn = dyn or big
+    act = active_rows(active)
     if splits > 1:
         opart = torch.empty(b * splits * h, d, dtype=torch.float32, device=q.device)
         lpart = torch.empty(b * splits * h, dtype=torch.float32, device=q.device)
@@ -1716,13 +1849,14 @@ def rel_attn_decode(
         **(dict(DYN=True, S0=cfg_splits, MINB=minb) if dyn else {}),
         **(_decode_prefetch_args(warps, stages, k_buf.element_size()) if decode_prefetch(q.device) and
            _decode_prefetch_fits(b * hkv, q.device.index if q.device.index is not None else torch.cuda.current_device())
-           else {}), **pdl(q),
+           else {}), Active=act, **pdl(q),
     )
     if splits > 1:
         extra = dict(KvIndptr=kv_indptr, DYN=True, S0=cfg_splits, SP0=_p2(cfg_splits), MINB=minb,
                      BLOCK_N=block_n) if dyn else {}
         _rel_attn_combine_kernel[(b, h)](opart, lpart, gate, out, gate.stride(0), out.stride(0),
-                                         H=h, D=d, SPLITS=splits, SP=_p2(splits), num_warps=4, **extra, **pdl(opart))
+                                         H=h, D=d, SPLITS=splits, SP=_p2(splits), num_warps=4, Active=act, **extra,
+                                         **pdl(opart))
     return out
 
 
@@ -1769,12 +1903,19 @@ DECODE_DYN_BIG_SPLITS = int(os.environ.get("SIMPLELOOP_DECODE_DYN_BIG_SPLITS", "
 # ===================================================================== MoE
 @triton.jit
 def _router_topk_kernel(Logits, Bias, Ids, Wts, E, s_lt, route_scale,
-                        TOPK: tl.constexpr, TOPKP: tl.constexpr, EP: tl.constexpr, HAS_BIAS: tl.constexpr, USE_PDL: tl.constexpr):
+                        TOPK: tl.constexpr, TOPKP: tl.constexpr, EP: tl.constexpr, HAS_BIAS: tl.constexpr, USE_PDL: tl.constexpr,
+                        Active=None):
+    """``Active`` (uint8 [T], ``router_topk``'s ``active``): a row where it is 0 is routed from zero logits."""
+    if Active is not None:  # (written before the forward: read before the wait, ``active_rows``)
+        live = tl.load(Active + tl.program_id(0)) != 0
     _pdl_wait(USE_PDL)
     t = tl.program_id(0).to(tl.int64)
     oe = tl.arange(0, EP)
     em = oe < E
-    s = tl.sigmoid(tl.load(Logits + t * s_lt + oe, mask=em, other=0.0))
+    lm = em  # (the logits read)
+    if Active is not None:
+        lm = em & live
+    s = tl.sigmoid(tl.load(Logits + t * s_lt + oe, mask=lm, other=0.0))
     ch = s
     if HAS_BIAS:
         ch = s + tl.load(Bias + oe, mask=em, other=0.0)
@@ -1793,13 +1934,20 @@ def _router_topk_kernel(Logits, Bias, Ids, Wts, E, s_lt, route_scale,
     tl.store(Wts + t * TOPK + ok, wv / (tl.sum(wv, 0) + 1e-20) * route_scale, mask=km)
 
 
-def router_topk(logits: torch.Tensor, bias: torch.Tensor | None, top_k: int, scale: float):
-    """``layers.moe.sigmoid_topk_route`` after its GEMM: ids [T, k] int32, weights fp32."""
+def router_topk(logits: torch.Tensor, bias: torch.Tensor | None, top_k: int, scale: float,
+                active: torch.Tensor | None = None):
+    """``layers.moe.sigmoid_topk_route`` after its GEMM: ids [T, k] int32, weights fp32.
+
+    ``active`` (``ForwardBatch.active_rows``: bool [T] on the device, or None: every row): a row where it is False is
+    routed from zero logits, whatever its row of ``logits`` holds (a masked forward may leave it unwritten,
+    ``active_rows``: NaN picks no expert, or one past E when the expert count is no power of two), so its experts
+    are valid ones; a used row's route is the one without the mask, bit for bit."""
     t, e = logits.shape
     ids = torch.empty(t, top_k, dtype=torch.int32, device=logits.device)
     w = torch.empty(t, top_k, dtype=torch.float32, device=logits.device)
     _router_topk_kernel[(t,)](logits, bias if bias is not None else logits, ids, w, e, logits.stride(0), float(scale),
-                              TOPK=top_k, TOPKP=_p2(top_k), EP=_p2(e), HAS_BIAS=bias is not None, num_warps=4, **pdl(logits))
+                              TOPK=top_k, TOPKP=_p2(top_k), EP=_p2(e), HAS_BIAS=bias is not None,
+                              Active=active_rows(active), num_warps=4, **pdl(logits))
     return ids, w
 
 
@@ -1997,18 +2145,6 @@ def _align_place_kernel(Ids, Rank, Start, SortedIds, tk, BLOCK: tl.constexpr, US
     tl.store(SortedIds + tl.load(Start + e, mask=m, other=0) + tl.load(Rank + i, mask=m, other=0), i, mask=m)
 
 
-_ALIGN_COUNTERS: dict = scratch_dict()
-
-
-def _align_counters(device, num_experts: int) -> torch.Tensor:
-    """Per-device expert counters, zero between calls (``_align_offsets_kernel`` resets them)."""
-    key = (device, num_experts)
-    c = _ALIGN_COUNTERS.get(key)
-    if c is None:
-        c = _ALIGN_COUNTERS[key] = torch.zeros(num_experts, dtype=torch.int32, device=device)
-    return c
-
-
 PARALLEL_ALIGN_MIN = 4096
 ATOMIC_ALIGN_MIN = 64  # below: one program (_moe_align_small_kernel) is as fast as three launches
 # blocks of one expert on the atomic path (a constant: no compile per batch shape); its rows are at
@@ -2022,7 +2158,7 @@ ALIGN_MAX_BLOCKS_PER_EXPERT = 64
 def align_parallel(tk: int, rows_max: int, block_m: int) -> bool:
     """moe_align takes the chunked (parallel, ordered) path: many assignments whose expert rows
     exceed the atomic path's blocks per expert."""
-    return tk >= PARALLEL_ALIGN_MIN and triton.cdiv(rows_max, block_m) > ALIGN_MAX_BLOCKS_PER_EXPERT
+    return tk >= PARALLEL_ALIGN_MIN and cdiv(rows_max, block_m) > ALIGN_MAX_BLOCKS_PER_EXPERT
 
 
 def align_path(tk: int, rows_max: int, block_m: int, atomic: bool) -> str:
@@ -2032,7 +2168,7 @@ def align_path(tk: int, rows_max: int, block_m: int, atomic: bool) -> str:
     warm-up). The atomic path writes at most ALIGN_MAX_BLOCKS_PER_EXPERT blocks per expert; an expert
     that may need more goes elsewhere (top-8 Inkling never does below PARALLEL_ALIGN_MIN: its experts
     hold under 512 rows; top-k <= 4 models can)."""
-    fits = triton.cdiv(rows_max, block_m) <= ALIGN_MAX_BLOCKS_PER_EXPERT
+    fits = cdiv(rows_max, block_m) <= ALIGN_MAX_BLOCKS_PER_EXPERT
     if tk >= PARALLEL_ALIGN_MIN and (not atomic or not fits):
         return "parallel"
     if tk >= ATOMIC_ALIGN_MIN and atomic and fits:
@@ -2052,16 +2188,17 @@ def moe_align(ids: torch.Tensor, block_m: int, num_experts: int) -> tuple[torch.
     tk = flat.numel()
     dev = flat.device
     rows_max = ids.shape[0] if ids.dim() == 2 else tk  # rows of one expert (top-k experts are distinct)
-    atomic = dev.type == "cuda" and (
-        (dev, num_experts) in _ALIGN_COUNTERS or not torch.cuda.is_current_stream_capturing())
+    # the atomic path's expert counters, zero between calls (``_align_offsets_kernel`` resets them): None while
+    # capturing before their first eager use (the warm-up forward runs first), then another path
+    counts = lane_scratch("moe_align", dev, (num_experts,), torch.int32) if dev.type == "cuda" else None
     # sum over experts of ceil(count / block_m) <= tk // block_m + (non-empty experts):
     # decode grids get one block per routed expert instead of one per expert
     nblk = tk // block_m + min(num_experts, tk)
     cap = nblk * block_m
-    path = align_path(tk, rows_max, block_m, atomic)
+    path = align_path(tk, rows_max, block_m, counts is not None)
     if path == "parallel":
-        ch, ep = max(512, _p2(triton.cdiv(tk, 128))), _p2(num_experts)  # <= 128 chunks
-        g = triton.cdiv(tk, ch)
+        ch, ep = max(512, _p2(cdiv(tk, 128))), _p2(num_experts)  # <= 128 chunks
+        g = cdiv(tk, ch)
         sorted_ids = torch.full((cap,), tk, dtype=torch.int32, device=dev)
         expert_ids = torch.empty(nblk, dtype=torch.int32, device=dev)
         partial = torch.empty(g, ep, dtype=torch.int32, device=dev)
@@ -2073,18 +2210,16 @@ def moe_align(ids: torch.Tensor, block_m: int, num_experts: int) -> tuple[torch.
         return sorted_ids, expert_ids
     sorted_ids = torch.empty(cap, dtype=torch.int32, device=dev)
     expert_ids = torch.empty(nblk, dtype=torch.int32, device=dev)
-    # (the counters are allocated outside graph capture: the warm-up forward runs first)
     if path == "atomic":
-        counts = _align_counters(dev, num_experts)
         rank = torch.empty(tk, dtype=torch.int32, device=dev)
         start = torch.empty(num_experts, dtype=torch.int32, device=dev)
         ep = _p2(num_experts)
-        _align_count_kernel[(triton.cdiv(tk, 128),)](flat, counts, rank, tk, E=num_experts, EP=ep, BLOCK=128,
+        _align_count_kernel[(cdiv(tk, 128),)](flat, counts, rank, tk, E=num_experts, EP=ep, BLOCK=128,
                                                      num_warps=4, **pdl(flat))
         _align_offsets_kernel[(1,)](counts, start, expert_ids, sorted_ids, tk, nblk, E=num_experts, EP=ep, BM=block_m,
                                     NBP=ALIGN_MAX_BLOCKS_PER_EXPERT, BLOCK=128, BMP=_p2(block_m),
                                     num_warps=max(1, min(4, ep // 32)), **pdl(flat))
-        _align_place_kernel[(triton.cdiv(tk, 1024),)](flat, rank, start, sorted_ids, tk, BLOCK=1024, num_warps=4,
+        _align_place_kernel[(cdiv(tk, 1024),)](flat, rank, start, sorted_ids, tk, BLOCK=1024, num_warps=4,
                                                       **pdl(flat))
         return sorted_ids, expert_ids
     if path == "small":
@@ -2095,7 +2230,7 @@ def moe_align(ids: torch.Tensor, block_m: int, num_experts: int) -> tuple[torch.
     _moe_count_kernel[(1,)](flat, cursor, expert_ids, sorted_ids, tk, cap, nblk,
                             E=num_experts, EP=_p2(num_experts), BM=block_m, BLOCK=128, BMP=_p2(block_m), num_warps=8,
                             **pdl(flat))
-    _moe_scatter_kernel[(triton.cdiv(tk, 1024),)](flat, cursor, sorted_ids, tk, BLOCK=1024, num_warps=4, **pdl(flat))
+    _moe_scatter_kernel[(cdiv(tk, 1024),)](flat, cursor, sorted_ids, tk, BLOCK=1024, num_warps=4, **pdl(flat))
     return sorted_ids, expert_ids
 
 
@@ -2116,8 +2251,8 @@ def warm_up_align(device, num_experts: int, top_k: int, max_tokens: int, block_r
         path = align_path(tk, t, bm, True)
         key = (path, bm)
         if path == "parallel":
-            ch = max(512, _p2(triton.cdiv(tk, 128)))
-            key += (ch, _p2(triton.cdiv(tk, ch)))
+            ch = max(512, _p2(cdiv(tk, 128)))
+            key += (ch, _p2(cdiv(tk, ch)))
         if key in seen:
             continue
         seen.add(key)
@@ -2210,12 +2345,13 @@ def _moe_gemm_down(
 
 def moe_experts(
     x: torch.Tensor, router_w: torch.Tensor, router_b: torch.Tensor | None, top_k: int, route_scale: float,
-    w13: torch.Tensor, w2: torch.Tensor, gate_cap: float, up_cap: float,
+    w13: torch.Tensor, w2: torch.Tensor, gate_cap: float, up_cap: float, active: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Inkling MoE with dense experts (w13 [E, 2I, H]: gate rows, then up rows;
-    w2 [E, H, I]) without the top-k sum: fp32 [T, top_k, H] (weights applied)."""
+    w2 [E, H, I]) without the top-k sum: fp32 [T, top_k, H] (weights applied). ``active``: ``router_topk``'s (the
+    rows not used take valid experts whatever x holds there; their outputs are computed, and not used)."""
     t = x.shape[0]
-    ids, w = router_topk(torch.nn.functional.linear(x.float(), router_w), router_b, top_k, route_scale)
+    ids, w = router_topk(torch.nn.functional.linear(x.float(), router_w), router_b, top_k, route_scale, active)
     tk = t * top_k
     block_m = 16 if tk <= 1024 else 64
     num_e, rows13, k13 = w13.shape
@@ -2225,14 +2361,14 @@ def moe_experts(
     h = torch.empty(tk, inter, dtype=x.dtype, device=x.device)
     ieee = x.dtype == torch.float32
     bn, bk, nw, ns = moe_tiles(block_m, "act")
-    _moe_gemm_act[(expert_ids.numel(), triton.cdiv(inter, bn))](
+    _moe_gemm_act[(expert_ids.numel(), cdiv(inter, bn))](
         x, w13, h, sorted_ids, expert_ids, inter, k13, tk, num_e,
         x.stride(0), w13.stride(0), w13.stride(1), h.stride(0), float(gate_cap), float(up_cap),
         TOP_K=top_k, IEEE=ieee, BLOCK_M=block_m, BLOCK_N=bn, BLOCK_K=bk, num_warps=nw, num_stages=ns, **pdl(x),
     )
     down = torch.empty(tk, hid, dtype=torch.float32, device=x.device)
     bn, bk, nw, ns = moe_tiles(block_m, "down")
-    _moe_gemm_down[(expert_ids.numel(), triton.cdiv(hid, bn))](
+    _moe_gemm_down[(expert_ids.numel(), cdiv(hid, bn))](
         h, w2, down, sorted_ids, expert_ids, w.reshape(-1), hid, inter, tk, num_e,
         h.stride(0), w2.stride(0), w2.stride(1), down.stride(0),
         IEEE=ieee, BLOCK_M=block_m, BLOCK_N=bn, BLOCK_K=bk, num_warps=nw, num_stages=ns, **pdl(h),

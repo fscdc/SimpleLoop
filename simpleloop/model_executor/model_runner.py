@@ -6,12 +6,14 @@ import contextlib
 import logging
 import os
 import time
+from collections.abc import Callable
 
 import torch
 
-from simpleloop.attention.base import PAGED_BACKENDS, create_attention_backend, resolve_attention_backend
+from simpleloop.attention.base import (PAGED_BACKENDS, backend_supports_cuda_graph, create_attention_backend,
+                                      resolve_attention_backend)
 from simpleloop.config import settings as machine_settings
-from simpleloop.config.server_args import ServerArgs
+from simpleloop.config.server_args import SYNC, ServerArgs
 from simpleloop.kernels import check_fused_kernels, fused_kernels_enabled, gemm, set_fused_kernels
 from simpleloop.layers.rotary import set_max_positions
 from simpleloop.layers.sampler import Sampler
@@ -19,6 +21,7 @@ from simpleloop.loop import depth_head as dh
 from simpleloop.loop.cache_layout import kv_families
 from simpleloop.loop.runner import LoopRunner
 from simpleloop.loop.spec import LoopRuntime, LoopSpec
+from simpleloop.loop.stage import StageRunner
 from simpleloop.mem_cache.memory_pool import (
     LoopKVPool,
     PagedTokenToKVPoolAllocator,
@@ -161,6 +164,21 @@ _DTYPES = {
 }
 
 
+def graph_limit_decision(args, gr) -> tuple:
+    """The settings record's entry for ``cuda_graph_max_bs`` (value, source, why) after the graph runner ``gr`` (None:
+    no graphs): the decode graphs it made and, where the largest is below the running bound, the steps that run eagerly
+    (a looped model pays layers x loops launches for each: ``cuda_graph_runner.DEFAULT_MAX_BS``)."""
+    if gr is None:
+        return (None, "argument" if args.disable_cuda_graph else "fixed",
+                "no CUDA graphs" if args.disable_cuda_graph else "no graphs for this backend or device")
+    sizes = gr.batch_sizes
+    why = f"{len(sizes)} decode graphs ({sizes[0]}..{sizes[-1]})"
+    if gr.max_bs < args.max_running_requests:
+        why += (f"; decode steps of {gr.max_bs + 1} to {args.max_running_requests} rows run eagerly"
+                + ("" if args.cuda_graph_max_bs else " (speculative decoding keeps a logits output per graph)"))
+    return gr.max_bs, "argument" if args.cuda_graph_max_bs else "default", why
+
+
 def _pick_device(name: str) -> torch.device:
     """The device ``name`` ("auto": a GPU if there is one). A GPU without an index is the thread's current one, by its index:
     the engine stays there whatever another thread, or the caller later, has current."""
@@ -191,6 +209,73 @@ def _pick_dtype(name: str, config: HFConfig, device: torch.device) -> torch.dtyp
         return torch.float32
     cfg = config.get("torch_dtype") or config.get("dtype") or "bfloat16"
     return _DTYPES.get(cfg, torch.bfloat16)
+
+
+class EagerForward:
+    """``ModelRunner.forward``'s eager path for a batch that is not a decode step (a prefill, a verification), whole
+    (``run``) or a piece at a time (``launch``: a refill slot's forward with decode steps between its pieces,
+    ``ModelRunner.prefill_pieces``): piece 0 is the embeddings, the prelude and loop 0, piece r loop r (on the requests
+    that run it), the last one also the coda and the logits. One implementation of the forward's rules (the GEMMs an
+    eager forward does not time, its pruned final layer, the rows it takes logits of), and the same loop program either
+    way (``LoopRunner.run_from`` is ``run_range`` then the coda), so the pieces give ``forward``'s values bit for bit;
+    the loop state stays on the device between pieces. ``logits_rows``: as ``forward``'s."""
+
+    def __init__(self, runner: "ModelRunner", fb: ForwardBatch, logits_rows: torch.Tensor | None = None):
+        self.runner, self.fb, self.logits_rows = runner, fb, logits_rows
+        # (a prefill's row counts are shapes of their own: its tokens behind a prefix-cache hit in the layers, its
+        # request count in the logits)
+        self.prefill = fb.forward_mode == ForwardMode.EXTEND
+        self.last = [s + n - 1 for s, n in zip(fb.extend_start_loc, fb.extend_lens)] if fb.logits_mode == "last" else None
+        # (a prefill-sized forward at one depth: its last layer runs o_proj / MLP on those rows only, prune.py)
+        if (self.last is not None and getattr(runner, "prune_final", False) and fb.forward_mode == ForwardMode.EXTEND
+                and fb.num_tokens >= prune.MIN_TOKENS and fb.num_loops[0] == fb.num_loops[-1] and fb.mm is None
+                and not fb.sparse_rows):
+            fb.keep_rows = h2d(self.last, torch.int64, runner.device)
+        self.loops = max(fb.num_loops)
+        self.done = 0  # loops launched (``launch``)
+        self.state = None
+
+    def _gemms(self):
+        """The context of the forward's GEMMs (a verification's shapes are the drafts', timed at first use)."""
+        return self.runner.eager_gemms() if self.prefill else contextlib.nullcontext()
+
+    def run(self) -> torch.Tensor:
+        """The whole forward (its attention metadata set): float32 logits (``LoopRunner.run``, which tensor
+        parallelism runs on every rank)."""
+        r = self.runner
+        with self._gemms():
+            hidden = r.loop_runner.run(r.model, self.fb)
+        return self._logits(hidden)
+
+    @torch.no_grad()
+    def launch(self) -> torch.Tensor | None:
+        """Launch the next piece; the last one returns the float32 logits."""
+        r, fb, model = self.runner, self.fb, self.runner.model
+        r.check_fused_kernels()
+        with self._gemms():
+            if self.done == 0:
+                r.attn_backend.init_forward_metadata(fb)
+                self.state = model.prelude(model.embed(fb.input_ids, fb), fb)
+            self.state = r.loop_runner.run_range(model, fb, self.state, self.done, self.done + 1)
+            self.done += 1
+            if self.done < self.loops:
+                return None
+            hidden = model.coda(self.state, fb)
+        self.state = None
+        return self._logits(hidden)
+
+    def _logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        """The logits of the rows the forward returns: each request's last token (the coda ran on those rows alone
+        where the final layer was pruned), ``logits_rows``, or every row."""
+        fb = self.fb
+        if fb.keep_rows is not None:
+            fb.keep_rows = None  # (the coda ran on the kept rows: one per request)
+        elif self.last is not None:
+            hidden = hidden[h2d(self.last, torch.int64, hidden.device)]
+        elif self.logits_rows is not None:
+            hidden = hidden[self.logits_rows]
+        with self._gemms():
+            return self.runner.model.compute_logits(hidden).float()
 
 
 class ModelRunner:
@@ -305,11 +390,19 @@ class ModelRunner:
         # the devices, tensor parallelism one per rank: nothing runs beside them), else the caller's,
         # else measured on this machine, else by compute capability (config/settings.py)
         self.prefill_side_stream = machine_settings.resolve_side_stream(self, args)
+        # CUDA graphs, decided here: the decode-step schedule depends on them (below; tensor parallelism without its
+        # all-reduce kernel turns them off later)
+        graphs = (self.device.type == "cuda" and not args.disable_cuda_graph
+                  and backend_supports_cuda_graph(self.attn_backend_name)
+                  and getattr(self.model, "supports_cuda_graph", True))
+        # the decode-step schedule (``depth_schedule`` and its options), checked and resolved in place: before the KV
+        # pool (stacked for stage steps) and cuBLASLt's overlap switch (config/settings.py)
+        machine_settings.resolve_depth_schedule(self, args, graphs)
         if self.device.type == "cuda":
             from simpleloop.kernels import cublaslt
 
             # (cuBLASLt plans with a workspace: not beside a side stream)
-            self.streams_overlap = bool(self.prefill_side_stream)
+            self.streams_overlap = bool(self.prefill_side_stream) or bool(args.stage_side_stream)
             cublaslt.streams_overlap(self.device.index or 0, self.streams_overlap)
         # (resolved once, in place, before the pools are sized: the scheduler and the graph
         # runner read the same args)
@@ -337,10 +430,10 @@ class ModelRunner:
         # mixed graphs (CudaGraphRunner): for the decode pipeline of overlap scheduling, where
         # the scheduler uses mixed steps. ``prefill_mixed_step`` None: on GPUs of compute
         # capability 9 or newer where the scheduler does not use the side stream (B200: models
-        # with state slots, see Scheduler; H200: every model, the side stream is off there).
+        # with state slots unless asked for, see Scheduler; H200: every model, the side stream is off there).
         # Several devices (a layer split, tensor parallelism; no side stream there either): mixed
         # graphs are chains over the devices or a graph per rank, as the other graphs; on request only.
-        side_used = self.prefill_side_stream and not self.state_family
+        side_used = self.prefill_side_stream and not machine_settings.state_slots_keep_side_off(self, args)
         by_gpu = self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] >= 9
         self.mixed_graphs = ((args.prefill_mixed_step is True or (args.prefill_mixed_step is None and not side_used and by_gpu))
                              and (args.prefill_mixed_step is True or (not self.split and not self.tp))
@@ -370,7 +463,8 @@ class ModelRunner:
             self.slot_family, self.state_family, tuple(f.window for f in self.families))
         self.kv_pool = LoopKVPool(self.cache_layout, pool_rows[0], self.dtype, self.device,
                                   families=self.families, family_sizes=pool_rows,
-                                  slot_devices=self.split.slot_devices(self.cache_layout) if self.split else None)
+                                  slot_devices=self.split.slot_devices(self.cache_layout) if self.split else None,
+                                  stacked=args.depth_schedule != SYNC)
         if self.split:
             self.attn_backend = self.split.create_backends(self, self.attn_backend_name)
             self.split.install(self.model)
@@ -383,19 +477,18 @@ class ModelRunner:
             self.attn_backend.kept_rows_attention = self.prune_attention
         self.loop_runner = self.tp.loop_runner() if self.tp else LoopRunner()
         self.sampler = Sampler(args.seed, self.device)
+        self.stage = StageRunner(self) if args.depth_schedule != SYNC else None
         self.graph_runner = None
-        graphable = self.attn_backend.supports_cuda_graph and getattr(self.model, "supports_cuda_graph", True)
         if self.tp:
             if self.tp.create_kernel(self):
                 self.tp.create_fusion(self)  # all-reduce + residual add + RMSNorm in one kernel at decode sizes
             else:
-                graphable = False  # a graph per rank needs the all-reduce inside it
+                graphs = False  # a graph per rank needs the all-reduce inside it
 
         # decode-size GEMM kernels: chosen at first use (the graphs' warm-up runs; the LM head here where
         # eager forwards would time it), from the cache file where it has the shape, saved once at the end
         # (kernels/gemm.py). The LM head's are chosen before the captures, so a start that times kernels
         # does all of it before or during them, as before this warm-up existed.
-        graphs = self.device.type == "cuda" and graphable and not args.disable_cuda_graph
         with gemm.deferred_saves():
             t = time.perf_counter()
             self.startup["lm_head_shapes"] = self._warm_logits(graphs)
@@ -470,8 +563,9 @@ class ModelRunner:
         args, st = self.args, self.settings
         gr = self.graph_runner
         d = st.decisions.get("prefill_side_stream")
-        # (what the scheduler will do: the graph runner's side stream, for models without state slots)
-        used = gr is not None and gr.side_stream is not None and not self.state_family and not args.enable_mixed_chunk
+        # (what the scheduler will do: the graph runner's side stream, for models with state slots only when asked for)
+        used = (gr is not None and gr.side_stream is not None and not machine_settings.state_slots_keep_side_off(self, args)
+                and not args.enable_mixed_chunk)
         if d is not None and d.value and not used:  # asked for (or by rule), but nothing can run it here
             why = machine_settings.side_stream_blocker(self, args) or ("no CUDA graphs" if gr is None else "no prefill graphs")
             st.record("prefill_side_stream", False, "fixed", why + (" (asked for)" if d.source == "argument" else ""))
@@ -482,13 +576,7 @@ class ModelRunner:
             why = ("no CUDA graphs" if gr is None else "no prefill graphs" if not gr.prefill_ok
                    else "no prefill bucket of 512 tokens or more")
             st.record("prefill_split_loops", False, "fixed", why + (" (asked for)" if d.source == "argument" else ""))
-        if gr is not None:
-            sizes = gr.batch_sizes
-            st.record("cuda_graph_max_bs", gr.max_bs, "argument" if args.cuda_graph_max_bs else "default",
-                      f"{len(sizes)} decode graphs ({sizes[0]}..{sizes[-1]})")
-        else:
-            st.record("cuda_graph_max_bs", None, "argument" if args.disable_cuda_graph else "fixed",
-                      "no CUDA graphs" if args.disable_cuda_graph else "no graphs for this backend or device")
+        st.record("cuda_graph_max_bs", *graph_limit_decision(args, gr))
         st.record("max_total_tokens", self.max_total_tokens, "argument" if args.max_total_tokens else "rule",
                   "" if args.max_total_tokens else f"{args.mem_fraction_static} of the free GPU memory"
                   if self.device.type == "cuda" else "no GPU")
@@ -798,6 +886,13 @@ class ModelRunner:
             return tokens
         return max(min(tokens, ck.dense_tokens), ck.forward_rows(g, tokens, requests))
 
+    def least_window_rows(self, g: int, chunk: int) -> int:
+        """Rows of windowed family ``g`` with which a prompt can be computed when nothing else holds any, ``chunk`` tokens
+        at a time: the window of its cached prefix (locked until its own rows hold one:
+        ``Scheduler._drop_stale_window_locks``), its own window, a chunk, and the pages these begin and end in."""
+        p = self.family_page_sizes[g]
+        return 2 * max(self.families[g].window, p) + self.forward_rows(g, chunk, 1) + 4 * p
+
     def _kv_capacity(self) -> list[int]:
         """Rows per KV family: family 0 gets what the windowed families leave of the budget."""
         args, fams = self.args, self.families
@@ -815,11 +910,13 @@ class ModelRunner:
             budget -= table_excess_bytes(args, self.max_context_len, len(fams))
         if len(fams) == 1:
             return [n0 if budget is None else max(int(budget // per[0]), 1024)]
+        least = [self.least_window_rows(g, args.chunked_prefill_size) for g in range(1, len(fams))]
         if args.windowed_kv_ratio is not None:
             r = args.windowed_kv_ratio
             if budget is not None:
                 n0 = int(budget // (per[0] + r * sum(per[1:])))
-            rows = [max(int(r * n0), 1) for _ in fams[1:]]
+            rows = [int(r * n0) for _ in fams[1:]]
+            split = any(n < m for n, m in zip(rows, least))
         else:
             # every running request at a full window and its drafts, a prefill chunk in flight
             # and one more chunk for the prefix cache's copies (prompts just prefilled)
@@ -831,10 +928,13 @@ class ModelRunner:
                 win_bytes = sum(n * b for n, b in zip(rows, per[1:]))
                 if win_bytes > WINDOW_POOL_MAX_FRACTION * budget:
                     rows = [int(n * WINDOW_POOL_MAX_FRACTION * budget / win_bytes) for n in rows]
-                # (a family whose share is more rows than family 0 then has tokens: a long window such as IQuest-
-                # Coder-V1-40B-Loop-Thinking's 8192, or a 64-token one with little free memory or a large running
-                # bound, shares the budget with family 0 instead of leaving its clipped bytes unused)
-                n0 = share_kv_budget(rows, [[b] for b in per], [budget]) if per[0] else reqs * self.max_context_len
+            split = True
+        rows = [max(n, m) for n, m in zip(rows, least)]  # (never fewer than one prompt alone may need)
+        if budget is not None and split:
+            # (a family whose share is more rows than family 0 then has tokens: a long window such as IQuest-
+            # Coder-V1-40B-Loop-Thinking's 8192, or a 64-token one with little free memory or a large running
+            # bound, shares the budget with family 0 instead of leaving its clipped bytes unused)
+            n0 = share_kv_budget(rows, [[b] for b in per], [budget]) if per[0] else args.max_running_requests * self.max_context_len
         n0 = max(n0, 1024) if budget is not None else n0
         # a windowed family never holds more rows than family 0 has tokens
         return [n0] + [min(n, n0) for n in rows]
@@ -854,51 +954,16 @@ class ModelRunner:
         decode step's logits in the LM head's dtype (``run_decode_step``), for a caller that
         widens them only where it needs to (``Sampler.sample``); other forwards stay float32."""
         self.check_fused_kernels()
-        if self.graph_runner is not None:
-            if self.graph_runner.can_run(fb):
-                out = self.graph_runner.replay(fb)
-                return out if raw_logits else out.float()
-            # (image rows, fb.mm: the prefill and mixed graphs' overlays take them; else eager)
-            if self.graph_runner.can_run_prefill(fb):
-                return self.graph_runner.replay_prefill(fb)
-            if fb.mixed_split is not None and self.graph_runner.can_run_mixed(fb):
-                return self.graph_runner.replay_mixed(fb)
-            if self.graph_runner.can_run_prefix(fb):  # (one prompt behind cached KV: a mixed graph without decode rows)
-                return self.graph_runner.replay_mixed(fb)
-            chunk = self.graph_runner.chunk  # several requests, or one behind cached KV (model_executor/chunk_graph.py)
-            if chunk is not None and logits_rows is None and chunk.can_run(fb):
-                return chunk.replay(fb)
-            if (fb.forward_mode == ForwardMode.TARGET_VERIFY and fb.logits_mode == "all" and fb.mm is None
-                    and fb.num_loops[0] == fb.num_loops[-1]):
-                shape = self.graph_runner.extend_shape(fb, extend_slot)  # verification blocks: bs x n tokens
-                if shape is not None:
-                    state = self.graph_runner.replay_extend(fb, 0, fb.num_loops[0], shape=shape)
-                    hidden = self.model.coda(state, fb)
-                    return self.model.compute_logits(hidden if logits_rows is None else hidden[logits_rows]).float()
+        replay = self._graph_route(fb, extend_slot, logits_rows)
+        if replay is not None:
+            out = replay()
+            return out if raw_logits else out.float()
         self.attn_backend.init_forward_metadata(fb)
         if fb.forward_mode == ForwardMode.DECODE:
             with self.eager_gemms():
                 out = self.run_decode_step(fb)
             return out if raw_logits else out.float()
-        # (a prefill's row counts are shapes of their own: its tokens behind a prefix-cache hit in the layers, its request
-        # count in the logits; a verification's are the drafts', timed at first use)
-        gemms = self.eager_gemms if fb.forward_mode == ForwardMode.EXTEND else contextlib.nullcontext
-        last = [s + n - 1 for s, n in zip(fb.extend_start_loc, fb.extend_lens)] if fb.logits_mode == "last" else None
-        # (a prefill-sized forward at one depth: its last layer runs o_proj / MLP on those rows only, prune.py)
-        if (last is not None and getattr(self, "prune_final", False) and fb.forward_mode == ForwardMode.EXTEND
-                and fb.num_tokens >= prune.MIN_TOKENS and fb.num_loops[0] == fb.num_loops[-1] and fb.mm is None
-                and not fb.sparse_rows):
-            fb.keep_rows = h2d(last, torch.int64, self.device)
-        with gemms():
-            hidden = self.loop_runner.run(self.model, fb)
-        if fb.keep_rows is not None:
-            fb.keep_rows = None  # (the coda ran on the kept rows: one per request)
-        elif last is not None:
-            hidden = hidden[h2d(last, torch.int64, hidden.device)]
-        elif logits_rows is not None:
-            hidden = hidden[logits_rows]
-        with gemms():
-            return self.model.compute_logits(hidden).float()
+        return EagerForward(self, fb, logits_rows).run()
 
     def _times_at_start_up_only(self, graphs: bool) -> bool:
         """Whether the engine times GEMM shapes (``kernels/gemm.py``) at start-up only: one device, with CUDA graphs."""
@@ -907,12 +972,54 @@ class ModelRunner:
     def eager_gemms(self):
         """The context of the GEMMs whose row count an eager forward chooses: a prefill's (its logits: the request count; its
         layers: the tokens behind a prefix-cache hit, any number up to the few hundred that are timed at all), and a decode
-        step past the graphs (its depths make row counts of any size, a loop's prefix). Where the shapes are timed at
-        start-up only, a new one runs cuBLAS here (``gemm.no_tuning``): timed while requests wait, it stalled them all, and
-        beside a full KV pool the timings ran out of memory (B200: TML with 512 requests at depths 1-5; Dory after 250
-        prompts behind cached prefixes, 1,080 shapes). Other engines time a shape at first use: without graphs every decode
-        step is eager, and on several devices batches that mix depths always are."""
+        or stage step past the graphs (its depths make row counts of any size, a loop's prefix or a stage part).
+        Where the shapes are timed at start-up only, a new one runs cuBLAS here (``gemm.no_tuning``): timed while requests
+        wait, it stalled them all, and beside a full KV pool the timings ran out of memory (TML, 512 requests at depths 1-5
+        under carry: 76 shapes in 7 steps, one of them 7 s; Dory, 250 prompts behind cached prefixes: 1,080 shapes). Other
+        engines time a shape at first use: without graphs every decode step is eager, and on several devices batches that
+        mix depths always are."""
         return gemm.no_tuning() if self._times_at_start_up_only(self.graph_runner is not None) else contextlib.nullcontext()
+
+    def _graph_route(self, fb: ForwardBatch, extend_slot: int | None = None,
+                     logits_rows: torch.Tensor | None = None) -> Callable[[], torch.Tensor] | None:
+        """The CUDA graph that serves ``forward(fb, extend_slot, logits_rows)``, as a function that replays it and
+        returns the logits (a decode graph's in the LM head's dtype); None: ``forward`` runs ``fb`` eagerly. The one
+        routing rule of ``forward`` and ``prefill_pieces``, so that a refill forward is cut into pieces exactly where
+        ``forward`` would run it eagerly."""
+        gr = self.graph_runner
+        if gr is None:
+            return None
+        if gr.can_run(fb):
+            return lambda: gr.replay(fb)
+        # (image rows, fb.mm: the prefill and mixed graphs' overlays take them; else eager)
+        if gr.can_run_prefill(fb):
+            return lambda: gr.replay_prefill(fb)
+        if fb.mixed_split is not None and gr.can_run_mixed(fb):
+            return lambda: gr.replay_mixed(fb)
+        if gr.can_run_prefix(fb):  # (one prompt behind cached KV: a mixed graph without decode rows)
+            return lambda: gr.replay_mixed(fb)
+        chunk = gr.chunk  # several requests, or one behind cached KV (model_executor/chunk_graph.py)
+        if chunk is not None and logits_rows is None and chunk.can_run(fb):
+            return lambda: chunk.replay(fb)
+        if (fb.forward_mode == ForwardMode.TARGET_VERIFY and fb.logits_mode == "all" and fb.mm is None
+                and fb.num_loops[0] == fb.num_loops[-1]):
+            shape = gr.extend_shape(fb, extend_slot)  # verification blocks: bs x n tokens
+            if shape is not None:
+                def verify() -> torch.Tensor:
+                    hidden = self.model.coda(gr.replay_extend(fb, 0, fb.num_loops[0], shape=shape), fb)
+                    return self.model.compute_logits(hidden if logits_rows is None else hidden[logits_rows]).float()
+
+                return verify
+        return None
+
+    def prefill_pieces(self, fb: ForwardBatch) -> "EagerForward | None":
+        """``forward`` of prefill batch ``fb`` (last-token logits) in pieces cut at its loop boundaries
+        (``EagerForward.launch``), where ``forward`` would run it eagerly over two loops or more; None where a graph
+        serves it (``_graph_route``), for one loop, and with several devices."""
+        if (self.split or self.tp or fb.forward_mode != ForwardMode.EXTEND or fb.logits_mode != "last"
+                or fb.mixed_split is not None or max(fb.num_loops) < 2 or self._graph_route(fb) is not None):
+            return None
+        return EagerForward(self, fb)
 
     @torch.no_grad()
     def forward_loops(self, fb: ForwardBatch, start: int, stop: int, state=None):

@@ -128,15 +128,18 @@ class Serving:
                      f"policy={r.runtime.kv_policy}  attn={r.attn_backend_name}  graph_max_bs={gr.max_bs if gr else 0}  "
                      f"mixed={a.enable_mixed_chunk}  src={os.path.dirname(os.path.dirname(sys.modules[_PKG].__file__))}")
 
-    def _reqs(self, prompts, out_lens, temperature):
+    def _reqs(self, prompts, out_lens, temperature, depths=None):
+        """The requests of a run; ``depths``: each one's depth (default: ``--depth-mix`` drawn uniformly, the same for
+        every run of the same prompts, else the checkpoint's default depth)."""
         from simpleloop.managers.io_struct import SamplingParams
         from simpleloop.managers.schedule_batch import Req
 
         r = self.engine.runner
-        depths = [r.default_loops] * len(prompts)
-        if self.depth_mix:  # drawn uniformly, the same for every run of the same prompts
-            rng = random.Random(len(prompts) * 7919 + sum(map(len, prompts)))
-            depths = [rng.choice(self.depth_mix) for _ in prompts]
+        if depths is None:
+            depths = [r.default_loops] * len(prompts)
+            if self.depth_mix:
+                rng = random.Random(len(prompts) * 7919 + sum(map(len, prompts)))
+                depths = [rng.choice(self.depth_mix) for _ in prompts]
         return [Req(rid=f"b{i}", origin_input_ids=list(p),
                     sampling_params=SamplingParams(max_new_tokens=n, temperature=temperature,
                                                    ignore_eos=self.stop_ids is None, stop_token_ids=self.stop_ids),
@@ -147,9 +150,10 @@ class Serving:
         _sync()
 
     def _log_prefills(self, sch) -> list[tuple]:
-        """Record (seconds, requests, tokens) of every prefill step from here on: wrappers on
-        this scheduler instance (a mixed step that falls back to a plain prefill counts once)."""
-        log, depth = [], [0]
+        """Record (seconds, requests, tokens) of every prefill from here on: wrappers on this scheduler instance (a mixed
+        step that falls back to a plain prefill counts once; a slot's prefill, which runs beside decode steps, counts
+        from its launch until its tokens are committed). ``_stop_log`` takes them off."""
+        log, depth, slots = [], [0], []
 
         def wrap(fn):
             def run(reqs, chunks, **kw):
@@ -178,10 +182,33 @@ class Serving:
                     log.append((time.perf_counter() - t, len(p.reqs), sum(p.chunks)))
 
             sch._advance_backlog_prefill = run_backlog
+        if hasattr(sch, "_launch_slot"):
+            launch, finish = sch._launch_slot, sch._finish_prefill
+
+            def run_slot(reqs, chunks, *args):
+                slots.append((time.perf_counter(), reqs[0], len(reqs), sum(chunks)))
+                return launch(reqs, chunks, *args)
+
+            def finish_slot(p):
+                out = finish(p)
+                if slots and any(q is slots[0][1] for q in p.reqs):  # (a forward's requests are sorted by depth)
+                    t, _, n, tokens = slots.pop(0)
+                    log.append((time.perf_counter() - t, n, tokens))
+                return out
+
+            sch._launch_slot, sch._finish_prefill = run_slot, finish_slot
         return log
+
+    @staticmethod
+    def _stop_log(sch) -> None:
+        """The scheduler class's methods again."""
+        for name in ("_run_prefill", "_run_mixed", "_advance_backlog_prefill", "_launch_slot", "_finish_prefill"):
+            sch.__dict__.pop(name, None)
 
     @_on_engine_device
     def offline(self, prompts, out_lens, temperature):
+        from simpleloop.managers.schedule_batch import Unfinished
+
         sch = self.engine.scheduler
         reqs = self._reqs(prompts, out_lens, temperature)
         retract0 = sch.num_retractions
@@ -192,14 +219,14 @@ class Serving:
         t = time.perf_counter()
         for q in reqs:
             sch.add_request(q)
-        while not all(q.finished for q in reqs):
+        left = Unfinished(reqs)
+        while left:
             sizes.append(len(sch.running))
             sch.step()
         sch.flush()
         self._sync()
         dt = time.perf_counter() - t
-        del sch._run_prefill, sch._run_mixed  # the class's methods again
-        sch.__dict__.pop("_advance_backlog_prefill", None)
+        self._stop_log(sch)
         got = [len(q.output_ids) for q in reqs]
         assert lengths_ok(got, out_lens, self.stop_ids)
         busy = [s for s in sizes if s]
@@ -215,9 +242,9 @@ class Serving:
                         prefill_tok_max=max((x[2] for x in prefills), default=0))
 
     @_on_engine_device
-    def online(self, prompts, out_lens, temperature, arrivals):
+    def online(self, prompts, out_lens, temperature, arrivals, depths=None):
         sch = self.engine.scheduler
-        reqs = self._reqs(prompts, out_lens, temperature)
+        reqs = self._reqs(prompts, out_lens, temperature, depths)
         times = [[] for _ in reqs]
         steps: list[tuple] = []  # (seconds, start, running, waiting, running after, waiting after)
         gcs: list[tuple] = []
@@ -230,7 +257,12 @@ class Serving:
                 elif time.perf_counter() - _t[0] > 0.02:
                     gcs.append((time.perf_counter() - _t[0], _t[0] - t0, info["generation"], info["collected"]))
 
-        active: list[int] = []
+        from simpleloop.entrypoints.engine_loop import burst_queue_of, mark_burst
+        from simpleloop.managers.schedule_batch import RowsTaken
+
+        rows = RowsTaken(reqs)  # (the requests that took a request row and have not ended: only they produce tokens)
+        active = rows.active
+        burst = burst_queue_of(self.engine.args)  # (an arrival that finds a deep queue joins a backlog, as the server has it)
         jits: list[tuple] = []
         if self.slow_steps:  # Triton kernels compiled or loaded during the run
             import torch
@@ -263,13 +295,14 @@ class Serving:
             now, n = time.perf_counter() - t0, 0
             while nxt[0] < len(reqs) and arrivals[nxt[0]] <= now:
                 sch.add_request(reqs[nxt[0]])
-                active.append(nxt[0])
+                mark_burst(sch, reqs[nxt[0]], burst)
                 nxt[0] += 1
                 n += 1
             return n
 
         if self.arrival_hook and hasattr(sch, "arrival_hook"):
             sch.arrival_hook = feed
+        sch.admit_hook = rows.add
         while nxt[0] < len(reqs) or sch.has_work():
             feed()
             now = time.perf_counter() - t0
@@ -287,10 +320,11 @@ class Serving:
                     times[j].extend([now] * (n - len(times[j])))
                 if not reqs[j].finished:
                     keep.append(j)
-            active = keep
+            active[:] = keep
         sch.flush()
         if hasattr(sch, "arrival_hook"):
             sch.arrival_hook = None
+        sch.admit_hook = None
         dt = time.perf_counter() - t0
         assert lengths_ok([len(q.output_ids) for q in reqs], out_lens, self.stop_ids)
         if self.trace_gc:

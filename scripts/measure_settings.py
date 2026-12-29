@@ -14,7 +14,7 @@ What is measured (each where the setting applies to the model):
   is kept if its median wall is lower by more than --chunk-margin and it is faster in most rounds (B200:
   1.5-3% faster, every round). The scheduler's whole prefill path is timed: device-only forwards of the
   same tokens do not show the difference (see docs/design/autotuning.md).
-* ``prefill_side_stream`` (models the side stream can serve, i.e. without state slots): the online
+* ``prefill_side_stream`` (models whose side stream the rule may turn on, i.e. without state slots): the online
   load of the benchmarks page (``bench_serving.py``: --online-prompts prompts of --input-len tokens at
   --online-rate requests/s, --output-len new tokens) with the side stream on and off, each run an engine
   process of its own, alternating, --side-rounds times each. Score: round 3's latency objective (TTFT

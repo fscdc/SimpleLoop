@@ -74,10 +74,26 @@ class SamplingBatchInfo:
             top_ps=floats[1],
             top_ks=h2d([min(p.top_k, vocab_size) if p.top_k > 0 else vocab_size for p in params], torch.int64, device),
             min_ps=floats[2],
-            is_all_greedy=all(t == 0.0 for t in temps),
+            **cls._flags(params, vocab_size),
+        )
+
+    @staticmethod
+    def _flags(params: list, vocab_size: int) -> dict:
+        return dict(
+            is_all_greedy=all(p.temperature == 0.0 for p in params),
             needs_filter=any((0 < p.top_k < vocab_size) or p.top_p < 1.0 or p.min_p > 0.0 for p in params),
             need_logprobs=any(getattr(p, "return_logprob", True) for p in params),
         )
+
+    def select(self, idx: torch.Tensor, params: list, vocab_size: int) -> "SamplingBatchInfo":
+        """Rows ``idx`` (indices on the device) of this batch, whose parameters are ``params``: what
+        ``from_params(params)`` gives, without its host-to-device copies (a stage step samples a subset per pass).
+        Rows that are all greedy and return no log-probabilities keep this batch's tensors, which ``Sampler.sample``
+        does not read for them."""
+        flags = self._flags(params, vocab_size)
+        if flags["is_all_greedy"] and not flags["need_logprobs"]:
+            return SamplingBatchInfo(self.temperatures, self.top_ps, self.top_ks, self.min_ps, **flags)
+        return SamplingBatchInfo(self.temperatures[idx], self.top_ps[idx], self.top_ks[idx], self.min_ps[idx], **flags)
 
     def expand(self, repeats: list[int]) -> "SamplingBatchInfo":
         """Repeat each request's parameters ``repeats[i]`` times (spec verification)."""

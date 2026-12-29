@@ -50,7 +50,7 @@ KEEP_WINDOW_TAILS = os.environ.get("SIMPLELOOP_WINDOW_TAILS", "1") == "1"
 
 class TreeNode:
     __slots__ = ("children", "parent", "key", "value", "pages", "lock_ref", "last_access_time", "id",
-                 "win", "win_pages", "win_lock", "uid", "pos", "win_stride")
+                 "win", "win_pages", "win_lock", "uid", "pos", "win_stride", "entry")
 
     def __init__(self, n_fam: int = 1) -> None:
         self.children: dict = {}  # first token (page size 1) or first page tuple -> child
@@ -70,15 +70,26 @@ class TreeNode:
         self.pos = 0  # position of the node's first token
         # windowed family g: 0, or the checkpoint stride of rows written sparsely (``state_rows``)
         self.win_stride: list[int] = [0] * n_fam
+        # the node's entry in each of ``RadixCache``'s eviction heaps (None: it has none there)
+        self.entry: list = [None] * (2 * n_fam)
 
     def __lt__(self, other: "TreeNode") -> bool:
         return self.last_access_time < other.last_access_time
 
 
-def _match_len(a: list[int], b: list[int]) -> int:
-    n = min(len(a), len(b))
+_MATCH_BLOCK = 64
+
+
+def _match_len(a: list[int], b: list[int], at: int = 0) -> int:
+    """How many leading tokens of ``a`` and of ``b[at:]`` agree. Whole blocks are compared as slices (in C), the block
+    where they differ token by token: a loop over every token cost 1.9 ms per 32k-token prompt (CPU)."""
+    n = min(len(a), len(b) - at)
+    if (a if n == len(a) else a[:n]) == b[at : at + n]:
+        return n
     i = 0
-    while i < n and a[i] == b[i]:
+    while i + _MATCH_BLOCK <= n and a[i : i + _MATCH_BLOCK] == b[at + i : at + i + _MATCH_BLOCK]:
+        i += _MATCH_BLOCK
+    while i < n and a[i] == b[at + i]:
         i += 1
     return i
 
@@ -236,6 +247,21 @@ class RadixCache(BasePrefixCache):
     def clear(self) -> None:
         self.roots: dict[Hashable, TreeNode] = {}
         self._evictable = 0
+        # tokens of every node (``total_size``): an ``EngineLoop`` reads it after every step that hands over tokens, and a
+        # walk of the tree cost 2.5 ms with 11k nodes (CPU, tiny engine)
+        self._total = 0
+        # What eviction takes next, kept as the tree changes (``_offer``), so that no call walks the tree: heaps of one
+        # entry per node (``TreeNode.entry``). [0]: ``evict``'s unlocked leaves by last access; [g], g >= 1:
+        # ``evict_window``'s unlocked nodes with family-g rows by (last access, position); [n_fam + g]: those of them
+        # longer than their tail (``_tail_rows``: heads first). A node's key only grows (it is touched, a split moves
+        # its start on), so its entry is not renewed when it does: the entry pops early, and goes back with the node's
+        # key then (``_pop``); a node that no longer qualifies leaves the heap there, and is offered again when it
+        # qualifies again. Walking and sorting the whole tree at every call cost 2-4 ms with a few thousand nodes: TML,
+        # 768 prompts of 64-128 tokens after a load of long ones, 3.1 s of a 5.6-second load; an entry pushed at every
+        # touch, 2% of a load with 18k nodes, and garbage collections 2.5 times as often.
+        self._heaps: list[list] = [[] for _ in range(2 * self.n_fam)]
+        self._limit = [64] * (2 * self.n_fam)  # a heap this long drops the entries of nodes that do not qualify
+        self._tails = [0] + [self._tail_rows(g) for g in range(1, self.n_fam)]
 
     # ------------------------------------------------------------------ tree ops
     def _root(self, namespace: Hashable) -> TreeNode:
@@ -247,11 +273,93 @@ class RadixCache(BasePrefixCache):
             self.roots[namespace] = root
         return root
 
-    def _ckey(self, key: list[int]):
-        return key[0] if self.page_size == 1 else tuple(key[: self.page_size])
+    # ------------------------------------------------------- eviction order
+    def _leaf_ok(self, node: TreeNode) -> bool:
+        """Whether ``evict`` may take ``node`` now: an unlocked leaf of the tree."""
+        p = node.parent
+        return (node.lock_ref == 0 and not node.children and p is not None
+                and p.children.get(self._ckey(node.key)) is node)
 
-    def _matched(self, a: list[int], b: list[int]) -> int:
-        n = _match_len(a, b)
+    def _qualifies(self, k: int, node: TreeNode) -> bool:
+        """Whether eviction may take ``node`` from heap ``k`` now."""
+        if k == 0:
+            return self._leaf_ok(node)
+        g = k if k < self.n_fam else k - self.n_fam
+        return node.win[g] is not None and node.win_lock[g] == 0 and (k < self.n_fam or len(node.key) > self._tails[g])
+
+    @staticmethod
+    def _key(k: int, node: TreeNode) -> tuple:
+        """``node``'s place in heap ``k`` now (the id breaks ties)."""
+        return (node.last_access_time, node.id) if k == 0 else (node.last_access_time, node.pos, node.id)
+
+    def _push(self, k: int, node: TreeNode) -> None:
+        """Give ``node`` an entry in heap ``k`` with its key, unless it has one (whose key is at most the node's)."""
+        if node.entry[k] is not None:
+            return
+        e = node.entry[k] = (*self._key(k, node), node)
+        heap = self._heaps[k]
+        heapq.heappush(heap, e)
+        if len(heap) > self._limit[k]:  # (amortized: the nodes that do not qualify leave)
+            live = []
+            for x in heap:
+                if self._qualifies(k, x[-1]):
+                    live.append(x)
+                else:
+                    x[-1].entry[k] = None
+            heapq.heapify(live)
+            heap[:] = live
+            self._limit[k] = 2 * len(live) + 64
+
+    def _pop(self, k: int) -> TreeNode | None:
+        """Take out of heap ``k`` the node that eviction takes next (None: none qualifies)."""
+        heap = self._heaps[k]
+        while heap:
+            e = heapq.heappop(heap)
+            node = e[-1]
+            node.entry[k] = None
+            if not self._qualifies(k, node):
+                continue  # (offered again when it qualifies again)
+            key = self._key(k, node)
+            if e[:-1] != key:
+                # touched or moved on since its entry was made: back with its key, which only grows (``clear``), so
+                # the entry popped early, never too late
+                assert e[:-1] < key, (e[:-1], key)
+                self._push(k, node)
+                continue
+            return node
+        return None
+
+    def _offer_leaf(self, node: TreeNode) -> None:
+        if node.lock_ref == 0 and not node.children and node.parent is not None:
+            self._push(0, node)
+
+    def _offer_window(self, node: TreeNode, g: int) -> None:
+        if node.win[g] is not None and node.win_lock[g] == 0:
+            self._push(g, node)
+            if len(node.key) > self._tails[g]:
+                self._push(self.n_fam + g, node)
+
+    def _offer(self, node: TreeNode) -> None:
+        """Queue ``node`` where it now qualifies, with its current key (added, touched or split)."""
+        self._offer_leaf(node)
+        for g in range(1, self.n_fam):
+            self._offer_window(node, g)
+
+    def _hold(self, node: TreeNode, g: int) -> None:
+        """``node`` now has family-``g`` rows (``node.win[g]`` set)."""
+        self._offer_window(node, g)
+
+    def _touch(self, node: TreeNode, now: float) -> None:
+        node.last_access_time = now
+        self._offer(node)
+
+    def _ckey(self, key: list[int], at: int = 0):
+        """The child key of ``key[at:]``."""
+        return key[at] if self.page_size == 1 else tuple(key[at : at + self.page_size])
+
+    def _matched(self, a: list[int], b: list[int], at: int = 0) -> int:
+        """``_match_len`` in whole pages."""
+        n = _match_len(a, b, at)
         return n if self.page_size == 1 else n - n % self.page_size
 
     def node_pages(self, node) -> list[int]:
@@ -263,21 +371,23 @@ class RadixCache(BasePrefixCache):
 
     def _walk(self, namespace: Hashable, key: list[int]) -> tuple[TreeNode, list[TreeNode]]:
         """The root and the path of nodes matching a prefix of ``key`` (the last one split
-        at the divergence)."""
+        at the divergence). (``key`` is read at an offset: its rest, copied at every node, cost the square of the path's
+        length: 18 ms for a 32k-token chat of 128 turns, CPU.)"""
         node = root = self._root(namespace)
         path = []
         now = time.monotonic()
-        while len(key) >= self.page_size:
-            child = node.children.get(self._ckey(key))
+        m = 0
+        while len(key) - m >= self.page_size:
+            child = node.children.get(self._ckey(key, m))
             if child is None:
                 break
-            n = self._matched(child.key, key)
+            n = self._matched(child.key, key, m)
             if n < len(child.key):
                 child = self._split(child, n)
-            child.last_access_time = now
+            self._touch(child, now)
             path.append(child)
             node = child
-            key = key[n:]
+            m += n
         return root, path
 
     def peek_prefix_len(self, namespace: Hashable, key: list[int]) -> int:
@@ -291,7 +401,7 @@ class RadixCache(BasePrefixCache):
             child = node.children.get(key[m] if p == 1 else tuple(key[m : m + p]))
             if child is None:
                 break
-            k = self._matched(child.key, key[m : m + len(child.key)])
+            k = self._matched(child.key, key, m)
             m += k
             if k < len(child.key):
                 break
@@ -312,28 +422,27 @@ class RadixCache(BasePrefixCache):
         now = time.monotonic()
         p = self.page_size
         pages = list(pages or [])
-        while key:
-            child = node.children.get(self._ckey(key))
+        while matched < len(key):  # (read at an offset, as ``_walk`` does)
+            child = node.children.get(self._ckey(key, matched))
             if child is None:
                 break
-            n = self._matched(child.key, key)
+            n = self._matched(child.key, key, matched)
             if n < len(child.key):
                 child = self._split(child, n)
-            child.last_access_time = now
+            self._touch(child, now)
             matched += n
             node = child
-            key, value = key[n:], value[n:]
-            if p > 1:
-                pages = pages[n // p :]
-        if key:
+        if matched < len(key):
             new = TreeNode(self.n_fam)
             new.parent = node
             new.pos = matched
-            new.key = list(key)
-            new.value = value.clone()
-            new.pages = pages
-            node.children[self._ckey(key)] = new
-            self._evictable += len(key)
+            new.key = key[matched:]
+            new.value = value[matched:].clone()
+            new.pages = pages[matched // p :] if p > 1 else pages
+            node.children[self._ckey(new.key)] = new
+            self._evictable += len(new.key)
+            self._total += len(new.key)
+            self._offer_leaf(new)
         return matched
 
     def _split(self, child: TreeNode, n: int) -> TreeNode:
@@ -356,6 +465,7 @@ class RadixCache(BasePrefixCache):
             mid.win_lock[g] = child.win_lock[g]
             if child.win[g] is not None:
                 mid.win[g], child.win[g] = child.win[g][:n], child.win[g][n:]
+                self._hold(mid, g)
                 if child.win_pages[g] is not None:
                     q = n // self.allocators[g].page_size
                     mid.win_pages[g], child.win_pages[g] = child.win_pages[g][:q], child.win_pages[g][q:]
@@ -364,6 +474,7 @@ class RadixCache(BasePrefixCache):
         child.parent = mid
         mid.children[self._ckey(child.key)] = child
         parent.children[self._ckey(mid.key)] = mid
+        self._offer(child)  # (its position and length changed)
         return mid
 
     def inc_lock_ref(self, node: TreeNode | None) -> None:
@@ -376,9 +487,10 @@ class RadixCache(BasePrefixCache):
     def dec_lock_ref(self, node: TreeNode | None) -> None:
         while node is not None and node.parent is not None:
             assert node.lock_ref > 0
-            if node.lock_ref == 1:
-                self._evictable += len(node.key)
             node.lock_ref -= 1
+            if not node.lock_ref:
+                self._evictable += len(node.key)
+                self._offer_leaf(node)
             node = node.parent
 
     # ------------------------------------------------------------- window locks
@@ -409,6 +521,8 @@ class RadixCache(BasePrefixCache):
         while cur is not None and cur.parent is not None:
             assert cur.win_lock[g] > 0
             cur.win_lock[g] -= 1
+            if not cur.win_lock[g]:
+                self._offer_window(cur, g)
             if cur.uid == top:
                 return
             cur = cur.parent
@@ -450,14 +564,13 @@ class RadixCache(BasePrefixCache):
         return held
 
     def evict(self, num_tokens: int) -> None:
-        leaves = [n for n in self._iter_nodes() if not n.children and n.lock_ref == 0]
-        heapq.heapify(leaves)
+        """Free ``num_tokens`` tokens' KV (or what there is) of unlocked leaves, least recently used first."""
         freed = 0
-        while freed < num_tokens and leaves:
-            node = heapq.heappop(leaves)
+        while freed < num_tokens:
+            node = self._pop(0)
+            if node is None:
+                break
             parent = node.parent
-            if parent is None or node.lock_ref > 0:
-                continue
             if self.page_size > 1:
                 self.allocator.free_pages(node.pages)
             else:
@@ -466,9 +579,9 @@ class RadixCache(BasePrefixCache):
                 self._drop_window(node, g)
             freed += len(node.key)
             self._evictable -= len(node.key)
+            self._total -= len(node.key)
             del parent.children[self._ckey(node.key)]
-            if parent.parent is not None and not parent.children and parent.lock_ref == 0:
-                heapq.heappush(leaves, parent)
+            self._offer_leaf(parent)
 
     def _tail_rows(self, family: int) -> int:
         """Rows of family ``family`` a query at a node's end reads (its last window - 1 positions), in whole pages of
@@ -484,21 +597,26 @@ class RadixCache(BasePrefixCache):
         node ends (a prompt's or a chunk's end: where requests branch) stays usable; then
         whole nodes. Long prompts with long shared prefixes (Inkling 2 Mini, 32k tokens: 624 KiB
         of conv state per token row) otherwise lost the rows at the branch point first."""
-        cands = sorted((n for n in self._iter_nodes() if n.win[family] is not None and n.win_lock[family] == 0),
-                       key=lambda n: n.last_access_time)
         freed = 0
-        keep = self._tail_rows(family) if KEEP_WINDOW_TAILS else 0
-        if keep:
-            for node in cands:
-                if freed >= num_rows:
+        if KEEP_WINDOW_TAILS and self._tails[family]:
+            while freed < num_rows:
+                node = self._pop(self.n_fam + family)
+                if node is None:
                     break
-                if node.win[family] is not None and node.win_lock[family] == 0 and len(node.key) > keep:
-                    freed += self._drop_window(self._split(node, len(node.key) - keep), family)
-        for node in cands:
-            if freed >= num_rows:
+                freed += self._drop_window(self._split(node, len(node.key) - self._tails[family]), family)
+        while freed < num_rows:
+            node = self._pop(family)
+            if node is None:
                 break
-            if node.win[family] is not None and node.win_lock[family] == 0:
-                freed += self._drop_window(node, family)
+            freed += self._drop_window(node, family)
+
+    def eviction_order(self, family: int = 0, heads: bool = False) -> list[TreeNode]:
+        """The nodes eviction would take next, in order (``evict`` for family 0: the unlocked leaves; ``evict_window``
+        for family g: the unlocked nodes with rows, ``heads``: those longer than their tail), from the heaps; for
+        tests against a walk of the tree."""
+        k = family + (self.n_fam if heads else 0)
+        live = [e[-1] for e in self._heaps[k] if e[-1].entry[k] is e and self._qualifies(k, e[-1])]
+        return sorted(live, key=lambda node: self._key(k, node))
 
     def _iter_nodes(self):
         stack = [c for r in self.roots.values() for c in r.children.values()]
@@ -508,7 +626,8 @@ class RadixCache(BasePrefixCache):
             stack.extend(node.children.values())
 
     def total_size(self) -> int:
-        return sum(len(n.key) for n in self._iter_nodes())
+        """Tokens the tree holds (locked or not)."""
+        return self._total
 
     def window_size(self, family: int) -> int:
         return sum(self._held(n, family) for n in self._iter_nodes())
@@ -672,6 +791,7 @@ class RadixCache(BasePrefixCache):
                     s_ <= a < e_ - self.windows[g] for s_, e_ in spans_sparse)
                 if node.win[g] is None:  # adopt the request's rows
                     node.win[g] = self.tables[g][req.req_pool_idx, a:b].clone()
+                    self._hold(node, g)
                     if p > 1:
                         first = start // p
                         node.win_pages[g] = req.win_pages[g][a // p - first : b // p - first]
@@ -683,6 +803,7 @@ class RadixCache(BasePrefixCache):
                     # long prompt's sparse forward otherwise sent every later prompt back to the block start (0)
                     self._drop_window(node, g)
                     node.win[g] = self.tables[g][req.req_pool_idx, a:b].clone()
+                    self._hold(node, g)
                 elif p == 1:  # duplicates of rows the tree has
                     self._free_req_rows(req, g, lo, b)
                 else:

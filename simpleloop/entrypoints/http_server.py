@@ -5,9 +5,10 @@
 
 The front tokenizes, validates (``protocol.py``) and detokenizes; the engine runs in a process
 or on a thread of its own (``engine_loop.py``) and hands over each scheduler step's tokens in one
-message. The step's
-tokens are detokenized and framed here in one pass over the streams (``Server._on_step``); a
-stream's handler then wakes once per step and writes what was framed for it.
+message. The step's tokens are detokenized and framed here in one pass over the streams
+(``Server._on_step``); a stream's handler then wakes once per step and writes what was framed for
+it. (An event of a ``/generate`` stream holds the whole output so far: its handler frames it when it
+writes, ``_Call.frame``.) Images are decoded and long prompts tokenized on threads (``_on_threads``).
 
 Text is the detokenizer's incremental output with special tokens skipped (``skip_special_tokens``),
 so a stream's pieces concatenate to exactly the text of the same request without ``stream``.
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import json
 import logging
 import os
@@ -56,7 +58,8 @@ MAX_BODY_BYTES = 64 << 20
 # threads for the slow parts of a request, off the event loop: decoding its images, tokenizing a long prompt (Pillow and
 # the tokenizers release the interpreter lock while they work)
 REQUEST_THREADS = 4
-# A body up to this long is parsed, its prompts tokenized, on the event loop (6 ms at most).
+# A body up to this long is parsed, its prompts tokenized, on the event loop (one prompt of 16 KB: 6 ms; thousands of
+# prompts of a character each: 60 ms). (A longer one's JSON is still read there, 10-20 ms per MB: that holds the interpreter lock.)
 LOOP_PARSE_BYTES = 16 << 10
 _SSE_HEADERS = [(b"content-type", b"text/event-stream; charset=utf-8"), (b"cache-control", b"no-cache"),
                 (b"x-accel-buffering", b"no")]
@@ -245,6 +248,10 @@ class _Stream:
         return (buf[:len(buf) - hold] if hold else buf), None
 
 
+class _Gone(Exception):
+    """The client left before its request was taken in: there is nobody to answer."""
+
+
 def _closing() -> ApiError:
     return ApiError(503, "the server is shutting down", "server_error")
 
@@ -354,8 +361,6 @@ class _Call:
         st.n_out += len(ids)
         if reason is None and finish is not None:
             reason = finish[0]
-            if reason == "abort":  # aborted in the engine without the front asking: the server stops
-                reason = "stop" if self.cancelled else "abort"
             if reason == "stop" and ids:
                 st.matched = ids[-1]
         offset = st.pos
@@ -434,12 +439,6 @@ class _Call:
         self._wake()
 
     # ---------------------------------------------------------------- framing
-    def _usage(self, n_prompt: int, n_out: int, cached: int | None = None) -> dict:
-        u = {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out}
-        if cached is not None:
-            u["prompt_tokens_details"] = {"cached_tokens": cached}
-        return u
-
     def _total_usage(self) -> dict:
         p = self.p
         n_prompt = sum(len(ids) for ids in p.prompts)  # a prompt counts once, whatever n
@@ -448,7 +447,9 @@ class _Call:
         # it could exceed prompt_tokens)
         n, streams = p.n, self.streams
         cached = sum(min(st.meta.get("cached_tokens", 0) for st in streams[i:i + n]) for i in range(0, len(streams), n))
-        return self._usage(n_prompt, sum(st.n_out for st in streams), cached)
+        n_out = sum(st.n_out for st in streams)
+        return {"prompt_tokens": n_prompt, "completion_tokens": n_out, "total_tokens": n_prompt + n_out,
+                "prompt_tokens_details": {"cached_tokens": cached}}
 
     def _usage_event(self) -> bytes:
         obj = "chat.completion.chunk" if self.p.kind == "chat" else "text_completion"
@@ -552,6 +553,12 @@ class Server:
                  server_args: Any = None):
         self.engine = engine
         self.tokenizer = tokenizer
+        # What ``chat_template_kwargs`` may not set: ``apply_chat_template``'s own arguments (``truncation`` would cut the
+        # prompt), all but those it hands to the template.
+        apply = getattr(tokenizer, "apply_chat_template", None)
+        own = inspect.signature(apply).parameters.values() if apply is not None else ()
+        self._not_the_templates = ({"messages", "add_generation_prompt"} | {p.name for p in own if p.kind is not p.VAR_KEYWORD}) \
+            - {"tools", "documents", "continue_final_message"}
         self.args = http_args or HttpArgs()
         self.server_args = server_args
         self.model_path = model_path or getattr(server_args, "model_path", None) or "model"
@@ -594,7 +601,7 @@ class Server:
     async def shutdown(self) -> None:
         self.closing = True
         if self._pool is not None:
-            self._pool.shutdown(wait=False, cancel_futures=True)
+            self._pool.shutdown(wait=False)
         if self._watchdog is not None:
             self._watchdog.cancel()
         for st in list(self.streams.values()):
@@ -641,7 +648,7 @@ class Server:
     def _ready(self) -> Limits:
         e = self.engine
         if self.closing:
-            raise ApiError(503, "the server is shutting down", "server_error")
+            raise _closing()
         if e.error is not None:
             raise ApiError(503, f"the engine is down: {type(e.error).__name__}: {e.error}", "server_error")
         if not e.ready.is_set():
@@ -694,11 +701,8 @@ class Server:
         if not template:
             raise ApiError(400, "this checkpoint's tokenizer has no chat template: start the server with "
                            "--chat-template FILE, or use /v1/completions", code="no_chat_template")
-        # (the arguments of ``apply_chat_template`` that are not the template's: ``truncation`` would cut the prompt)
-        reserved = {"tokenize", "return_dict", "return_tensors", "chat_template", "add_generation_prompt", "conversation",
-                    "padding", "truncation", "max_length", "tokenizer_kwargs", "return_assistant_tokens_mask"}
-        if set(kwargs) & reserved:
-            raise bad(f"'chat_template_kwargs' must not set {sorted(set(kwargs) & reserved)[0]!r}", "chat_template_kwargs")
+        if refused := sorted(set(kwargs) & self._not_the_templates):
+            raise bad(f"'chat_template_kwargs' must not set {refused[0]!r}", "chat_template_kwargs")
         try:
             if hasattr(tok, "apply_chat_template"):
                 extra = {"chat_template": self.chat_template} if self.chat_template else {}
@@ -747,6 +751,8 @@ class Server:
                     raise ApiError(401, "missing or wrong API key (Authorization: Bearer ...)", "authentication_error",
                                    code="invalid_api_key")
             await route[1](scope, receive, send)
+        except _Gone:
+            self.http["disconnects"] += 1
         except ApiError as e:
             await self._send_error(send, e)
 
@@ -771,7 +777,7 @@ class Server:
         while True:
             msg = await receive()
             if msg["type"] == "http.disconnect":
-                raise ApiError(400, "the client disconnected before sending the request")
+                raise _Gone
             chunks.append(msg.get("body", b""))
             size += len(chunks[-1])
             if size > MAX_BODY_BYTES:
@@ -781,7 +787,8 @@ class Server:
         raw = b"".join(chunks)
         try:
             body = json.loads(raw)
-            if _SURROGATE.search(raw):  # (a pair is one character by now, half of one is no text: nothing can encode it)
+            # (a pair is one character by now, half of one is no text: nothing can encode it. A NUL: UTF-16 or UTF-32)
+            if b"\0" in raw or _SURROGATE.search(raw):
                 json.dumps(body, ensure_ascii=False).encode()
         except UnicodeEncodeError:
             raise bad("the request body holds half of a surrogate pair, which is no character") from None
@@ -794,7 +801,7 @@ class Server:
     # ------------------------------------------------------------- generation
     async def _chat(self, scope, receive, send) -> None:
         p = await self._parse(receive, parse_chat, self._render_chat)
-        await self._decode_images(p)
+        await self._decode_images(p, receive)
         await self._run(p, receive, send)
 
     async def _completions(self, scope, receive, send) -> None:
@@ -802,7 +809,7 @@ class Server:
 
     async def _native(self, scope, receive, send) -> None:
         p = await self._parse(receive, parse_generate, self._encode)
-        await self._decode_images(p)
+        await self._decode_images(p, receive)
         await self._run(p, receive, send)
 
     async def _parse(self, receive, parse, encode) -> Parsed:
@@ -812,23 +819,33 @@ class Server:
         lim = self._ready()
         if size <= LOOP_PARSE_BYTES:
             return parse(body, lim, encode)
-        return (await self._on_threads([(parse, body, lim, encode)]))[0]
+        return (await self._on_threads([(parse, body, lim, encode)], receive))[0]
 
-    async def _on_threads(self, calls: list[tuple]) -> list:
-        """The results of ``calls`` (function, arguments), made on the request threads."""
+    async def _on_threads(self, calls: list[tuple], receive) -> list:
+        """The results of ``calls`` (function, arguments), made on the request threads. What still waits for a thread when the
+        client leaves is not run: clients that gave up would keep the threads from those behind them."""
         if self._pool is None:
             from concurrent.futures import ThreadPoolExecutor
 
             self._pool = ThreadPoolExecutor(REQUEST_THREADS, thread_name_prefix="request")
         loop = asyncio.get_running_loop()
+        work = asyncio.gather(*(loop.run_in_executor(self._pool, *c) for c in calls))
+        work.add_done_callback(lambda f: f.cancelled() or f.exception())  # (retrieved: nobody may wait for it any more)
+        gone = asyncio.ensure_future(receive())  # (the body is read: ends when the client disconnects)
         try:
-            out = await asyncio.gather(*(loop.run_in_executor(self._pool, *c) for c in calls))
+            await asyncio.wait({work, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not work.done():
+                raise _Gone
+            out = work.result()
         except asyncio.CancelledError:  # (uvicorn, once the graceful time is up: see ``_run``)
             raise _closing() from None
+        finally:
+            gone.cancel()
+            work.cancel()
         self._ready()  # (the engine may have gone meanwhile)
         return out
 
-    async def _decode_images(self, p: Parsed) -> None:
+    async def _decode_images(self, p: Parsed, receive) -> None:
         """Decode a request's images on the request threads, then expand its prompts' placeholders
         (``attach_images``)."""
         if not p.images:
@@ -839,7 +856,7 @@ class Server:
         spec = ImageSpec(**lim.image)
         paths = self.args.allowed_local_media_path or False
         try:
-            items = iter(await self._on_threads([(make_item, src, spec, paths) for srcs in p.images for src in srcs]))
+            items = iter(await self._on_threads([(make_item, src, spec, paths) for srcs in p.images for src in srcs], receive))
         except ImageError as e:
             raise bad(str(e), p.image_param) from None
         attach_images(p, [[next(items) for _ in srcs] for srcs in p.images], lim)
@@ -850,7 +867,11 @@ class Server:
                            param="model", code="model_not_found")
         info = self.engine.info
         new = len(p.prompts) * p.n
-        room = info["max_running_requests"] + self.args.max_queued_requests - len(self.streams)
+        most = info["max_running_requests"] + self.args.max_queued_requests
+        if new > most:  # (a 429 would have the client try again for ever)
+            raise bad(f"the request asks for {new} samples; this server takes at most {most} at once "
+                      f"(max_running_requests + max_queued_requests)", "n")
+        room = most - len(self.streams)
         if new > room:
             raise ApiError(429, f"the server is at capacity: {len(self.streams)} requests are running or queued "
                            f"(max_running_requests={info['max_running_requests']}, "
@@ -1002,8 +1023,7 @@ def serve(server_args, http_args: HttpArgs | None = None) -> None:
         engine = RemoteEngine(engine_args, burst_queue=http_args.burst_queue, log_level=http_args.log_level,
                               gc_freeze=http_args.gc_freeze)
     else:  # the engine's thread freezes the whole process once the engine is built
-        engine = EngineLoop(lambda: Engine(engine_args), burst_queue=http_args.burst_queue, gc_freeze=http_args.gc_freeze,
-                            warm_logits=True)
+        engine = EngineLoop(lambda: Engine(engine_args), burst_queue=http_args.burst_queue, gc_freeze=http_args.gc_freeze)
     app = Server(engine, tokenizer, http_args, model_path=model_dir, server_args=server_args)
     kw: dict = {}
     try:

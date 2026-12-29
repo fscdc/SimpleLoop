@@ -10,6 +10,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from conftest import ouro_config
 
@@ -189,3 +190,108 @@ def test_eval_results_name_their_gsm8k_split_and_comparisons_refuse_other_items(
     for other in (result({1: "0101"}, split="test"), result({1: "0101"})):
         with pytest.raises(ValueError, match="split"):
             ce.compare(a, other)
+
+
+def test_bench_depth_sched_counts_each_depths_tokens(tmp_path):
+    """The depth-sched suite on a tiny dummy model: fixed batches, offline and online with two mixes in one
+    engine, one record per cell with every depth's numbers, and the outputs kept for comparisons."""
+    cfg = ouro_config()
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    out, outs = tmp_path / "out.jsonl", tmp_path / "outputs.jsonl"
+    cmd = [sys.executable, os.path.join(ROOT, "scripts", "bench_depth_sched.py"), str(tmp_path), "--load-format",
+           "dummy", "--device", "cpu", "--dtype", "float32", "--modes", "online,fixed,offline",
+           "--mix", "m=1:0.5,3:0.5", "--mix", "2", "--mix", "again=1:0.5,3:0.5", "--batch-sizes", "4", "--input-len", "16", "--steps", "3",
+           "--warm", "1", "--reps", "2", "--num-prompts", "6", "--output-len", "5", "--request-rate", "200",
+           "--max-running", "4",
+           "--max-total-tokens", "4096", "--json-out", str(out), "--save-outputs", str(outs)]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+    assert res.returncode == 0, res.stderr[-3000:]
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [(r["mode"], r["mix"]) for r in rows] == [(m, x) for m in ("fixed", "offline", "online")
+                                                    for x in ("m", "2", "again")]
+    assert all(r["suite"] == "depth_sched" for r in rows)
+    fixed = rows[0]
+    assert fixed["batch"] == 4 and set(fixed["per_depth"]) == {"1", "3"} and len(fixed["step_ms_runs"]) == 2
+    assert all(v["n"] == 2 and v["tokens_min"] == 3 for v in fixed["per_depth"].values())  # one token a step
+    assert abs(fixed["tok_s"] - 4e3 / fixed["step_ms"]) < 1e-6 * fixed["tok_s"]
+    for r in rows[3:]:
+        assert r["num_requests"] == 6 and sum(v["n"] for v in r["per_depth"].values()) == 6
+        assert sum(v["tokens"] for v in r["per_depth"].values()) == 30 and r["retractions"] == 0
+    assert rows[6]["request_rate"] == 200 and "request_rate" not in rows[3]
+    kept = [json.loads(line) for line in outs.read_text().splitlines()]
+    assert [k["mix"] for k in kept] == ["m", "2", "again"] and sorted(kept[0]["depths"]) == [1, 1, 3, 3]
+    # (a cell's requests are its own, whatever cells ran before it)
+    assert all(kept[0][k] == kept[2][k] for k in ("depths", "output_ids")) and kept[0]["output_ids"] != kept[1]["output_ids"]
+    assert all(len(ids) == len(lps) >= 7 for ids, lps in zip(kept[0]["output_ids"], kept[0]["logprobs"]))
+    assert sum(line.startswith("CELL ") for line in res.stdout.splitlines()) == 9
+    # real-text prompts (those that fit --input-len), every mode
+    pf = tmp_path / "prompts.json"
+    pf.write_text(json.dumps({"prompts": [[5 + i] * (4 + i) for i in range(20)], "eos_token_ids": [1]}))
+    res = subprocess.run(cmd + ["--prompts-file", str(pf), "--input-len", "12", "--tag", "text"], capture_output=True,
+                         text=True, timeout=600)
+    assert res.returncode == 0, res.stderr[-3000:]
+    rows = [json.loads(line) for line in out.read_text().splitlines()][9:]
+    assert len(rows) == 9 and {r["prompts"] for r in rows} == {"prompts.json"}
+    assert all(r["input_tokens"] <= 6 * 12 for r in rows if r["mode"] != "fixed")
+
+
+def test_schedule_bounds_follow_the_stage_costs():
+    """scripts/depth_sched_costs.py's bounds of the schedules from stage costs."""
+    costs = _script("depth_sched_costs")
+    interp, schedule_bounds = costs.interp, costs.schedule_bounds
+
+    pts = {1: 2.0, 4: 5.0}
+    assert interp(pts, 0) == 0.0 and interp(pts, 2) == 3.0 and interp(pts, 8) == 9.0
+    assert interp({1: 2.0, 4: 5.0}, 0.5) == 2.0 and interp({8: 4.0}, 16) == 8.0
+    flat = dict(pre=1.0, pass0=2.0, coda=1.0, head=1.0, sample=0.5)
+    flat["pass"] = 2.0
+
+    def weights(stage, n):  # every stage reads its weights once, whatever its rows
+        return flat[stage] if n else 0.0
+
+    b = schedule_bounds(weights, [1, 2])
+    assert b["sync"]["step_ms"] == b["sync_free_masked"]["step_ms"] == 7.5 and b["sync"]["itl_ms"] == {1: 7.5, 2: 7.5}
+    assert b["period1"]["step_ms"] == 5.5 and abs(b["period1"]["tok_s"] - 1.5e3 / 5.5) < 1e-9
+    # one depth: every schedule is sync's (with a period, idle slots: a depth-3 token over 4 slots)
+    u = schedule_bounds(weights, [3, 3])
+    assert u["sync"]["step_ms"] == 3 * u["period1"]["step_ms"] == 9.5
+    assert u["period1"]["itl_ms"] == u["sync"]["itl_ms"] == {3: 9.5} and u["period2"]["itl_ms"] == {3: 9.5}
+    # a period of 2 slots: the depth-1 row idles every other slot, the prelude / coda run every other slot
+    m = schedule_bounds(weights, [1, 3])
+    assert m["period2"]["itl_ms"] == {1: 2 * m["period2"]["step_ms"], 3: 4 * m["period2"]["step_ms"]}
+    # slots: both start (pre + pass 0) | the depth-1 row finishes, the other runs pass 1 | the depth-1 row starts
+    # again, pass 2 | both finish
+    assert m["period2"]["step_ms"] == (1 + 2 + 2 + 2.5 + 1 + 2 + 2.5) / 4
+    assert m["period1"]["step_ms"] == 1 + 2 + 2.5  # (every slot: the depth-1 row starts and finishes)
+
+    def rows(stage, n):  # every stage costs its rows
+        return {"pre": 1, "pass0": 2, "pass": 2, "coda": 1, "head": 1, "sample": 0}[stage] * n
+
+    m = schedule_bounds(rows, [3, 1])
+    assert m["sync"]["step_ms"] == 2 + 4 + 8 + 4 and m["sync_free_masked"]["step_ms"] == 2 + 4 + 2 + 2 + 4
+    # the measured masked passes replace sync's later passes
+    assert schedule_bounds(rows, [3, 1], {1: 3.0, 2: 3.0})["sync"]["step_ms"] == 2 + 4 + 6 + 4
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA (depth graphs)")
+def test_depth_sched_costs_times_the_stages_of_depth_graphs(tmp_path):
+    """scripts/depth_sched_costs.py on a tiny dummy model: each stage of the depth graphs it replays (CUDA events
+    recorded into them while they are captured, no engine hooks), every row at the deepest depth and with masked
+    rows, the sampler, and the bounds of the mixes; the engine's methods are its own again afterwards."""
+    cfg = ouro_config()
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    out = tmp_path / "costs.jsonl"
+    cmd = [sys.executable, os.path.join(ROOT, "scripts", "depth_sched_costs.py"), str(tmp_path), "--load-format",
+           "dummy", "--device", "cuda", "--dtype", "bfloat16", "--mix", "m=1:0.5,3:0.5", "--batch-sizes", "4",
+           "--cost-sizes", "2,4", "--cost-steps", "2", "--input-len", "16", "--warm", "1", "--max-running", "4",
+           "--max-total-tokens", "4096", "--json-out", str(out)]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    assert res.returncode == 0, res.stderr[-3000:]
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    cost = {(r["batch"], r["label"]): r for r in rows if r["mode"] == "cost"}
+    assert {"all", "k1", "m"} <= {label for b, label in cost if b == 4} and (2, "all") in cost
+    st = cost[(4, "all")]["stages"]
+    passes = [k for k in st if k.startswith("pass")]
+    assert set(st) == {"pre", "coda", "head", "total", *passes} and len(passes) == 3
+    assert all(v >= 0 for v in st.values()) and st["total"] >= sum(v for k, v in st.items() if k != "total") * 0.99
+    assert [r["mix"] for r in rows if r["mode"] == "bound"] == ["m"]

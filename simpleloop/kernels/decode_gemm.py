@@ -19,7 +19,7 @@ A shape runs it only where ``TABLE`` lists a configuration for (GPU, M, N, K) (m
 warps, split, prefetched columns), and only once its first product (eager, outside a capture: the warm-up before each
 graph's capture) equals cuBLAS's bit for bit; otherwise cuBLAS. ``SIMPLELOOP_TRITON_DECODE_GEMM=0`` keeps cuBLAS.
 The split-K configurations use a workspace per device and shape (fp32 partials and the counters), so they are not
-used where a device's streams overlap (``cublaslt.streams_overlap``: side-stream prefill graphs).
+used where a device's streams overlap (``cublaslt.streams_overlap``: side-stream prefill graphs, stage steps' side stream).
 """
 
 from __future__ import annotations

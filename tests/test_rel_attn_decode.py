@@ -221,6 +221,27 @@ def test_full_layer_splits_grow_with_the_context(b):
         K.DECODE_DYN_MINB = minb
 
 
+@cuda
+@pytest.mark.parametrize("window", [None, 1024])
+@pytest.mark.parametrize("b", [16, 64, 256])
+def test_unused_rows_return_at_once(b, window):
+    """A depth graph's later loop, which the first k rows run (``active``, ``SIMPLELOOP_SKIP_UNUSED_ROWS``): the others'
+    programs return at once and every running row's output is the launch's without the mask, bit for bit."""
+    from simpleloop.kernels import inkling_triton as K
+
+    dev = torch.device("cuda")
+    ins, tables, _ = _case(b, 1000, 3, window, seed=17 + b)
+    q, rel, k, v, proj, sinks, gate = ins
+
+    def run(**kw):
+        return K.rel_attn_decode(q, rel, k, v, proj, sinks, gate, scale=D**-0.5, window=window, **tables, **kw).float()
+
+    plain = run()
+    for n in sorted({1, 3, b // 4, b - 1, b}):
+        act = (torch.arange(b) < n).to(dev)
+        assert torch.equal(run(active=act)[act], plain[act]), n
+
+
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] not in (9, 10),
                     reason="the decode attention's L2 prefetch is enabled on sm_100 and sm_90 only")
 @pytest.mark.parametrize("window", [None, 150])

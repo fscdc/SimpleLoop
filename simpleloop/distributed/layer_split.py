@@ -751,6 +751,8 @@ class LayerSplit(DeviceSet):
             # (the request tables are on every device: what a context past their margin adds comes out of each budget)
             extra = table_excess_bytes(args, runner.max_context_len, len(fams))
             budgets = [torch.cuda.mem_get_info(d)[0] * args.mem_fraction_static - extra for d in self.devices]
+        chunk = engine_chunk_size(args.chunked_prefill_size, len(fams) > 1, self.devices[0])
+        least = [runner.least_window_rows(g, chunk) for g in range(1, len(fams))]
         if len(fams) == 1:
             rows = []
         elif args.windowed_kv_ratio is not None:
@@ -758,11 +760,10 @@ class LayerSplit(DeviceSet):
             if budgets is not None:
                 n0 = min(int(b // (per[0][d] + r * sum(p[d] for p in per[1:]))) for d, b in enumerate(budgets)
                          if per[0][d] or any(p[d] for p in per[1:]))
-            rows = [max(int(r * n0), 1) for _ in fams[1:]]
+            rows = [int(r * n0) for _ in fams[1:]]
         else:
             spec = args.speculative_num_draft_tokens if args.speculative_algorithm else 0
             reqs = args.max_running_requests
-            chunk = engine_chunk_size(args.chunked_prefill_size, True, self.devices[0])
             rows = [reqs * (f.window + 2 * p + spec) + 2 * runner.forward_rows(g, chunk, reqs) + p
                     for g, (f, p) in enumerate(zip(fams[1:], runner.family_page_sizes[1:]), start=1)]
             if budgets is not None:
@@ -774,7 +775,9 @@ class LayerSplit(DeviceSet):
                     if win > WINDOW_POOL_MAX_FRACTION * b:
                         scale = min(scale, WINDOW_POOL_MAX_FRACTION * b / win)
                 rows = [int(n * scale) for n in rows]
-        if budgets is not None and (len(fams) == 1 or args.windowed_kv_ratio is None):
+        short = any(n < m for n, m in zip(rows, least))
+        rows = [max(n, m) for n, m in zip(rows, least)]
+        if budgets is not None and (len(fams) == 1 or args.windowed_kv_ratio is None or short):
             from simpleloop.model_executor.model_runner import share_kv_budget
 
             n0 = share_kv_budget(rows, per, budgets)  # (the one-device rule on every device: the smallest decides)

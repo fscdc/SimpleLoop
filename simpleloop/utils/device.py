@@ -9,6 +9,7 @@ PyTorch's caching host allocator keeps the pinned block alive until the copy is 
 
 from __future__ import annotations
 
+import functools
 import threading
 
 import torch
@@ -16,6 +17,19 @@ import torch
 
 def _cuda(device) -> bool:
     return torch.device(device).type == "cuda"
+
+
+@functools.cache
+def _cuda_major(index: int) -> int:
+    return torch.cuda.get_device_capability(index)[0]
+
+
+def cuda_major(device) -> int:
+    """``torch.cuda.get_device_capability(device)[0]``, kept per device: torch's lookup (device properties behind the
+    lazy-init and index checks) took about 10 us a call, and an eager forward's kernels asked it several times at every
+    layer visit (Inkling 2 Mini: 6 per visit, B200)."""
+    index = device.index if isinstance(device, torch.device) else device
+    return _cuda_major(torch.cuda.current_device() if index is None else index)
 
 
 # How every CUDA graph is captured: what other threads do meanwhile is no error. PyTorch's default ("global") makes their

@@ -409,8 +409,9 @@ class InklingLayer(nn.Module):
         if looped:
             self.controllers = Controllers(hidden, tc.get("loop_gate_rank") or tc.loop_config["gate_rank"], eps)
 
-    def forward(self, h, blocks, fb, loop_idx, attn_q, mlp_q, messages=None):
-        """h [T, H] (layer input), blocks [T, nb, H]; messages: 4 x [T, H] or None."""
+    def forward(self, h, blocks, fb, loop_idx, attn_q, mlp_q, messages=None, first=None):
+        """h [T, H] (layer input), blocks [T, nb, H]; messages: 4 x [T, H] or None. ``first`` [T] bool (with
+        messages, a mixed-stage pass): the rows at their first pass, which take the inputs without messages."""
         dtype, layout = h.dtype, fb.cache_layout
         block_residual = h
         c = self.controllers if messages is not None else None
@@ -420,12 +421,17 @@ class InklingLayer(nn.Module):
                 xq = xk = xv = self.attn_norm(x).to(dtype)
             else:
                 xq, xk, xv = (self.attn_norm(g(x, m)).to(dtype) for g, m in zip((c.attn, c.k, c.v), messages[:3]))
+                if first is not None:
+                    plain = self.attn_norm(x).to(dtype)
+                    xq, xk, xv = (torch.where(first[:, None], plain, y) for y in (xq, xk, xv))
         else:
             xs = (h, h, h) if attn_q is None else attn_res(blocks, h, attn_q).unbind(1)
-            if c is not None:
-                xs = (g(x, m) for g, x, m in zip((c.attn, c.k, c.v), xs, messages[:3]))
             norms = (self.q_input_norm, self.k_input_norm, self.v_input_norm)
-            xq, xk, xv = (n(x).to(dtype) for n, x in zip(norms, xs))
+            gated = xs if c is None else [g(x, m) for g, x, m in zip((c.attn, c.k, c.v), xs, messages[:3])]
+            xq, xk, xv = (n(x).to(dtype) for n, x in zip(norms, gated))
+            if c is not None and first is not None:
+                plain = (n(x).to(dtype) for n, x in zip(norms, xs))
+                xq, xk, xv = (torch.where(first[:, None], p, y) for p, y in zip(plain, (xq, xk, xv)))
         a = self.attn(xq, xk, xv, fb, loop_idx)
         a = self.attn_sconv(a, None, fb, layout.state_slot(self.layer_id, loop_idx, "attn_out"))
         residual = a.float()
@@ -435,7 +441,8 @@ class InklingLayer(nn.Module):
             residual = block_residual.float() + residual
         m = attn_res(blocks, residual, mlp_q)[:, 0]
         if c is not None:
-            m = c.mlp(m, messages[3])
+            gm = c.mlp(m, messages[3])
+            m = gm if first is None else torch.where(first[:, None], m, gm)
         mo = self.mlp(self.mlp_norm(m).to(dtype))
         mo = self.mlp_sconv(mo, None, fb, layout.state_slot(self.layer_id, loop_idx, "mlp_out"))
         return (residual + mo.float()).to(dtype), blocks
@@ -546,10 +553,16 @@ class InklingLayer(nn.Module):
         if getattr(f, "up", None) is not None:
             f.up3 = split_terms(f.up, f.up3)
 
-    def forward_fused(self, h, blocks, fb, loop_idx, attn_q, mlp_q, messages=None):
+    def forward_fused(self, h, blocks, fb, loop_idx, attn_q, mlp_q, messages=None, first=None):
         """``forward`` on the Triton kernels of ``kernels/inkling_triton.py``.
         ``messages``: (m32 [4, T, H] fp32, g_in [4, T, 2H]) from ``fused_messages``,
-        whose second halves already hold the normalised messages."""
+        whose second halves already hold the normalised messages. ``first`` [T] int8 (with messages, a
+        mixed-stage pass): the rows at their first pass. They take, selected per row, the inputs a pass
+        without messages computes: the AttnRes weighted outputs, with that pass's values but from other
+        launches (the launches that compute the messages' inputs write them too; a sliding layer's attention
+        input, of one query, takes a launch of its own). Their q / k / v in sliding layers come from the
+        split GEMMs every row of the pass takes, not from that pass's packed GEMM, and differ from its in the
+        last bits at decode sizes (the projections below)."""
         from simpleloop.kernels import conv_mix as CM
         from simpleloop.kernels import inkling_triton as K
 
@@ -586,7 +599,8 @@ class InklingLayer(nn.Module):
             if pending is not None:
                 h, pending = pending.materialize(fb), None
             if copies == 1:
-                K.attn_res(blocks, h, queries, eps=res_eps, norm_weight=norm_weight, norm_eps=norm_eps, **outs)
+                K.attn_res(blocks, h, queries, eps=res_eps, norm_weight=norm_weight, norm_eps=norm_eps,
+                           active=fb.active_rows, **outs)
             return False
 
         # ---- attention inputs xq, xk, xv
@@ -605,8 +619,8 @@ class InklingLayer(nn.Module):
                 xs = list(x.unbind(0))
         else:
             m32, g_in = messages
-            x32 = None
-            if self.sliding and pending is not None:
+            x32 = xp = None
+            if self.sliding and pending is not None and first is None:
                 # one query for q, k and v: fused, one mix with its norm written per stream
                 x1 = torch.empty(1, t, hid, dtype=torch.float32, device=dev)
                 if attn_inputs(attn_q[None], None, self.controllers.attn.eps, copies=3, out32=x1,
@@ -615,17 +629,31 @@ class InklingLayer(nn.Module):
             if x32 is None:
                 x32 = torch.empty(3, t, hid, dtype=torch.float32, device=dev)
                 queries = attn_q[None].expand(3, hid) if self.sliding else attn_q
-                attn_inputs(queries, None, self.controllers.attn.eps, out32=x32, out_norm=g_in[:3, :, :hid])
+                plain = {}
+                if first is not None and not self.sliding:  # (three queries either way: the same launch)
+                    xp = torch.empty(3, t, hid, dtype=dtype, device=dev)
+                    plain = dict(out_weighted=xp)
+                attn_inputs(queries, f.qkv_norm if plain else None, self.controllers.attn.eps, out32=x32,
+                            out_norm=g_in[:3, :, :hid], **plain)
+                if first is not None and self.sliding:  # (one query without messages: its own launch)
+                    xp = torch.empty(1, t, hid, dtype=dtype, device=dev)
+                    K.attn_res(blocks, h, attn_q[None], eps=res_eps, norm_weight=self.attn_norm.weight[None],
+                               norm_eps=self.attn_norm.eps, out_weighted=xp)
+                    xp = xp.expand(3, t, hid)
             nw = self.attn_norm.weight[None].expand(3, hid) if self.sliding else f.qkv_norm
             eps = self.attn_norm.eps if self.sliding else self.q_input_norm.eps
             up3 = f.up3[:, :3] if f.up3 is not None else None
-            xs = list(K.message_gates(x32, m32[:3], g_in[:3], f.down[:3], f.up[:3], nw, eps, dtype, up3).unbind(0))
+            xs = list(K.message_gates(x32, m32[:3], g_in[:3], f.down[:3], f.up[:3], nw, eps, dtype, up3, first,
+                                      xp, active=fb.active_rows).unbind(0))
         # ---- packed projections
         nq, nk, _ = f.sizes
         if xs[0] is xs[1] is xs[2]:
             y = linear(xs[0], f.w_all)
             yq, yk, yv = y[:, :nq], y[:, nq : nq + nk], y[:, nq + nk :]
         else:
+            # (a mixed-stage pass's first-pass rows too: their q / k / v differ in the last bits from the packed GEMM's
+            # of a pass without messages at decode sizes, B200 M <= 32; the packed GEMM on their rows as well cost
+            # 2.3-2.6% of tokens/s at 16 requests, docs/user_guide/loop_depth.md)
             yq, yk, yv = (linear(x, w) for x, w in zip(xs, f.w_all.split(f.sizes)))
         # ---- q / rel clip, k / v convs, KV write
         kv_slot = layout.slot(self.layer_id, loop_idx)
@@ -658,7 +686,7 @@ class InklingLayer(nn.Module):
             out = _mixed_attention(a, q, rel, k_buf, v_buf, proj, sinks, gate, *tables["mixed"])
         elif fb.forward_mode == ForwardMode.DECODE:
             out = K.rel_attn_decode(q, rel, k_buf, v_buf, proj, sinks, gate, scale=a.head_dim**-0.5, window=a.window,
-                                    **tables)
+                                    active=fb.active_rows, **tables)
         else:
             out = _prefill_attention(a, f.proj_stag, q, rel, k_buf, v_buf, proj, sinks, gate, tables, fb, kv_dense,
                                      fb.seq_lens, fb.extend_lens)
@@ -674,6 +702,9 @@ class InklingLayer(nn.Module):
         else:
             x32 = torch.empty(1, t, hid, dtype=torch.float32, device=dev)
             outs = dict(out32=x32, out_norm=g_in[3:, :, :hid], norm_eps=self.controllers.mlp.eps)
+            if first is not None:  # (the first-pass rows' MLP input from the same launch)
+                xp = torch.empty(1, t, hid, dtype=dtype, device=dev)
+                outs.update(norm_weight=self.mlp_norm.weight[None], out_weighted=xp)
         mq = mlp_q[None]
         if f.conv_mix and CM.wins(t, 1, messages is not None, 0) and CM.supported(
                 o, blocks, 1, torch.float32, res_in, [v for k, v in outs.items() if k.startswith("out")],
@@ -682,10 +713,11 @@ class InklingLayer(nn.Module):
             residual = CM.conv_mix(o, f.attn_taps, fb, slot, res_in, torch.float32, blocks, mq, eps=res_eps, **outs)
         else:
             residual = K.conv_residual(o, self.attn_sconv.weight, fb, slot, res_in, torch.float32)
-            K.attn_res(blocks, residual, mq, eps=res_eps, **outs)
+            K.attn_res(blocks, residual, mq, eps=res_eps, active=fb.active_rows, **outs)
         if messages is not None:
             xm = K.message_gates(x32, m32[3:], g_in[3:], f.down[3:], f.up[3:], self.mlp_norm.weight[None],
-                                 self.mlp_norm.eps, dtype, f.up3[:, 3:] if f.up3 is not None else None)
+                                 self.mlp_norm.eps, dtype, f.up3[:, 3:] if f.up3 is not None else None, first, xp,
+                                 active=fb.active_rows)
         # ---- MoE, output conv + residual
         mlp = self.mlp
         rows = None
@@ -694,16 +726,17 @@ class InklingLayer(nn.Module):
 
             down, rows = trtllm_moe(xm[0], mlp.gate.weight, mlp.gate.bias, mlp.top_k, mlp.route_scale,
                                     mlp.experts.w13, mlp.experts.w2, mlp.gate_cap, mlp.up_cap, f.router_w3,
-                                    approx=mlp.swiglu_approx)
+                                    approx=mlp.swiglu_approx, active=fb.active_rows)
         elif mlp.experts.w13.packed:  # checkpoint precision: [T, k, H] in the model dtype
             from simpleloop.kernels.block_quant_moe import quantized_moe
 
             down = quantized_moe(xm[0], mlp.gate.weight, mlp.gate.bias, mlp.top_k, mlp.route_scale,
                                  mlp.experts.w13, mlp.experts.w2, mlp.gate_cap, mlp.up_cap, f.router_w3,
-                                 mlp.swiglu_approx)
+                                 mlp.swiglu_approx, active=fb.active_rows)
         else:
             down = K.moe_experts(xm[0], mlp.gate.weight, mlp.gate.bias, mlp.top_k, mlp.route_scale,
-                                 mlp.experts.w13.data, mlp.experts.w2.data, mlp.gate_cap, mlp.up_cap)
+                                 mlp.experts.w13.data, mlp.experts.w2.data, mlp.gate_cap, mlp.up_cap,
+                                 active=fb.active_rows)
         slot = layout.state_slot(self.layer_id, loop_idx, "mlp_out")
         # the top-k sum inside the conv (fp32, rounded to the model dtype as the reference's
         # sum): no [T, H] round trip, the same numerics for decode and prefill
@@ -723,8 +756,9 @@ def _prefill_attention(a, proj_stag, q, rel, k_buf, v_buf, proj, sinks, gate, ta
     far-key split (the keys past the bias extent on FlashAttention 4, the band on the staggered kernel), else the
     staggered kernel, else the TMA or pointer kernel on the plain bias table. The kernel is chosen for the whole
     batch; on a kernel that gathers the keys (all but the pointer kernel, which reads them in place), a batch whose
-    keys exceed ``RB.gather_limit`` (requests behind one cached prefix) runs it per group of requests
-    (``RB.prefill_in_groups``), which gives every request the whole call's output."""
+    keys exceed ``RB.gather_limit`` (requests behind one cached prefix), or whose staggered bias table exceeds
+    ``RB.STAG_TABLE_MAX_BYTES`` (many short prompts; not behind a prefix so long that the far-key split runs), runs it per group of requests (``RB.prefill_in_groups``), which gives
+    every request the whole call's output."""
     from simpleloop.kernels import rel_bias_attention_triton as RB
 
     t, mq, nreq = q.shape[0], tables["max_q_len"], tables["kv_pos0"].numel()
@@ -747,19 +781,21 @@ def _prefill_attention(a, proj_stag, q, rel, k_buf, v_buf, proj, sinks, gate, ta
         if stag:
             return RB.rel_bias_attention_prefill_stag(
                 q[r], k_buf, v_buf, rel[r], proj_stag, sinks[r], scale=scale, window=a.window, gate=gate[r],
-                extent=proj.shape[1], cache=cache, cache_key=a.window, kv_dense=kv_dense if rows is None else None,
-                **tabs).view(n, -1)
+                extent=proj.shape[1], cache=cache, cache_key=a.window,
+                kv_dense=None if kv_dense is None else tuple(x[r] for x in kv_dense), **tabs).view(n, -1)
         return fwd(q[r], k_buf, v_buf, tab[r], sinks[r], scale=scale, window=a.window, gate=gate[r], cache=cache,
                    cache_key=a.window, **tabs).view(n, -1)
 
-    if "kv_rows" in tables or kv_dense is not None or not (stag or tma):
-        # (static tables; a fresh batch's keys are its tokens; the pointer kernel gathers nothing: groups would only
-        # add launches)
+    if "kv_rows" in tables or not (stag or tma):
+        # (static tables; the pointer kernel gathers nothing: groups would only add launches)
         return call(None, tables, seq_lens, fb.scratch)
+    tables = dict(tables, q_blocks=RB.query_blocks(extend_lens))
     w = a.window
     kv_lens = seq_lens if w is None else [s - max(0, s - e - w + 1) for s, e in zip(seq_lens, extend_lens)]
-    limit = RB.gather_limit(fb.req_to_token_pool.max_context_len)
-    return RB.prefill_in_groups(call, tables, kv_lens, extend_lens, limit, fb.scratch, key=("attn", w))
+    # (a fresh batch's keys are its tokens, in place: ``kv_dense``)
+    limit = sum(kv_lens) if kv_dense is not None else RB.gather_limit(fb.req_to_token_pool.max_context_len)
+    return RB.prefill_in_groups(call, tables, kv_lens, extend_lens, limit, fb.scratch, key=("attn", w),
+                                max_blocks=RB.stag_max_blocks(a.heads, proj_stag) if stag and not far else None)
 
 
 def _mixed_attention(a, q, rel, k_buf, v_buf, proj, sinks, gate, n: int, pre: dict, dec: dict) -> torch.Tensor:
@@ -822,6 +858,8 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
     # 32768-token forwards: 19.2-19.3 s (394 ms per forward against 2 x 195). H200 (2026-12-12): prefill at
     # batch 16 / 32 3.5% / 3.8% faster, offline 50.8 / 50.0 s against 52.0 / 51.5, chat equal, KV pool 6% smaller
     windowed_chunk_tokens = 16384
+    # the loop state a token's prelude sets (``loop/stage.py``): every pass restarts from it
+    stage_prelude_keys = ("pre_h", "pre_blocks")
 
     @property
     def supports_cuda_graph(self) -> bool:
@@ -870,13 +908,13 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         # the Triton path needs the rel-bias backend's index tables
         return use_triton(x) and isinstance(fb.attn_metadata, dict)
 
-    def _layer(self, i, h, blocks, fb, loop_idx, messages=None):
+    def _layer(self, i, h, blocks, fb, loop_idx, messages=None, first=None):
         q = self.model.llm.attn_res
         attn_q = None if i == 0 else q.attn_queries[i - 1]
         layer = self.model.llm.layers[i]
         if isinstance(h, PendingConv) or self._fused(h, fb):
-            return layer.forward_fused(h, blocks, fb, loop_idx, attn_q, q.mlp_queries[i], messages)
-        return layer(h, blocks, fb, loop_idx, attn_q, q.mlp_queries[i], messages)
+            return layer.forward_fused(h, blocks, fb, loop_idx, attn_q, q.mlp_queries[i], messages, first)
+        return layer(h, blocks, fb, loop_idx, attn_q, q.mlp_queries[i], messages, first)
 
     def _message_queries(self, j: int) -> torch.Tensor:
         """[4, H]: the (query, key, value, mlp) message queries of loop layer j."""
@@ -895,9 +933,10 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         else:
             self._fused_msg_queries.copy_(q)
 
-    def _fused_messages(self, prev_blocks, prev_h, layers: slice, eps: float):
+    def _fused_messages(self, prev_blocks, prev_h, layers: slice, eps: float, active=None):
         """Messages of the loop layers ``layers`` for the next pass: (m32 [L, 4, T, H] fp32,
-        g_in [L, 4, T, 2H] with the normalised messages in the second halves)."""
+        g_in [L, 4, T, 2H] with the normalised messages in the second halves); ``active``: the
+        rows whose messages are used (``ForwardBatch.active_rows``)."""
         from simpleloop.kernels import inkling_triton as K
 
         q = self._fused_msg_queries[layers]
@@ -906,7 +945,7 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         m32 = torch.empty(nl, 4, t, hid, dtype=torch.float32, device=prev_h.device)
         g_in = torch.empty(nl, 4, t, 2 * hid, dtype=prev_h.dtype, device=prev_h.device)
         K.attn_res(prev_blocks, prev_h, q.reshape(nl * 4, hid), eps=ATTN_RES_EPS, out32=m32.view(nl * 4, t, hid),
-                   out_norm=g_in.view(nl * 4, t, 2 * hid)[:, :, hid:], norm_eps=eps)
+                   out_norm=g_in.view(nl * 4, t, 2 * hid)[:, :, hid:], norm_eps=eps, active=active)
         return m32, g_in
 
     @property
@@ -919,7 +958,14 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         mm = fb.mm
         if mm is not None:  # image placeholders carry pseudo ids: their rows are replaced below
             input_ids = torch.where(input_ids >= PAD_BASE, 0, input_ids)
-        x = F.embedding(input_ids, llm.embed.weight)
+        w, x = llm.embed.weight, None
+        if input_ids.dim() == 1 and use_triton(input_ids) and w.stride(1) == 1:
+            from simpleloop.kernels.triton_ops import EMBED_ROWS_MAX, embed_rows
+
+            if input_ids.numel() <= EMBED_ROWS_MAX:  # (decode sizes: PyTorch's small-index kernel is slow)
+                x = embed_rows(input_ids, w)
+        if x is None:
+            x = F.embedding(input_ids, w)
         if self._fused(x, fb):
             from simpleloop.kernels.inkling_triton import rmsnorm
 
@@ -968,11 +1014,19 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         h = materialize(h, fb)
         return {"h": h, "blocks": blocks, "pre_h": h, "pre_blocks": blocks}
 
-    def loop_step(self, state, loop_idx, fb):
+    def loop_step(self, state, loop_idx, fb, first=None):
+        """``LoopCausalLM.loop_step``. With ``first`` False or a [T] bool tensor (a mixed-stage pass, ``loop_idx``
+        0: each row at a pass of its own, addressed by ``fb.pass_offsets``) the messages are computed from the
+        previous pass in ``state`` for every row, and the rows ``first`` marks drop them (``forward_fused``)."""
         pre_h, pre_blocks = state["pre_h"], state["pre_blocks"]
         h, blocks = pre_h, pre_blocks
         fused = self._fused(pre_h, fb)
-        if loop_idx > 0:
+        gated = loop_idx > 0 or first is not None
+        if first is False:
+            first = None
+        elif first is not None and fused:  # (the fused gates' select reads it as int8)
+            first = first.to(torch.int8)
+        if gated:
             # the previous pass: its last output and its blocks after the first loop
             # block (which every pass shares: it is the prelude output)
             prev_h, prev_blocks = state["h"], state["blocks"][:, pre_blocks.shape[1] + 1 :]
@@ -980,24 +1034,49 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
         # loop-invariant hoisting: every message of this pass reads only the previous pass,
         # so for decode-size batches all loop layers' messages come from one launch at the
         # pass boundary (one read of the previous pass's stack, 12x the programs per launch)
-        hoist = loop_idx > 0 and fused and pre_h.shape[0] <= HOIST_MESSAGE_TOKENS
+        hoist = gated and fused and pre_h.shape[0] <= HOIST_MESSAGE_TOKENS
         if hoist:
             eps = self.model.llm.layers[self.loop_start].controllers.attn.eps
-            all_m32, all_g = self._fused_messages(prev_blocks, prev_h, slice(0, n_loop), eps)
+            all_m32, all_g = self._fused_messages(prev_blocks, prev_h, slice(0, n_loop), eps, fb.active_rows)
         for j, i in enumerate(range(self.loop_start, self.loop_end)):
             messages = None
-            if loop_idx > 0:
+            if gated:
                 if hoist:
                     messages = all_m32[j], all_g[j]
                 elif fused:
                     m32, g_in = self._fused_messages(prev_blocks, prev_h, slice(j, j + 1),
-                                                     self.model.llm.layers[i].controllers.attn.eps)
+                                                     self.model.llm.layers[i].controllers.attn.eps, fb.active_rows)
                     messages = m32[0], g_in[0]
                 else:
                     messages = attn_res(prev_blocks, prev_h, self._message_queries(j)).unbind(1)
-            h, blocks = self._layer(i, h, blocks, fb, loop_idx, messages)
+            h, blocks = self._layer(i, h, blocks, fb, loop_idx, messages, first)
         h = materialize(h, fb)
         return {"h": h, "blocks": blocks, "pre_h": pre_h, "pre_blocks": pre_blocks}
+
+    def stage_state_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Row shapes of the loop state a mixed-stage pass keeps per request (``loop/stage.py``): the prelude's
+        output and the last loop pass's (in the model dtype). ``h`` last: a pass's rows are gathered in this order, a
+        launch each, and the AttnRes that follows the gathers (the messages of a pass without first-pass rows, the
+        coda's first layer) loads the blocks before its PDL wait, so the launch right before it must not write them
+        (``inkling_triton._attn_res_row_kernel``'s STACK)."""
+        llm, hid = self.model.llm, self.tc.hidden_size
+        pre = sum(layer.block_boundary for layer in llm.layers[: self.loop_start])
+        core = sum(layer.block_boundary for layer in llm.layers[self.loop_start : self.loop_end])
+        return {"pre_h": (hid,), "pre_blocks": (pre, hid), "blocks": (pre + core, hid), "h": (hid,)}
+
+    def stage_blocker(self) -> str | None:
+        looped = self.model.llm.layers[self.loop_start : self.loop_end]
+        missing = self.cache_layout.unstacked(layer.layer_id for layer in looped)
+        if missing:
+            more = " ..." if len(missing) > 4 else ""
+            return (f"KV policy {self.cache_layout.policy!r}: mixed-stage passes need a slot per pass for every looped "
+                    f"layer's KV and conv states (per_loop; not: {', '.join(missing[:4])}{more})")
+        for layer in looped:
+            # (a mixed pass writes the gates' norm and the first-pass rows' weighted norm from one AttnRes launch)
+            c, norm = layer.controllers, layer.attn_norm if layer.sliding else layer.q_input_norm
+            if len({c.attn.eps, c.mlp.eps, norm.eps, layer.mlp_norm.eps}) > 1:
+                return f"layer {layer.layer_id}: the message gates' norm eps differs from the layer norms'"
+        return None
 
     def coda(self, state, fb):
         llm = self.model.llm
@@ -1010,7 +1089,8 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
 
             x = torch.empty(1, *h.shape, dtype=h.dtype, device=h.device)
             fused_attn_res(blocks, h, llm.attn_res.output_query[None], eps=ATTN_RES_EPS,
-                           norm_weight=llm.norm.weight[None], norm_eps=llm.norm.eps, out_weighted=x)
+                           norm_weight=llm.norm.weight[None], norm_eps=llm.norm.eps, out_weighted=x,
+                           active=fb.active_rows)
             return x[0]
         x = attn_res(blocks, h, llm.attn_res.output_query)[:, 0]
         return llm.norm(x).to(h.dtype)
@@ -1128,6 +1208,71 @@ class Inkling2LoopForConditionalGeneration(LoopCausalLM):
                 runs += warm_up_align(ref.device, w13.shape[0], mlp.top_k, max_tokens,
                                       lambda tk, w13=w13, w2=w2: align_block_rows(tk, w13, w2), min_tokens=2)
         return runs
+
+    def prefill_products(self, max_tokens: int) -> list:
+        """The cuBLAS products of an eager prefill visit (``forward_fused``) whose kernel follows the forward's rows, as
+        (run, rows) pairs for ``gemm.warm_up_rows``, which the engine runs at the end of its start-up with the chunk
+        size: the attention inputs' projections (a sliding layer's packed GEMM while it has no messages; q / k / v
+        apart otherwise) and the output projection, past the decode-size kernels' rows; the message gates' down
+        projections (q / k / v batched, the MLP's), and their up projections where they are not split3's, past the
+        GEMV kernels' rows; the bias table of the plain prefill attention ([tokens x heads, rank] x [rank, extent]),
+        below the staggered kernel's tokens where that one runs. Seeded random inputs: a listed cuBLASLt algorithm is
+        taken only after its first product equals cuBLAS's (``gemm._prefill_algo``), which an all-zero one would."""
+        ref = self.model.llm.embed.weight
+        if not ref.is_cuda or ref.dtype != torch.bfloat16 or not fused_kernels_enabled() or max_tokens < 1:
+            return []
+        from simpleloop.kernels import gemm
+        from simpleloop.kernels import inkling_triton as K
+        from simpleloop.kernels import rel_bias_attention_triton as RB
+
+        gens, bufs = {}, {}
+
+        def rand(key, shape, dtype, device):
+            # (one buffer per shape: products of one shape read the first rows of it)
+            if key not in bufs:
+                if device not in gens:
+                    gens[device] = torch.Generator(device=device)
+                    gens[device].manual_seed(0)
+                bufs[key] = torch.randn(shape, generator=gens[device], device=device).to(dtype)
+            return bufs[key]
+
+        out, seen = [], set()
+
+        def add(key, run, rows):
+            if key not in seen:
+                seen.add(key)
+                out.append((run, rows))
+
+        prompt = range(gemm.LT_MAX_M + 1, max_tokens + 1)
+        for layer in self.model.llm.layers:
+            f = getattr(layer, "_fused", None)
+            if f is None:
+                continue
+            a, dev = layer.attn, f.w_all.device
+            weights = (*([f.w_all] if layer.sliding else []), *f.w_all.split(f.sizes), a.wo_ud.weight)
+            for w in weights:
+                x = rand(("x", dev, w.shape[1]), (max_tokens, w.shape[1]), w.dtype, dev)
+                add(("linear", dev, tuple(w.shape), w.stride()), lambda m, x=x, w=w: linear(x[:m], w), prompt)
+            down = getattr(f, "down", None)
+            if down is not None:
+                rank, h2 = down.shape[1], down.shape[2]
+                gates = range(K.MSG_TRITON_MAX_TOKENS + 1 if K._p2(rank) == rank else 1, max_tokens + 1)
+                n = max_tokens * max(3, down.shape[0] - 3)  # (rows of the larger group: q / k / v)
+                for d, u in ((down[:3], f.up[:3]), (down[3:], f.up[3:])):
+                    g = d.shape[0]
+                    gi = rand(("g", dev, h2), (n * h2,), d.dtype, dev)
+                    add(("gate_down", dev, tuple(d.shape)),
+                        lambda m, gi=gi, d=d, g=g: K._bmm(gi[: g * m * h2].view(g, m, h2), d.transpose(1, 2)), gates)
+                    if f.up3 is None:  # (else split3's GEMM: message_gates)
+                        gu = rand(("gu", dev, rank), (n * rank,), torch.float32, dev)
+                        add(("gate_up", dev, tuple(u.shape)),
+                            lambda m, gu=gu, u=u, g=g: K._bmm(gu[: g * m * rank].view(g, m, rank), u.transpose(1, 2)),
+                            gates)
+            proj = a.rel_logits_proj.proj
+            tokens = range(1, (min(max_tokens, RB.STAG_MIN_TOKENS - 1) if f.proj_stag is not None else max_tokens) + 1)
+            rel = rand(("rel", dev, proj.shape[0]), (max_tokens * a.heads, proj.shape[0]), proj.dtype, dev)
+            add(("table", dev, tuple(proj.shape), a.heads), lambda t, r=rel, p=proj, h=a.heads: r[: t * h] @ p, tokens)
+        return out
 
     def _set_experts(self, module: str, which: str, parts: dict, device, dtype) -> None:
         mod = self.get_submodule(module)

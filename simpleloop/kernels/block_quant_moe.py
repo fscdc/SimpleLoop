@@ -34,9 +34,9 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from simpleloop.kernels.inkling_triton import _p2, _tanh_f32, moe_align, router_topk
+from simpleloop.kernels.inkling_triton import _p2, _tanh_f32, active_rows, moe_align, router_topk
 from simpleloop.kernels.triton_ops import _pdl_wait, _round_to, pdl
-from simpleloop.kernels import scratch_dict
+from simpleloop.kernels import lane_scratch
 from simpleloop.kernels import triton_ops as T_OPS
 from simpleloop.layers.block_quant import pack_split4  # noqa: F401 (re-exported: the Hopper kernels' layout)
 
@@ -441,19 +441,24 @@ def _topk_quant_kernel(Logits, Bias, Ids, Wts, E, s_lt, route_scale, X, s_x, Q, 
                        SortedIds, ExpertIds,
                        TOPK: tl.constexpr, TOPKP: tl.constexpr, EP: tl.constexpr, HAS_BIAS: tl.constexpr,
                        FMT: tl.constexpr, VALUES: tl.constexpr, BK: tl.constexpr, BM: tl.constexpr,
-                       ONE_TOKEN: tl.constexpr, HW: tl.constexpr, USE_PDL: tl.constexpr):
-    """Programs [0, T): ``inkling_triton.router_topk``; [T, 2T): quantize the token rows.
+                       ONE_TOKEN: tl.constexpr, HW: tl.constexpr, USE_PDL: tl.constexpr, Active=None):
+    """Programs [0, T): ``inkling_triton.router_topk`` (``Active`` too); [T, 2T): quantize the token rows.
     ONE_TOKEN: the top-k experts are distinct, so ``moe_align`` is block k = expert ids[k]
     holding row k, written here directly."""
-    _pdl_wait(USE_PDL)
     pid = tl.program_id(0)
+    if Active is not None:  # (written before the forward: read before the wait, ``inkling_triton.active_rows``)
+        live = tl.load(Active + pid, mask=pid < T, other=0) != 0
+    _pdl_wait(USE_PDL)
     if pid >= T:
         _quant_row(X, s_x, Q, S, A, (pid - T).to(tl.int64), K, FMT, VALUES, BK, HW)
         return
     t = pid.to(tl.int64)
     oe = tl.arange(0, EP)
     em = oe < E
-    sg = tl.sigmoid(tl.load(Logits + t * s_lt + oe, mask=em, other=0.0))
+    lm = em  # (the logits read)
+    if Active is not None:
+        lm = em & live
+    sg = tl.sigmoid(tl.load(Logits + t * s_lt + oe, mask=lm, other=0.0))
     ch = sg
     if HAS_BIAS:
         ch = sg + tl.load(Bias + oe, mask=em, other=0.0)
@@ -482,9 +487,9 @@ ROUTER_GEMV_MAX_TOKENS = 8
 
 
 def route_quantize_align(x, router_w, router_b, top_k: int, route_scale: float, block_m: int, num_experts: int,
-                         fmt: str, values: bool, router_w3=None):
+                         fmt: str, values: bool, router_w3=None, active=None):
     """Decode routing: (ids, weights, sorted_ids, expert_ids, quantized x) with the
-    contracts of ``router_topk``, ``moe_align`` and ``quantize_rows``; the top-k and the
+    contracts of ``router_topk`` (``active`` too), ``moe_align`` and ``quantize_rows``; the top-k and the
     row quantization share a launch, small batches skip the fp32 copy of x."""
     t, k = x.shape
     dev = x.device
@@ -518,8 +523,8 @@ def route_quantize_align(x, router_w, router_b, top_k: int, route_scale: float, 
         logits, router_b if router_b is not None else logits, ids, w, e, logits.stride(0), float(route_scale),
         x, x.stride(0), q, s if s is not None else q, a, k, t, sorted_ids, expert_ids,
         TOPK=top_k, TOPKP=_p2(top_k), EP=_p2(e), HAS_BIAS=router_b is not None, FMT=FMT[fmt], VALUES=values,
-        BK=bk, BM=block_m, ONE_TOKEN=one, HW=hw_e2m1(x.device), num_warps=8 if bk >= 2048 else 4,
-        enable_fp_fusion=False, **pdl(logits))
+        BK=bk, BM=block_m, ONE_TOKEN=one, HW=hw_e2m1(x.device), Active=active_rows(active),
+        num_warps=8 if bk >= 2048 else 4, enable_fp_fusion=False, **pdl(logits))
     if not one:
         sorted_ids, expert_ids = moe_align(ids, block_m, e)
     return ids, w, sorted_ids, expert_ids, (q, s, a if nv else None)
@@ -1090,23 +1095,18 @@ def qmoe_tiles(native: bool, swap: bool, fmt: int, gated: bool, k: int) -> tuple
 
 
 _DESC: dict = {}
-_COUNTERS: dict = scratch_dict()
 # split K while a GEMM has this few routed rows: one token (B200, NVFP4: a whole MoE call
 # 27.3 -> 24.8 us at 2 splits; no gain from two tokens on); the split sums run in a fixed
 # order, so results stay deterministic
 SPLITK_MAX_TOKENS_X_K = 8
 SPLITK = 2
+SPLITK_COUNTERS = 65536  # split-K tile counters (``_split_counters``), for this module's and ``split3``'s GEMMs
 
 
 def _split_counters(device) -> torch.Tensor | None:
-    """Zeroed tile counters for split-K, allocated once (outside graph capture); each
-    split-K GEMM's last programs reset what they used."""
-    c = _COUNTERS.get(device)
-    if c is None:
-        if torch.cuda.is_current_stream_capturing():
-            return None
-        c = _COUNTERS[device] = torch.zeros(65536, dtype=torch.int32, device=device)
-    return c
+    """Zeroed tile counters for split-K (``lane_scratch``; None: capturing before their first eager use, so no
+    split); each split-K GEMM's last programs reset what they used."""
+    return lane_scratch("split_k", device, (SPLITK_COUNTERS,), torch.int32)
 
 
 def _weight_desc(w, bn: int, bk: int):
@@ -1246,7 +1246,8 @@ def use_swap(tokens_times_k: int, num_experts: int, hopper: bool = False) -> boo
     return tokens_times_k <= (32 if hopper else 8) * num_experts
 
 
-def _nib4_moe(x, router_w, router_b, top_k, route_scale, w13, w2, gate_cap, up_cap, router_w3, approx=False):
+def _nib4_moe(x, router_w, router_b, top_k, route_scale, w13, w2, gate_cap, up_cap, router_w3, approx=False,
+              active=None):
     """MoE on Hopper's 4-bit GEMMs (``kernels/hopper_moe.py``): the routing, quantization and
     epilogue arithmetic of the byte-code path, weights read at 4 bits per code, both GEMMs'
     activations as rows in ``moe_align``'s sorted order. The gate / up GEMM writes h in that order
@@ -1262,14 +1263,14 @@ def _nib4_moe(x, router_w, router_b, top_k, route_scale, w13, w2, gate_cap, up_c
     if t <= FUSED_ROUTE_MAX_TOKENS or not HM.rows_ok(x) or top_k > 8:
         if t <= FUSED_ROUTE_MAX_TOKENS:  # few kernels: routing and quantization in one, then the rows placed
             ids, gam, sorted_ids, expert_ids, (aq, _, aa) = route_quantize_align(
-                x, router_w, router_b, top_k, route_scale, bm, num_e, "nvfp4", True, router_w3)
+                x, router_w, router_b, top_k, route_scale, bm, num_e, "nvfp4", True, router_w3, active)
         else:
-            ids, gam = router_topk(router_logits(x, router_w, router_w3), router_b, top_k, route_scale)
+            ids, gam = router_topk(router_logits(x, router_w, router_w3), router_b, top_k, route_scale, active)
             sorted_ids, expert_ids = moe_align(ids, bm, num_e)
             aq, _, aa = quantize_rows(x, "nvfp4", True)
         act = gather_rows(aq, sorted_ids, expert_ids, tk, top_k, bm, num_e)
     else:  # each token row quantized once, written at its top_k positions
-        ids, gam = router_topk(router_logits(x, router_w, router_w3), router_b, top_k, route_scale)
+        ids, gam = router_topk(router_logits(x, router_w, router_w3), router_b, top_k, route_scale, active)
         sorted_ids, expert_ids = moe_align(ids, bm, num_e)
         act, aa = HM.quantize_sorted(x, sorted_ids, expert_ids, tk, bm, num_e, copies=top_k)
     gamf = gam.reshape(-1)
@@ -1300,7 +1301,8 @@ def _codes8_split(tk: int, num_e: int, w, gated: bool, device) -> int:
     return ks // 64
 
 
-def _c8_moe(x, router_w, router_b, top_k, route_scale, w13, w2, gate_cap, up_cap, router_w3, approx=False):
+def _c8_moe(x, router_w, router_b, top_k, route_scale, w13, w2, gate_cap, up_cap, router_w3, approx=False,
+            active=None):
     """MXFP8 MoE on Hopper's CUDA byte-code GEMMs (``hopper_moe.gemm8``): the routing, quantization and
     activation values of the Triton byte-code path, both GEMMs' activations as rows in ``moe_align``'s
     sorted order, outputs by id; the GEMMs' accumulators are the Triton GEMM's, so the outputs are too
@@ -1315,9 +1317,9 @@ def _c8_moe(x, router_w, router_b, top_k, route_scale, w13, w2, gate_cap, up_cap
     bm = HM.block_rows(tk, num_e)
     if t <= FUSED_ROUTE_MAX_TOKENS and x.is_contiguous():
         ids, gam, sorted_ids, expert_ids, (xq, _, _) = route_quantize_align(
-            x, router_w, router_b, top_k, route_scale, bm, num_e, "mxfp8", True, router_w3)
+            x, router_w, router_b, top_k, route_scale, bm, num_e, "mxfp8", True, router_w3, active)
     else:
-        ids, gam = router_topk(router_logits(x, router_w, router_w3), router_b, top_k, route_scale)
+        ids, gam = router_topk(router_logits(x, router_w, router_w3), router_b, top_k, route_scale, active)
         sorted_ids, expert_ids = moe_align(ids, bm, num_e)
         xq = quantize_rows(x, "mxfp8", True)[0]
     one = t == 1  # every block's routed row is the token's, at slot 0: the kernel reads x's one row (no gather)
@@ -1351,6 +1353,7 @@ C8_SORTED_H_MAX_TOKENS = 8
 def quantized_moe(
     x: torch.Tensor, router_w: torch.Tensor, router_b: torch.Tensor | None, top_k: int, route_scale: float,
     w13, w2, gate_cap: float, up_cap: float, router_w3: torch.Tensor | None = None, approx: bool = False,
+    active: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Checkpoint-precision MoE without the top-k sum: [T, top_k, H] in x.dtype (each
     expert's output, routing weight applied before the down GEMM). approx: the SwiGLU on the
@@ -1358,7 +1361,11 @@ def quantized_moe(
     w13 [E, 2I, H] (gate and up rows interleaved), w2 [E, H, I]: ``ExpertWeights`` of one
     format, packed (Blackwell) or expanded (``expand_experts``; Hopper), on Hopper with NVFP4 also
     or only as ``hopper_moe.pack_nib4``'s 4-bit stream (``.nib4``). router_w3: optional
-    ``split3(router_w)`` (fp32 router logits on bf16 tensor cores, ``kernels/split3.py``)."""
+    ``split3(router_w)`` (fp32 router logits on bf16 tensor cores, ``kernels/split3.py``).
+    ``active`` (``ForwardBatch.active_rows``, or None: every row): the rows whose output is used. The others are
+    routed from zero logits (``inkling_triton.router_topk``), so they take valid experts whatever x holds there (a
+    masked forward may leave it unwritten); their outputs are computed, and not used. A used row's output is the one
+    without the mask, bit for bit (its expert GEMM rows do not depend on the other rows)."""
     from simpleloop.kernels.split3 import router_logits
 
     assert w13.kind == w2.kind and w13.kind in FMT and gate_cap > 0 and up_cap > 0
@@ -1377,25 +1384,26 @@ def quantized_moe(
                              f"{knob}=0 keeps the Triton byte-code GEMMs")
     if (hopper and getattr(w13, "c8", None) is not None and getattr(w2, "c8", None) is not None
             and x.dtype in (torch.bfloat16, torch.float32) and (C8_GEMM or w13.data is None or w2.data is None)):
-        return _c8_moe(x, router_w, router_b, top_k, route_scale, w13, w2, gate_cap, up_cap, router_w3, approx)
+        return _c8_moe(x, router_w, router_b, top_k, route_scale, w13, w2, gate_cap, up_cap, router_w3, approx,
+                       active)
     if (hopper and getattr(w13, "nib4", None) is not None and getattr(w2, "nib4", None) is not None
             and x.dtype in (torch.bfloat16, torch.float32)):
         from simpleloop.kernels import hopper_moe
 
         if w13.data is None or w2.data is None or (hopper_moe.takes(tk, num_e) and x.is_contiguous()):
             return _nib4_moe(x.contiguous(), router_w, router_b, top_k, route_scale, w13, w2, gate_cap, up_cap,
-                             router_w3, approx)
+                             router_w3, approx, active)
     swap = use_swap(tk, num_e, hopper)
     bm = qmoe_block_m(swap, tk, num_e, hopper)
     values = w13.expanded
     if not swap and sorted_prefill_ok(w13, w2) and x.is_contiguous():
-        ids, gam = router_topk(router_logits(x, router_w, router_w3), router_b, top_k, route_scale)
+        ids, gam = router_topk(router_logits(x, router_w, router_w3), router_b, top_k, route_scale, active)
         return _sorted_moe(x, ids, gam, top_k, w13, w2, gate_cap, up_cap, approx)
     if t <= FUSED_ROUTE_MAX_TOKENS and x.is_contiguous():
         ids, gam, sorted_ids, expert_ids, xq = route_quantize_align(
-            x, router_w, router_b, top_k, route_scale, bm, num_e, w13.kind, values, router_w3)
+            x, router_w, router_b, top_k, route_scale, bm, num_e, w13.kind, values, router_w3, active)
     else:
-        ids, gam = router_topk(router_logits(x, router_w, router_w3), router_b, top_k, route_scale)
+        ids, gam = router_topk(router_logits(x, router_w, router_w3), router_b, top_k, route_scale, active)
         sorted_ids, expert_ids = moe_align(ids, bm, num_e)
         xq = quantize_rows(x, w13.kind, values)
     h = torch.empty(tk, inter, dtype=x.dtype, device=x.device)

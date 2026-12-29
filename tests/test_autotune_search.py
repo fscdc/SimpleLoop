@@ -126,6 +126,15 @@ def test_a_malformed_record_is_ignored(cache_dir, bad, caplog):
     assert "malformed" in caplog.text
 
 
+def test_a_record_is_for_engines_of_the_same_schedule():
+    """A search under ``depth_schedule="carry"`` says nothing about sync engines, and the other way round; the key of a
+    sync engine is the one of the records made before the schedule existed."""
+    hf = HFConfig(CONFIGS["ouro"]())
+    key = lambda **kw: tuned.key_of(ServerArgs(model_path="dummy", **kw), hf)  # noqa: E731
+    assert key() != key(depth_schedule="carry") != key(depth_schedule="carry", stage_boundaries=None)
+    assert "depth_schedule" not in key()
+
+
 def test_a_corrupt_cache_file_means_no_record(cache_dir):
     hf = HFConfig(CONFIGS["ouro"]())
     _store({}, hf=hf)
@@ -199,14 +208,15 @@ class FakeTrials:
         facts = {"settings": {"prefill_side_stream": {"value": "mixed" not in name}, "prefill_mixed_step": {"value": False},
                               "prefill_refill_min": {"value": bound // 8}},
                  "kv_tokens": 800_000, "families": 1, "state_slots": False, "backend": "trtllm", "page_size": 64,
-                 "graph_max_bs": min(bound, 256) if "cuda_graph_max_bs" not in eng else eng["cuda_graph_max_bs"],
+                 "graph_max_bs": min(eng.get("cuda_graph_max_bs") or bound, bound),
                  "side_stream": eng.get("prefill_side_stream", True), "mixed_steps": eng.get("prefill_mixed_step", False),
                  "startup_s": 10.0, "total_gib": 178.0,
                  "args": {"max_running_requests": bound, "chunked_prefill_size": 16384, "prefill_refill_min": None,
                           "prefill_interleave_waiting": 4, "prefill_drain_tokens": 4096, "prefill_mixed_burst": 0,
                           "prefill_mixed_tokens": 0, "prefill_mixed_max_running": 32, "prefill_side_max_running": 32,
                           "prefill_side_gate": 1.5, "mem_fraction_static": eng.get("mem_fraction_static", 0.85),
-                          "cuda_graph_max_bs": None}, **self.facts}
+                          "cuda_graph_max_bs": None, "stage_boundaries": eng.get("stage_boundaries", 2),
+                          "batch_order": eng.get("batch_order", "given")}, **self.facts}
         lines = [{"type": "engine", **facts}]
         wls = {k: dict(v) for k, v in spec["workloads"].items()}
         if "online" in wls and isinstance(wls["online"].get("rate"), str):
@@ -267,6 +277,164 @@ def test_the_search_takes_a_confirmed_gain(tmp_path, monkeypatch):
     assert r["changed"] == ["prefill_side_max_running"] and r["settings"]["prefill_side_max_running"] == 64
     assert r["confirmation"]["accepted"] and fake.calls == ["default", "confirm-default-0", "confirm-chosen-0"]
     assert "confirmed" in r["evidence"]["prefill_side_max_running"]
+    assert (r["engines"], r["startup_seconds"]) == (3, 30.0)  # (each fake engine started in 10 s)
+
+
+def _narrow_side64(screen, fresh):
+    """Latency metrics where prefill_side_max_running=64 is ``screen`` better inside the default engine and ``fresh``
+    better in the confirmation's fresh engines."""
+    def m(stage, eng, wl):
+        g = screen if stage == "default" else fresh
+        f = 1 - g * (eng.get("prefill_side_max_running") == 64)
+        return _off(1000.0) if wl == "offline" else _on(20 * f, 5 * f, 1000 * f)
+    return m
+
+
+def test_a_narrow_choice_that_adds_nothing_on_its_own_gives_way(tmp_path, monkeypatch):
+    """Round 24 (TML, B200, latency at one depth): a queue knob that passed its stage by 0.4 points (+3.0% against +2.6%)
+    and the confirmation by its half margin (+1.5%) was kept, held-out -0.2..+0.6%. A choice that narrow must add the
+    whole margin on its own; the only change of the set, its confirmation is that test (no engine more)."""
+    fake = FakeTrials(_narrow_side64(screen=0.025, fresh=0.015))
+    r = _search(tmp_path, monkeypatch, fake, goal="latency", validated="B200").run()
+    assert fake.calls == ["default", "confirm-default-0", "confirm-chosen-0"]
+    assert r["changed"] == [] and r["settings"]["prefill_side_max_running"] == 32
+    assert not r["confirmation"]["accepted"] and "not on their own" in r["summary"]
+    (f,) = r["confirmation"]["on_their_own"]
+    assert f["settings"] == ["prefill_side_max_running"] and not f["kept"] and f["gain"] == pytest.approx(-math.log(0.985))
+    assert "passed its stage narrowly" in r["evidence"]["prefill_side_max_running"]
+
+
+def test_a_narrow_choice_that_holds_on_its_own_stays(tmp_path, monkeypatch):
+    fake = FakeTrials(_narrow_side64(screen=0.025, fresh=0.03))
+    r = _search(tmp_path, monkeypatch, fake, goal="latency", validated="B200").run()
+    assert r["changed"] == ["prefill_side_max_running"] and r["confirmation"]["accepted"]
+    assert r["confirmation"]["on_their_own"][0]["kept"] and "on its own +3.0%" in r["evidence"]["prefill_side_max_running"]
+
+
+def test_a_clear_choice_is_not_tested_on_its_own(tmp_path, monkeypatch):
+    fake = FakeTrials(_narrow_side64(screen=0.10, fresh=0.015))
+    r = _search(tmp_path, monkeypatch, fake, goal="latency", validated="B200").run()
+    assert r["changed"] == ["prefill_side_max_running"] and r["confirmation"]["accepted"]
+    assert "on_their_own" not in r["confirmation"]
+
+
+def test_the_set_a_narrow_choice_leaves_must_hold_on_its_own(tmp_path, monkeypatch):
+    """Throughput, a machine not counted as a reference one: 8192-token chunks are a clear gain inside the default engine
+    and none in fresh engines; batch_order=longest passes its stage narrowly and adds 0.8% in fresh engines. Together they
+    pass the confirmation's half margin (+0.8%); batch_order does not add the margin on its own and is dropped, and the set
+    left (the chunk) is then +0.0% against the defaults by its own engine: nothing is kept."""
+    def m(stage, eng, wl):
+        if wl != "offline":
+            return _on(20, 5)
+        fresh = stage.startswith("confirm")
+        tok = 1000.0 * (1.008 if fresh else 1.012) ** (eng.get("batch_order") == "longest")
+        tok *= (1.0 if fresh else 1.05) ** (eng.get("chunked_prefill_size") == 8192)
+        return _off(tok, peak=eng.get("max_running_requests", 256))
+
+    fake = FakeTrials(m)
+    r = _search(tmp_path, monkeypatch, fake, goal="throughput", range_ratio=0.5).run()
+    assert "confirm-without-batch_order-0" in fake.calls
+    assert r["confirmation"]["gain_together"] == pytest.approx(math.log(1.008), abs=1e-4)
+    assert r["changed"] == [] and not r["confirmation"]["accepted"] and r["settings"]["chunked_prefill_size"] == 16384
+    assert "batch_order=longest: not confirmed on its own" in r["summary"]
+
+
+def _two_knobs_two_rounds(chosen, without):
+    """Latency, thorough: prefill_side_gate=3.0 narrow inside the default engine (+2.5% against +2.0% needed),
+    prefill_side_max_running=64 a clear +10.5% there; in the confirmation's fresh engines, round by round, the set of both
+    takes ``chosen[r]`` of the defaults' time and the set without the gate ``without[r]``."""
+    def m(stage, eng, wl):
+        if stage == "default":
+            f = (0.975 if eng.get("prefill_side_gate") == 3.0 else 1.0) * (0.9 if eng.get("prefill_side_max_running") == 64 else 1.0)
+        elif stage.startswith("confirm-chosen"):
+            f = chosen[int(stage.rsplit("-", 1)[1])]
+        elif stage.startswith("confirm-without"):
+            f = without[int(stage.rsplit("-", 1)[1])]
+        else:
+            f = 1.0
+        return _off(1000.0) if wl == "offline" else _on(20 * f, 5 * f, 1000 * f)
+    return m
+
+
+def test_a_round_below_half_the_margin_drops_a_narrow_choice_even_where_the_mean_is_enough(tmp_path, monkeypatch):
+    """Thorough (two rounds): the gate adds +6.0% and -1.5% on its own (mean +2.25%, above latency's 2%), a round below
+    half the margin against it: dropped; the set left (+6.6% and -0.9% against the defaults) holds."""
+    fake = FakeTrials(_two_knobs_two_rounds(chosen=(0.95, 0.95), without=(0.95 * 1.0618, 0.95 / 1.015)))
+    r = _search(tmp_path, monkeypatch, fake, goal="latency", validated="B200", mode="thorough").run()
+    (f,) = r["confirmation"]["on_their_own"]
+    assert f["settings"] == ["prefill_side_gate"] and not f["kept"] and f["gain"] > search.MARGIN["latency"]
+    assert r["changed"] == ["prefill_side_max_running"] and r["confirmation"]["accepted"]
+    assert [x["score"] for x in r["confirmation"]["rounds"]] == pytest.approx([-math.log(0.95 * 1.0618), math.log(1.015 / 0.95)], abs=1e-4)
+
+
+def test_the_set_left_needs_every_round_above_half_the_margin_against_the_defaults(tmp_path, monkeypatch):
+    """Thorough: the gate adds 0 and +2.5% on its own: dropped; the set left is +5.1% and -1.5% against the defaults (mean
+    +1.8%, above the confirmation's half margin of 1%, a round below -1%): not confirmed, the defaults stay."""
+    fake = FakeTrials(_two_knobs_two_rounds(chosen=(0.95, 0.99), without=(0.95, 1.015)))
+    r = _search(tmp_path, monkeypatch, fake, goal="latency", validated="B200", mode="thorough").run()
+    assert not r["confirmation"]["on_their_own"][0]["kept"]
+    assert r["changed"] == [] and not r["confirmation"]["accepted"] and r["settings"]["prefill_side_max_running"] == 32
+    assert r["confirmation"]["gain"] == pytest.approx((math.log(1 / 0.95) + math.log(1 / 1.015)) / 2)
+
+
+KVB = 85 * 2**30 // 800_000 + 1  # (85 GiB of KV at the fake's 800,000 tokens: a pool of 100 GiB at a fraction of 0.85)
+
+
+def test_a_narrow_memory_fraction_is_tested_on_its_own(tmp_path, monkeypatch):
+    """The KV pool limits the default bound (retractions): the memory stage takes 0.91 narrowly (+1.6% against +1.5%
+    across engines), which adds nothing in fresh engines; batch_order=longest is clear. The memory fraction is tested
+    against the set without it and dropped."""
+    def m(stage, eng, wl):
+        if wl != "offline":
+            return _on(20, 5)
+        mem = eng.get("mem_fraction_static", 0.85) > 0.85
+        tok = 1000.0 * (1.05 if eng.get("batch_order") == "longest" else 1.0) * (1.016 if stage == "memory" else 1.0)
+        return {"output_tok_s": tok, "peak_running": 256, "retractions": 0 if mem else 3, "free_gib_after": 10.0}
+
+    fake = FakeTrials(m, facts={"kv_bytes_per_token": KVB})
+    r = _search(tmp_path, monkeypatch, fake, goal="throughput", validated="B200", range_ratio=0.5).run()
+    assert fake.calls == ["default", "memory", "confirm-default-0", "confirm-chosen-0",
+                          "confirm-without-mem_fraction_static-0"]
+    assert r["changed"] == ["batch_order"] and r["settings"]["mem_fraction_static"] == 0.85
+    (f,) = r["confirmation"]["on_their_own"]
+    assert f["group"] == "mem_fraction_static" and f["narrow"] and not f["kept"]
+
+
+class _Pages(FakeTrials):
+    """``FakeTrials`` whose FlashInfer engines report its pages of one token, and whose engines asked for chunk graphs
+    have them."""
+
+    def __call__(self, s, spec_path, out, name, env):
+        with open(spec_path) as f:
+            eng = json.load(f)["engine"]
+        lines = super().__call__(s, spec_path, out, name, env)
+        if lines and lines[0]["type"] == "engine":
+            if eng.get("attention_backend") == "flashinfer":
+                lines[0].update(backend="flashinfer", page_size=1)
+            lines[0]["chunk_graphs"] = bool(eng.get("prefill_chunk_graph"))
+        return lines
+
+
+def test_a_narrow_backend_and_narrow_chunk_graphs_are_tested_on_their_own(tmp_path, monkeypatch):
+    """Thorough, throughput, a machine not counted as a reference one, short prompts: FlashInfer and chunk graphs each
+    pass their stage narrowly (+1.6% against +1.5% across engines) and add nothing in fresh engines; batch_order=longest
+    is clear. Each is tested on its own and dropped, the backend with its pages (no FlashInfer pages beside TRT-LLM)."""
+    def m(stage, eng, wl):
+        if wl != "offline":
+            return _on(20, 5)
+        tok = 1000.0 * (1.05 if eng.get("batch_order") == "longest" else 1.0)
+        if not stage.startswith("confirm"):
+            tok *= (1.016 if eng.get("attention_backend") == "flashinfer" else 1.0)
+            tok *= (1.016 if eng.get("prefill_chunk_graph") else 1.0)
+        return _off(tok, peak=eng.get("max_running_requests", 256))
+
+    fake = _Pages(m)
+    r = _search(tmp_path, monkeypatch, fake, goal="throughput", range_ratio=0.5, mode="thorough").run()
+    assert {"backend", "chunk-graphs"} <= set(fake.calls)
+    assert [(f["group"], f["settings"], f["kept"]) for f in r["confirmation"]["on_their_own"]] == [
+        ("backend", ["attention_backend", "page_size"], False), ("prefill_chunk_graph", ["prefill_chunk_graph"], False)]
+    assert r["changed"] == ["batch_order"] and r["settings"]["attention_backend"] == "trtllm"
+    assert r["settings"]["page_size"] == 64 and r["settings"]["prefill_chunk_graph"] is False
 
 
 def test_an_unconfirmed_gain_keeps_the_defaults(tmp_path, monkeypatch):
@@ -282,6 +450,10 @@ def test_a_larger_bound_is_tried_where_the_kv_pool_holds_it(tmp_path, monkeypatc
     assert "bound" in fake.calls
     assert r["settings"]["max_running_requests"] == 512 and r["settings"]["cuda_graph_max_bs"] == 512
     assert r["confirmation"]["accepted"]
+    # (measured in an engine built for the largest bound, a bound is always tested on its own; the only change, its
+    # confirmation is that test)
+    (f,) = r["confirmation"]["on_their_own"]
+    assert f["kept"] and f["settings"] == ["cuda_graph_max_bs", "max_running_requests"] and "confirm-without-bound-0" not in fake.calls
     # not where it does not fit
     fake = FakeTrials(_metrics(gain_bound=0.08), facts={"kv_tokens": 300_000})
     r = _search(tmp_path / "b", monkeypatch, fake, goal="throughput", validated="B200").run()
@@ -305,6 +477,32 @@ def test_an_unvalidated_machine_measures_the_other_layout(tmp_path, monkeypatch)
     fake = FakeTrials(_metrics())
     _search(tmp_path, monkeypatch, fake, goal="latency").run()
     assert "layout-mixed" in fake.calls
+
+
+def test_a_model_with_state_slots_measures_the_side_stream_too(tmp_path, monkeypatch):
+    """Its default layout is mixed steps (the side stream only when asked for); the search measures the side stream
+    (only that, in quick mode), and its record asks for it where it wins."""
+    def m(stage, eng, wl):
+        out = _metrics()(stage, eng, wl)
+        if eng.get("prefill_side_stream") is True and wl != "offline":
+            out = _on(18, 4.5, 900)
+        return out
+
+    fake = FakeTrials(m, facts={"state_slots": True, "side_stream": False, "mixed_steps": True})
+    r = _search(tmp_path, monkeypatch, fake, goal="latency").run()
+    assert "layout-side" in fake.calls and "layout-slots" not in fake.calls and "layout-mixed" not in fake.calls
+    assert r["settings"]["prefill_side_stream"] is True and r["settings"]["prefill_mixed_step"] is False
+
+
+def test_quick_mode_on_a_reference_machine_measures_the_side_stream_of_a_model_with_state_slots(tmp_path, monkeypatch):
+    """Quick mode leaves the prefill layout to the rules' A/Bs on a reference machine; those never measured the side
+    stream of a model with state slots (its rule keeps it off), so the search measures it there, and only that."""
+    fake = FakeTrials(_metrics(), facts={"state_slots": True, "side_stream": False, "mixed_steps": True})
+    _search(tmp_path, monkeypatch, fake, goal="latency", validated="B200").run()
+    assert fake.calls == ["default", "layout-side"]
+    fake = FakeTrials(_metrics())
+    _search(tmp_path / "b", monkeypatch, fake, goal="latency", validated="B200").run()
+    assert fake.calls == ["default"]
 
 
 def test_an_engine_that_does_not_start_drops_its_stage(tmp_path, monkeypatch):
@@ -462,7 +660,7 @@ def test_a_larger_memory_fraction_only_where_kv_limits_the_batch(tmp_path, monke
     fake = FakeTrials(tight, facts={"kv_tokens": 256_000, "kv_bytes_per_token": 2 ** 20 // 2})
     r = _search(tmp_path / "t", monkeypatch, fake, goal="throughput", validated="B200").run()
     assert "memory" not in fake.calls and r["settings"]["mem_fraction_static"] == 0.85
-    assert "free at the default engine's peak" in r["evidence"]["mem_fraction_static"]
+    assert "free at the base engine's peak" in r["evidence"]["mem_fraction_static"]
 
 
 def test_tensor_parallelism_against_the_layer_split(tmp_path, monkeypatch):

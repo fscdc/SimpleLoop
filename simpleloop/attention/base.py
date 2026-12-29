@@ -174,25 +174,39 @@ def resolve_attention_backend(name: str, device: torch.device, dtype: torch.dtyp
     return "torch_native"
 
 
-def create_attention_backend(name: str, runner) -> AttentionBackend:
+def _backend_class(name: str) -> type[AttentionBackend]:
     if name == "torch_native":
         from simpleloop.attention.torch_native import TorchNativeAttnBackend
 
-        return TorchNativeAttnBackend()
+        return TorchNativeAttnBackend
     if name == "flashinfer":
         from simpleloop.attention.flashinfer_backend import FlashInferAttnBackend
 
-        return FlashInferAttnBackend(runner)
+        return FlashInferAttnBackend
     if name in ("fa3", "fa4"):
         from simpleloop.attention.flash_attn_backend import FlashAttnBackend
 
-        return FlashAttnBackend(runner, int(name[-1]))
+        return FlashAttnBackend
     if name == "trtllm":
         from simpleloop.attention.trtllm_backend import TrtllmAttnBackend
 
-        return TrtllmAttnBackend(runner)
+        return TrtllmAttnBackend
     if name == "rel_bias":
         from simpleloop.attention.rel_bias_backend import RelBiasAttnBackend
 
-        return RelBiasAttnBackend(runner)
+        return RelBiasAttnBackend
     raise ValueError(f"unknown attention backend {name!r} (available: auto, {', '.join(BACKENDS)})")
+
+
+def backend_supports_cuda_graph(name: str) -> bool:
+    """Whether backend ``name`` has the CUDA-graph hooks (``supports_cuda_graph``), before one is built."""
+    return _backend_class(name).supports_cuda_graph
+
+
+def create_attention_backend(name: str, runner) -> AttentionBackend:
+    cls = _backend_class(name)
+    if name == "torch_native":
+        return cls()
+    if name in ("fa3", "fa4"):
+        return cls(runner, int(name[-1]))
+    return cls(runner)

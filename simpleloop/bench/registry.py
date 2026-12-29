@@ -20,8 +20,8 @@ class Suite:
     engines: tuple = (OURS, "vllm", "sglang")
     script: str | None = None  # the wrapper under scripts/ with the same arguments
     cells: tuple = ()  # the record fields that identify a cell (with model, engine, GPU) for the report
-    metrics: tuple = ()  # the record fields the report tabulates, in order
-    higher_is_better: tuple = ()  # which of ``metrics`` count up (the others are latencies)
+    tables: tuple = ()  # the report's tables, in order: (record field, title, the field shown in parentheses or None)
+    higher_is_better: tuple = ()  # which of the tables' fields count up (the others are latencies)
     # the conditions two records of a cell must share to be averaged or compared: record fields, else the run's
     # settings of that name (precision, parallelism, depth, and the workload or items beyond the cells)
     conditions: tuple = ()
@@ -47,10 +47,11 @@ class Task:
     extra: dict = field(default_factory=dict)
 
 
-_SERVING_METRICS = ("output_tok_s", "total_tok_s", "req_s", "ttft_p50_ms", "ttft_p99_ms", "itl_p50_ms", "itl_p99_ms",
-                    "e2e_p50_ms")
-_UP = ("output_tok_s", "total_tok_s", "req_s", "prefill_tok_s", "decode_tok_s", "decode_tok_s_best",
-       "prefill_prompts_s", "score", "acc", "acc_norm")
+_HTTP_TABLES = (("output_tok_s", "Output tok/s over HTTP", None),
+                ("ttft_p50_ms", "TTFT p50 ms (p99) over HTTP", "ttft_p99_ms"),
+                ("itl_p50_ms", "ITL p50 ms (p99) over HTTP", "itl_p99_ms"))
+_ACCURACY_TABLES = (("score", "Accuracy, %", None),)
+_UP = ("output_tok_s", "prefill_tok_s", "decode_tok_s", "tok_s", "prefill_prompts_s", "score")
 _ENGINE = ("dtype", "tp_size", "device_map", "num_loops", "kv_policy")
 _WORKLOAD = ("tag", "temperature", "num_prompts", "range_ratio", "prompts_file", "stop_at_eos", "prefix_len",
              "suffix_len", "group_size", "num_groups")
@@ -60,48 +61,64 @@ for _s in (
     Suite("text", "speed", "throughput", "text.throughput",
           "fixed batches of random-token prompts: prefill, decode, output tok/s and ITL per batch size",
           script="bench_throughput.py", cells=("batch", "input_len", "output_len"),
-          metrics=("decode_tok_s", "itl_ms", "prefill_tok_s", "output_tok_s"), higher_is_better=_UP,
-          conditions=_ENGINE),
+          tables=(("decode_tok_s", "Decode tok/s (ITL ms)", "itl_ms"), ("prefill_tok_s", "Prefill tok/s", None),
+                  ("output_tok_s", "Output tok/s", None)),
+          higher_is_better=_UP, conditions=_ENGINE),
     Suite("text", "speed", "serving", "text.serving",
           "many requests through one engine: offline, shared prefixes, Poisson arrivals (fixed / variable / real text)",
           script="bench_serving.py", cells=("mode", "workload", "input_len", "output_len", "request_rate", "max_running"),
-          metrics=_SERVING_METRICS, higher_is_better=_UP, conditions=_ENGINE + ("depth_mix",) + _WORKLOAD),
+          tables=(("output_tok_s", "Output tok/s", None), ("ttft_p50_ms", "TTFT p50 ms (p99)", "ttft_p99_ms"),
+                  ("itl_p50_ms", "ITL p50 ms (p99)", "itl_p99_ms")),
+          higher_is_better=_UP, conditions=_ENGINE + ("depth_mix",) + _WORKLOAD),
     Suite("text", "speed", "long-context", "text.long_context",
           "bursts of long prompts: first-token latency and the decode step at long contexts",
           script="bench_long_context.py", cells=("context", "batch", "output_len"),
-          metrics=("ttft_max_ms", "itl_steady_ms", "prefill_tok_s", "decode_tok_s"), higher_is_better=_UP,
-          conditions=_ENGINE + ("tag",)),
+          tables=(("ttft_max_ms", "Time to the last first token, ms", None),
+                  ("itl_steady_ms", "Steady inter-token latency, ms", None)),
+          higher_is_better=_UP, conditions=_ENGINE + ("tag",)),
     Suite("text", "speed", "http", "text.http",
           "the serving workloads against a running OpenAI-compatible server (any engine's)",
           engines=(OURS, "vllm", "sglang"), script="bench_http.py",
           cells=("mode", "workload", "input_len", "output_len", "request_rate", "max_running"),
-          metrics=_SERVING_METRICS, higher_is_better=_UP, conditions=_WORKLOAD),
+          tables=_HTTP_TABLES, higher_is_better=_UP, conditions=_WORKLOAD),
     Suite("text", "speed", "depth-mix", "text.depth_mix",
           "decode steps of batches that mix per-request depths against one depth (loop models; ours only)",
           engines=(OURS,), script="bench_depth_mix.py", cells=("batch", "config", "input_len"),
-          metrics=("wall_ms",), higher_is_better=(), conditions=("dtype", "steps")),
+          tables=(("wall_ms", "Decode step ms", None),), conditions=("dtype", "steps")),
+    Suite("text", "speed", "depth-sched", "text.depth_sched",
+          "what each depth's requests get when a batch mixes depths: fixed batches, offline and online, for any "
+          "depth mix and engine switch (loop models; ours only)",
+          engines=(OURS,), script="bench_depth_sched.py",
+          cells=("mode", "mix", "batch", "num_requests", "request_rate"),
+          tables=(("tok_s", "Decode tok/s (step ms)", "step_ms"), ("output_tok_s", "Output tok/s", None)),
+          higher_is_better=_UP,
+          conditions=("tag", "set", "mix_spec", "dtype", "input_len", "output_len", "range_ratio", "steps", "prompts",
+                      "temperature", "max_running", "logprobs", "attention_backend", "disable_cuda_graph")),
     Suite("text", "speed", "lflash", "text.lflash",
           "LFlash speculative decoding against plain decoding (ours only; LFlash work is paused)",
-          engines=(OURS,), script="bench_lflash.py"),
+          engines=(OURS,), script="bench_lflash.py", cells=("mode", "set", "concurrency", "algo"),
+          tables=(("tok_s", "Output tok/s (tau)", "tau"),), higher_is_better=_UP,
+          conditions=("dtype", "drafter", "items", "max_new_tokens", "concurrency", "no_adaptive", "max_blocks", "min_active",
+                      "disable_cuda_graph")),
     Suite("text", "accuracy", "tasks", "text.accuracy",
           "few-shot tasks through the engine at given depths: gsm8k, mmlu, hellaswag, arc",
-          script="eval_loop_lm.py", cells=("task", "depth"), metrics=("score",), higher_is_better=_UP,
+          script="eval_loop_lm.py", cells=("task", "depth"), tables=_ACCURACY_TABLES, higher_is_better=_UP,
           conditions=("split", "n", "shots", "seed", "items_digest")),
     Suite("multimodal", "speed", "images", "multimodal.images",
           "fixed batches of chat prompts with one image each: prefill prompts/s, decode tok/s",
           engines=(OURS, "vllm"), script="bench_images.py", cells=("batch", "size", "output_len"),
-          metrics=("prefill_prompts_s", "prefill_tok_s", "decode_tok_s", "itl_ms", "output_tok_s"),
-          higher_is_better=_UP,
-          conditions=("images",)),
+          tables=(("prefill_prompts_s", "Prefill prompts/s (tok/s)", "prefill_tok_s"),
+                  ("decode_tok_s", "Decode tok/s (ITL ms)", "itl_ms")),
+          higher_is_better=_UP, conditions=("images",)),
     Suite("multimodal", "speed", "http", "multimodal.http",
           "image chat requests (one image each) against a running server: the http suite with --images",
           engines=(OURS, "vllm"), script="bench_http.py --images DIR",
           cells=("mode", "images", "image_size", "output_len", "request_rate", "max_running"),
-          metrics=_SERVING_METRICS, higher_is_better=_UP, conditions=_WORKLOAD),
+          tables=_HTTP_TABLES, higher_is_better=_UP, conditions=_WORKLOAD),
     Suite("multimodal", "accuracy", "tasks", "multimodal.accuracy",
           "public image benchmarks through the engine (chat prompts with images): mmmu, chartqa",
-          engines=(OURS, "vllm"), cells=("task", "subset", "generation"), metrics=("score",), higher_is_better=_UP,
-          conditions=("temperature",)),
+          engines=(OURS, "vllm"), cells=("task", "subset", "generation"), tables=_ACCURACY_TABLES,
+          higher_is_better=_UP, conditions=("temperature",)),
 ):
     SUITES[(_s.track, _s.kind, _s.name)] = _s
 

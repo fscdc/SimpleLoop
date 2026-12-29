@@ -237,6 +237,74 @@ def test_rel_bias_tables_staged_in_one_block():
     assert torch.equal(b._build(*batches[0])[4]["kv_indices"], want)
 
 
+@pytest.mark.parametrize("passes", [False, True])
+def test_rel_bias_device_tables_match_the_host_build(passes):
+    """``device_decode_tables`` (the stage graphs' tables, built by kernels inside the graph from its static inputs)
+    writes what the host build (``_build`` into the static tables, before each replay) writes for the same one-token
+    rows: every staged entry, the zeros of the padding included, and the KV indices; recorded in a CUDA graph, each
+    replay builds the tables of the inputs it finds, long tables (several programs per request) too."""
+    import types
+
+    from simpleloop.attention.rel_bias_backend import RelBiasAttnBackend
+
+    dev = torch.device("cuda")
+    b = object.__new__(RelBiasAttnBackend)
+    b.device, b.windows = dev, [None, 4]
+    b.tables = {w: torch.randint(0, 1 << 20, (6, 5000), device=dev) for w in b.windows}
+    pool = types.SimpleNamespace(pass_rows=[1001, 77])
+    pool.pass_offset = lambda p, family: p * pool.pass_rows[family]
+    b.runner = types.SimpleNamespace(kv_pool=pool, family_of_window=lambda w: 0 if w is None else 1)
+    b.init_cuda_graph_state(8, 5000)
+    g = torch.Generator().manual_seed(int(passes))
+    inputs = torch.zeros(3, 8, dtype=torch.int64, device=dev)
+
+    def batch(bs):
+        rows = torch.randint(0, 6, (bs,), generator=g).tolist()
+        pos = [int(x) for x in torch.randint(0, 5000, (bs,), generator=g)]
+        pos[0] = 4999 if bs > 2 else pos[0]  # (a long table: several programs)
+        pos[-1] = 0  # (a padding row's)
+        ps = torch.randint(0, 3, (bs,), generator=g).tolist()
+        return rows, pos, ps
+
+    def host(bs, rows, pos, ps):
+        k = b.TABLE_ROWS + passes
+        b._build(rows, [p + 1 for p in pos], [1] * bs, out=b.cg, passes=ps if passes else None)
+        staged = b.cg["staged"][: b._staged(bs, k)].clone()
+        return staged, {w: b.cg["indices"][w].clone() for w in b.windows}
+
+    for bs in (1, 3, 8):
+        rows, pos, ps = batch(bs)
+        want, want_idx = host(bs, rows, pos, ps)
+        b.cg["staged"].fill_(-7)
+        for w in b.windows:
+            b.cg["indices"][w].fill_(-7)
+        inputs[:, :bs] = torch.tensor([rows, pos, ps], device=dev)
+        got = b.device_decode_tables(inputs[0, :bs], inputs[1, :bs], inputs[2, :bs] if passes else None)
+        k = b.TABLE_ROWS + passes
+        assert torch.equal(b.cg["staged"][: b._staged(bs, k)], want), bs
+        for i, w in enumerate(b.windows):
+            n = int(got[w]["kv_indptr"][-1])
+            assert torch.equal(b.cg["indices"][w][:n], want_idx[w][:n]), (bs, w)
+            assert got[w]["max_q_len"] == 1
+    bs = 3
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        b.device_decode_tables(inputs[0, :bs], inputs[1, :bs], inputs[2, :bs] if passes else None)
+    for _ in range(3):
+        rows, pos, ps = batch(bs)
+        want, want_idx = host(bs, rows, pos, ps)
+        inputs[:, :bs] = torch.tensor([rows, pos, ps], device=dev)
+        graph.replay()
+        torch.cuda.synchronize()
+        k = b.TABLE_ROWS + passes
+        staged = b.cg["staged"][: b._staged(bs, k)]
+        assert torch.equal(staged, want)
+        width = -(-(bs + 1) // 4) * 4
+        for i, w in enumerate(b.windows):
+            n = int(staged.view(-1, width)[i * k + 5, bs])
+            assert torch.equal(b.cg["indices"][w][:n], want_idx[w][:n]), w
+
+
 @pytest.mark.parametrize("hkv,d,dv", [(2, 64, 64), (16, 128, 128), (4, 256, 256), (3, 64, 32)])
 def test_fused_kv_store_matches_index_put(hkv, d, dv):
     from simpleloop.kernels.triton_ops import store_kv
@@ -1043,15 +1111,15 @@ def test_a_recovery_leaves_another_engines_device_alone():
         return [(o["output_ids"], o["meta_info"]["output_token_logprobs"]) for o in engine.generate(input_ids=prompts, sampling_params=sp)]
 
     want = outs()
-    counted = {d: torch.full((4,), 3, dtype=torch.int32, device=d) for d in ("cuda:0", "cuda:1")}
-    kernels._SCRATCH.append(counted)
+    counted = {d: kernels.lane_scratch("test_two_gpus", d, (4,), torch.int32).fill_(3) for d in ("cuda:0", "cuda:1")}
     try:
         with interrupts(2000) as hit, pytest.raises(KeyboardInterrupt):
             engine.generate(input_ids=prompts, sampling_params=sp)
         assert hit and counted["cuda:0"].tolist() == [3] * 4 and counted["cuda:1"].tolist() == [0] * 4
         assert [o[0] for o in outs()] == [o[0] for o in want]
     finally:
-        kernels._SCRATCH.remove(counted)
+        for d in counted:
+            kernels._LANE_SCRATCH.pop(kernels.lane_scratch_key("test_two_gpus", d, (4,), torch.int32))
 
 
 def test_prompts_behind_a_cached_prefix_time_no_gemm_while_serving(monkeypatch):
@@ -1407,6 +1475,40 @@ def test_depth_graphs_captured_at_startup_without_warmup_runs(arch, backend, mon
 
 @pytest.mark.parametrize("backend", ["flashinfer", TRTLLM])
 @pytest.mark.parametrize("arch", ["ouro", "dory"])
+def test_graphs_captured_after_one_warm_up_run(arch, backend, monkeypatch):
+    """Each start-up capture whose shapes no earlier graph ran follows one eager run (``CAPTURE_WARMUPS``): every GEMM
+    shape of the decode, prefill and mixed graphs is decided before its capture (none first met inside one), and the
+    outputs are bit for bit those of an engine whose captures each followed two runs."""
+    from simpleloop.kernels import gemm
+    from simpleloop.model_executor import cuda_graph_runner as cgr
+
+    for name in ("_CHOICE", "_DECODE", "_BUCKET", "_PREFILL"):  # (decided anew by this test's first engine)
+        monkeypatch.setattr(gemm, name, {})
+    monkeypatch.setattr(gemm, "UNTIMED_IN_CAPTURE", set())
+    assert cgr.CAPTURE_WARMUPS == 1
+    kw = dict(attention_backend=backend, disable_radix_cache=True, max_running_requests=16, prefill_side_stream=False,
+              prefill_mixed_share=1e9, prefill_mixed_step=True, max_loops=3)
+    sp = {"max_new_tokens": 10, "temperature": 0.0, "return_logprob": True}
+    runs = []
+    for warmups in (1, 2):
+        monkeypatch.setattr(cgr, "CAPTURE_WARMUPS", warmups)
+        eng = strong_engine(arch, _cfg(arch), **BF16, **kw)
+        gr = eng.runner.graph_runner
+        assert gr.mixed_ok and gr.prefill_ok
+        outs = [eng.generate(input_ids=p, sampling_params=sp) for p in random_prompts(3, 5, 150, seed=41)]  # prefill graphs
+        outs += _arrive_while_decoding(eng, random_prompts(5, 5, 150, seed=42), sp)  # mixed graphs
+        outs += eng.generate(input_ids=random_prompts(9, 5, 60, seed=43), sampling_params=sp)  # decode graphs
+        assert gr.prefill_replays >= 3 and gr.mixed_replays >= 3
+        assert not gemm.UNTIMED_IN_CAPTURE, sorted(gemm.UNTIMED_IN_CAPTURE)
+        runs.append(outs)
+        del eng, gr
+    for a, b in zip(*runs):
+        assert a["output_ids"] == b["output_ids"]
+        assert a["meta_info"]["output_token_logprobs"] == b["meta_info"]["output_token_logprobs"]
+
+
+@pytest.mark.parametrize("backend", ["flashinfer", TRTLLM])
+@pytest.mark.parametrize("arch", ["ouro", "dory"])
 def test_depth_graph_keeps_shared_kv_of_stopped_requests(arch, backend):
     """kv_policy="last_loop": the loops of a layer share one KV slot, so a row that runs on in a depth
     graph after its request's depth must write the dummy row, not that slot (its next tokens read it)."""
@@ -1423,9 +1525,12 @@ def test_graphs_of_another_depth_without_warmup_runs(arch, backend, monkeypatch)
     """Decode and prefill graphs of another depth than the server's, captured on first use where a graph of the same size
     exists at the default depth (its kernels and GEMM shapes are those of every loop), take no warm-up runs, and the decode
     graphs write their logits into the default depth's output of their size: the outputs are bit for bit those of graphs
-    captured after two warm-up runs with outputs of their own."""
+    captured after two warm-up runs with outputs of their own. (No stand-ins: a uniform batch of depth 1 would replay a
+    deeper depth graph until its capture pays, ``depth_graph.STAND_IN``; the captures are this test's subject.)"""
+    from simpleloop.model_executor import depth_graph
     from simpleloop.model_executor.cuda_graph_runner import CudaGraphRunner
 
+    monkeypatch.setattr(depth_graph, "STAND_IN", False)
     prompts = random_prompts(5, 6, 20, seed=36)
     eng = strong_engine(arch, _cfg(arch), attention_backend=backend, max_loops=3, disable_radix_cache=True, **BF16)
     gr, depth = eng.runner.graph_runner, 3 if eng.runner.default_loops != 3 else 1
@@ -1480,6 +1585,45 @@ def test_uniform_batch_replays_the_depth_graph_of_its_depth(arch, backend, monke
         assert (gr.depth.replays > before) == reuse and any(k[1] == 3 for k in gr.graphs) != reuse
         del eng
     for a, b in zip(*runs):
+        assert a["output_ids"] == b["output_ids"]
+        assert a["meta_info"]["output_token_logprobs"] == b["meta_info"]["output_token_logprobs"]
+
+
+@pytest.mark.parametrize("backend", ["flashinfer", TRTLLM])
+@pytest.mark.parametrize("arch", ["ouro", "dory"])
+def test_batches_without_their_graph_stand_in_a_deeper_one(arch, backend, monkeypatch):
+    """Start-up of round 8 (``cuda_graph_other_depths=False``, default depth 3: depth graphs of depth 3 only): mixed
+    batches whose deepest request runs 2 loops and uniform ones of depth 2 replay the depth graph of depth 3 of their
+    size, its later loops masked with per-loop attention metadata for every loop of the graph (each row reads one key
+    there), instead of capturing theirs (``depth_graph.STAND_IN``; uniform ones of depth 1 capture theirs at once,
+    ``STAND_IN_MAX_RATIO``): the tokens and log-probabilities of the graphs captured for them on first use, bit for
+    bit."""
+    from simpleloop.model_executor import depth_graph
+
+    prompts = random_prompts(5, 6, 20, seed=39)
+    plans = [(2, 1, 2, 1, 1), (1,) * 5, (2,) * 5, (3, 1, 2, 1, 2)]
+    outs = []
+    for stand_in in (True, False):
+        monkeypatch.setattr(depth_graph, "STAND_IN", stand_in)
+        eng = strong_engine(arch, _cfg(arch), attention_backend=backend, num_loops=3, max_loops=3,
+                            cuda_graph_other_depths=False, disable_radix_cache=True, **BF16)
+        gr = eng.runner.graph_runner
+        assert {d for _, d in gr.depth.graphs} == {3} and {d for _, d, _ in gr.graphs} == {3}
+        # (the captures as start-up timed them, what a stand-in's own capture is priced by: each decode graph's but the
+        # long-context ones, each depth graph's)
+        assert set(gr.capture_times) == {(bs, d) for bs, d, long in gr.graphs if not long}
+        assert set(gr.depth.capture_times) == set(gr.depth.graphs)
+        assert all(t > 0 for t in (*gr.capture_times.values(), *gr.depth.capture_times.values()))
+        res = []
+        for depths in plans:
+            sp = [{"max_new_tokens": 8, "temperature": 0.0, "return_logprob": True, "num_loops": d} for d in depths]
+            res += eng.generate(input_ids=prompts, sampling_params=sp)
+        captured = {d for _, d in gr.depth.graphs} | {d for _, d, _ in gr.graphs}
+        stood = sum(n for (_, d, _), n in gr.depth.stand_ins.items() if d == 2)
+        assert (captured, stood > 0) == (({1, 3}, True) if stand_in else ({1, 2, 3}, False)), (captured, gr.depth.stand_ins)
+        outs.append(res)
+        del eng
+    for a, b in zip(*outs):
         assert a["output_ids"] == b["output_ids"]
         assert a["meta_info"]["output_token_logprobs"] == b["meta_info"]["output_token_logprobs"]
 
@@ -1595,6 +1739,28 @@ def test_cuda_graph_decode_matches_eager(arch):
         diff = max(abs(a - b) for a, b in zip(eager["meta_info"]["output_token_logprobs"],
                                               graph["meta_info"]["output_token_logprobs"]))
         assert diff < 2e-2
+
+
+def test_decode_graphs_sharing_the_largest_logits_give_the_same_bits(monkeypatch):
+    """Decode graphs past ``OWN_LOGITS_MAX_BS`` write their logits into the largest graph's output: the same tokens and
+    log-probabilities, bit for bit, as graphs with outputs of their own, batch sizes stepping down as requests end; sampled
+    requests (temperature 0.8) among greedy ones draw the same tokens (the engines' seed is the same)."""
+    from simpleloop.model_executor import cuda_graph_runner as CG
+
+    arch = ARCHS[0]
+    prompts = random_prompts(20, 6, 16, seed=3)
+    sp = [{"max_new_tokens": 4 + 2 * i, "temperature": 0.8 if i % 2 else 0.0, "return_logprob": True} for i in range(20)]
+    runs = []
+    for own in (10**9, 8):
+        monkeypatch.setattr(CG, "OWN_LOGITS_MAX_BS", own)
+        e = strong_engine(arch, _cfg(arch), max_running_requests=32, cuda_graph_max_bs=32, **BF16)
+        g, d = e.runner.graph_runner, e.runner.default_loops
+        shared = g.graphs[(24, d, False)][1].data_ptr() == g.graphs[(32, d, False)][1].data_ptr()
+        assert shared == (own == 8) and g.graphs[(8, d, False)][1].data_ptr() != g.graphs[(32, d, False)][1].data_ptr()
+        runs.append(e.generate(input_ids=prompts, sampling_params=sp))
+    for a, b in zip(*runs):
+        assert a["output_ids"] == b["output_ids"]
+        assert a["meta_info"]["output_token_logprobs"] == b["meta_info"]["output_token_logprobs"]
 
 
 # ------------------------------------------------------ Inkling Triton kernels
@@ -2421,11 +2587,11 @@ def test_cublaslt_plans_with_a_workspace_are_refused_where_streams_overlap():
 
 @pytest.mark.parametrize("taken", [0, 1], ids=["view", "copy"])
 def test_side_stream_slots_keep_their_storage_until_read(taken):
-    """Slots handed to a side-stream forward are a view of the free list's storage. A release replaces the free list
-    (torch.cat on the main stream); once the view is dropped, the caching allocator must not hand that storage to the
-    main stream while the side stream may still read the slots (``TokenToKVPoolAllocator.alloc``: record_stream). Nor while it
-    may still copy them (at an odd offset into the list the slots are a copy, made on the side stream): the prompt got rows that
-    were still free, or another request's."""
+    """Slots handed to a side-stream forward are a view of the free list's storage. A rebuild replaces the free list
+    (``TokenToKVPoolAllocator._fold``: torch.cat, once a release has passed); once the view is dropped, the caching
+    allocator must not hand that storage to the main stream while the side stream may still read the slots (``alloc``:
+    record_stream). Nor while it may still copy them (at an odd offset into the list the slots are a copy, made on the
+    side stream): the prompt got rows that were still free, or another request's."""
     from simpleloop.mem_cache.memory_pool import TokenToKVPoolAllocator
 
     a = TokenToKVPoolAllocator(4096, torch.device("cuda"))
@@ -2433,7 +2599,8 @@ def test_side_stream_slots_keep_their_storage_until_read(taken):
     side = torch.cuda.Stream()
     a.free(a.alloc(8))  # (the ops below launched once: a first launch loads its kernel, which takes time)
     torch.empty(4096, dtype=torch.int64, device="cuda").sum()
-    a.alloc(taken)
+    torch.cuda.synchronize()
+    a.alloc(taken)  # (the release has passed: the free list is rebuilt here)
     want = a.free_slots[:64].tolist()
     a.free_slots[:64].clone()
     torch.cuda.synchronize()
@@ -2444,7 +2611,9 @@ def test_side_stream_slots_keep_their_storage_until_read(taken):
         assert (loc.data_ptr() == storage) == (taken == 0)  # (a view of the free list, or a copy)
         loc.sum()
         read = loc.clone()
-    a.free(torch.arange(5000, 5010, device="cuda"))  # a release: a new free list
+    a.free(torch.arange(5000, 5010, device="cuda"))  # a release on the main stream, which has nothing queued ...
+    torch.cuda.current_stream().synchronize()
+    a.alloc(0)  # ... so the next allocation rebuilds the free list
     assert a.free_slots.untyped_storage().data_ptr() != storage
     del loc
     fresh = [torch.empty(4096, dtype=torch.int64, device="cuda") for _ in range(4)]  # the old list's size

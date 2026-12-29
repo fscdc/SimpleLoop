@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from enum import IntEnum, auto
 from itertools import accumulate
@@ -9,10 +10,20 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from simpleloop.kernels import use_triton
+
 if TYPE_CHECKING:
     from simpleloop.attention.base import AttentionBackend
     from simpleloop.loop.cache_layout import CacheLayout
     from simpleloop.mem_cache.memory_pool import LoopKVPool, ReqToTokenPool
+
+
+def skip_unused_rows() -> bool:
+    """Whether CUDA graphs whose rows are not all used (a depth graph's stopped and padding rows, a stage graph's
+    padding rows) mark the used ones (``ForwardBatch.active_rows``), so that the model skips work for the others:
+    ``SIMPLELOOP_SKIP_UNUSED_ROWS`` (default on; ``0`` runs every kernel on every row, the used rows' outputs the same
+    bit for bit: an A/B switch). Read when the graphs are built."""
+    return os.environ.get("SIMPLELOOP_SKIP_UNUSED_ROWS", "1") != "0"
 
 
 @dataclass(frozen=True)
@@ -75,6 +86,16 @@ class ForwardBatch:
     # loop pass may run its last layer's o_proj / MLP on them alone (``model_executor/prune.py``; set by
     # ``ModelRunner.forward`` for that forward only). The loop state the last pass returns then has these rows only.
     keep_rows: torch.Tensor | None = None
+    # [T] bool on the device: the rows whose output this forward uses (a depth graph's running requests, a stage
+    # graph's requests; ``skip_unused_rows``); a model may skip work for the others that no used row depends on. None:
+    # every row
+    active_rows: torch.Tensor | None = None
+    # A mixed-stage forward's loop pass (``loop/stage.py``): each request's pass (host), and per KV family [T] int64
+    # row offsets of each token's pass in the stacked slots (``LoopKVPool(stacked=True)``: pass p of a row is
+    # ``LoopKVPool.pass_offset(p, g)`` rows on from the pass-0 slot). ``out_cache_locs`` hold the offsets already, the
+    # attention backend builds its tables from ``passes``, ``token_window`` adds them.
+    passes: list[int] | None = None
+    pass_offsets: list[torch.Tensor] | None = None
 
     # Filled by the attention backend / rotary layers; valid for this batch only.
     attn_metadata: Any = None
@@ -118,12 +139,19 @@ class ForwardBatch:
         current token first: (slots [T, k] int64, valid [T, k] bool; False before
         position 0). Shared by every short-convolution visit of the batch."""
         key = ("token_window", k, family)
+        if key not in self.scratch and use_triton(self.positions):
+            from simpleloop.kernels.triton_ops import row_slots
+
+            self.scratch[key] = row_slots(self.req_to_token_pool.tables[family], self.token_rows, self.positions, k,
+                                          None if self.pass_offsets is None else self.pass_offsets[family])
         if key not in self.scratch:
             lags = torch.arange(k, device=self.positions.device)
             pos = self.positions[:, None] - lags[None, :]
             valid = pos >= 0
             rows = self.req_to_token_pool.tables[family]
             slots = rows[self.token_rows[:, None], pos.clamp(min=0)]
+            if self.pass_offsets is not None:
+                slots = slots + self.pass_offsets[family][:, None]
             self.scratch[key] = (slots, valid)
         return self.scratch[key]
 

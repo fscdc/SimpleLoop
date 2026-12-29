@@ -16,6 +16,8 @@ Subclass `LoopCausalLM` (`models/base.py`) and implement the loop program:
 | `coda(state, fb)` | the layers after the loop and the final norm → hidden states |
 | `compute_logits(hidden)` | the LM head |
 
+Optional: the [mixed-stage steps](../user_guide/loop_depth.md) of `depth_schedule="carry"`, in which each request runs a pass of its own. Such a model returns `None` from `stage_blocker()`, names its loop state in `stage_prelude_keys` and `stage_state_shapes()`, and takes `first` in `loop_step` (the requests in their first pass). `models/base.py` states the contract, `models/inkling2.py` implements it. Other models keep `"sync"`.
+
 Rules:
 
 - **No last-loop logic in `loop_step`.** It must not depend on whether this is the last loop; anything done only after the last loop belongs in `coda`. Every model then supports a different depth per request for free ([The loop program](../design/architecture.md#the-loop-program)).

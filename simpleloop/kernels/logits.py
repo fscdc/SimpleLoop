@@ -138,11 +138,12 @@ def argmax_rows(x: torch.Tensor, block: int = 1024, warps: int = 4, per_sm: int 
 def warm_up_argmax(device: torch.device, v: int, block: int = 1024, warps: int = 4, per_sm: int = 8,
                    dtypes: tuple = (torch.float32, torch.bfloat16)) -> int:
     """Compile the binaries ``argmax_rows`` takes for rows of v columns, for every row count (``JITFunction.warmup``:
-    compiled, not launched). Its split follows the row count: ``parts``, an integer Triton specializes (equal to 1,
-    divisible by 16), and the final launch's PARTS and warps. The sampler runs it eagerly after every forward and no
-    start-up run samples, so on an empty Triton cache the first batch of each size class compiled one while
-    requests waited (Inkling 2 Mini on B200: 7 configurations over 1-256 rows). ``dtypes``: of the logits (float32,
-    and the decode steps' bf16 that greedy batches take as they are, ``Sampler.sample``). Returns the configurations."""
+    compiled, not launched), and load them onto the device (``jit_variants.load_compiled``). Its split follows the row
+    count: ``parts``, an integer Triton specializes (equal to 1, divisible by 16), and the final launch's PARTS and
+    warps. The sampler runs it eagerly after every forward and no start-up run samples, so on an empty Triton cache the
+    first batch of each size class compiled one while requests waited (Inkling 2 Mini on B200: 7 configurations over
+    1-256 rows). ``dtypes``: of the logits (float32, and the decode steps' bf16 that greedy batches take as they are,
+    ``Sampler.sample``). Returns the configurations."""
     dev = device.index if device.index is not None else torch.cuda.current_device()
     sms = _sms(dev)
     xs = [torch.empty(1, v, dtype=dt, device=device) for dt in dtypes]
@@ -162,4 +163,7 @@ def warm_up_argmax(device: torch.device, v: int, block: int = 1024, warps: int =
                 _argmax_part_kernel.warmup(x, pv, pi, v, v, chunk, parts, BLOCK=block, num_warps=warps, grid=(1,))
             _argmax_final_kernel.warmup(pv, pi, out, parts, PARTS=triton.next_power_of_2(parts),
                                         num_warps=1 if parts <= 256 else 4, grid=(1,))
+    from simpleloop.kernels.jit_variants import load_compiled
+
+    load_compiled((_argmax_part_kernel, _argmax_final_kernel), (dev,))  # (loaded now, not at the first batches)
     return len(seen)

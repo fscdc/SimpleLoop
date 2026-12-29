@@ -227,6 +227,49 @@ def test_embed_rows_copies_the_rows_of_f_embedding():
         assert torch.equal(emb(ids).view(torch.int16), F.embedding(ids, emb.weight).view(torch.int16))
 
 
+def test_gather_and_scatter_rows_copy_as_index_select_and_index_copy():
+    """``triton_ops.gather_rows`` / ``scatter_rows`` (the loop state of mixed-stage steps, ``loop/stage.py``): the
+    values of ``index_select`` / ``index_copy_``, for rows of any shape and dtype."""
+    from simpleloop.kernels import triton_ops
+
+    g = torch.Generator(device="cuda").manual_seed(6)
+    for shape, dtype in (((2304,), torch.bfloat16), ((3, 2304), torch.bfloat16), ((), torch.int64),
+                         ((1, 700), torch.float32)):
+        def draw(n):
+            if dtype == torch.int64:
+                return torch.randint(0, 1 << 40, (n, *shape), device="cuda", generator=g)
+            return torch.randn(n, *shape, device="cuda", generator=g).to(dtype)
+
+        src = draw(40)
+        for n in (1, 5, 16):
+            rows = torch.randperm(40, device="cuda", generator=g)[:n]
+            assert torch.equal(triton_ops.gather_rows(src, rows), src.index_select(0, rows))
+            vals, dst, ref = draw(n), src.clone(), src.clone()
+            triton_ops.scatter_rows(dst, rows, vals)
+            assert torch.equal(dst, ref.index_copy_(0, rows, vals))
+
+
+def test_row_slots_give_the_token_windows_of_pytorch_indexing():
+    """``triton_ops.row_slots`` (``ForwardBatch.token_window``, a stage batch's KV rows): the slots and valid flags of
+    PyTorch's indexing, with and without per-token offsets, positions before a window's start included."""
+    from simpleloop.kernels import triton_ops
+
+    g = torch.Generator(device="cuda").manual_seed(7)
+    table = torch.randint(0, 1 << 30, (40, 300), device="cuda", generator=g)
+    for t, k in ((1, 1), (16, 4), (300, 4), (7, 3)):
+        rows = torch.randint(0, 40, (t,), device="cuda", generator=g)
+        pos = torch.randint(0, 300, (t,), device="cuda", generator=g)
+        pos[0] = 1  # (lags before position 0)
+        off = torch.randint(0, 1 << 20, (t,), device="cuda", generator=g)
+        lags = torch.arange(k, device="cuda")
+        p = pos[:, None] - lags[None, :]
+        ref = table[rows[:, None], p.clamp(min=0)]
+        for o in (None, off):
+            slots, valid = triton_ops.row_slots(table, rows, pos, k, o)
+            assert torch.equal(slots, ref if o is None else ref + o[:, None])
+            assert torch.equal(valid, p >= 0)
+
+
 @pytest.mark.parametrize("page", [64, 16, 1, 48])
 def test_decode_tables_kernel_writes_the_pytorch_tables(page):
     """``write_decode_tables`` against the PyTorch ops it replaces (``TRTLLMBackend._block_tables`` and the lengths'

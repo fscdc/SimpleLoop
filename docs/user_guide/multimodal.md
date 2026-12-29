@@ -41,7 +41,7 @@ curl http://127.0.0.1:30000/v1/chat/completions -H 'Content-Type: application/js
 - A part is `{"type": "image_url", "image_url": {"url": ...}}`, or `"image_url": "<url>"`, or `{"type": "input_image", "image_url": "<url>"}`. `detail` may be `"auto"` or `"high"`: images are always used at their full resolution, so `"low"` is refused.
 - The URL is a data URL. A local file (`file:///path`, or a path) is accepted only under the directory the server was started with: `--allowed-local-media-path DIR`. Remote `http(s)` URLs are refused: fetch the image on the client and send its bytes.
 - `/generate` takes SGLang's `image_data`: for one prompt a string or a list of strings (data URLs, base64, or allowed local files), for a list of prompts a list with one entry per prompt (`null` for none). The text holds one `<|unused_200054|>` per image.
-- Images are decoded on the server's front, on threads of their own, before the request reaches the engine; an image that cannot be decoded, or placeholders that do not match the images, are a 400.
+- Images are decoded on the server's front, on threads beside its event loop, before the request reaches the engine; an image that cannot be decoded, or placeholders that do not match the images, are a 400.
 - `usage.prompt_tokens` counts the image tokens.
 
 ## What the engine does with an image

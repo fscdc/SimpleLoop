@@ -83,7 +83,7 @@ def chunk_graph_blocker(runner, backend) -> str | None:
     if not getattr(backend, "supports_chunk_graph", False):
         return f"not with the {runner.attn_backend_name} attention backend"
     if getattr(runner, "split", None) is not None:
-        return "not with a layer split (its outputs are the one-device engine's, bit for bit)"
+        return "not with a layer split (its graphs are chains over the devices)"
     if args.speculative_algorithm:
         return "not with speculative decoding"
     return None

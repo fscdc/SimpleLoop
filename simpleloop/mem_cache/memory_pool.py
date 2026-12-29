@@ -24,25 +24,18 @@ from simpleloop.kernels import use_triton
 from simpleloop.loop.cache_layout import CacheLayout
 
 
-def _mark_release(pool, device: torch.device) -> None:
-    """Remember where the device is with a release (``pool.track_releases``): a CUDA event on
-    the current stream. The device work of a release (copying a request's row of slots,
-    appending them to the free list) is queued on that stream, possibly behind a forward
-    still running there; work that another stream then queues on what was released (the row
-    reused, the slots handed out again) must not overtake it, so that stream waits for the
-    event first (``Scheduler._settle``)."""
-    if pool.track_releases and device.type == "cuda":
-        event = torch.cuda.Event()
-        event.record(torch.cuda.current_stream(device))  # (the pool's device, not the thread's current one)
-        pool.released = event
-
-
 class ReqToTokenPool:
     """``size`` allocatable rows plus one reserved all-zero row (``dummy_row``) that
-    padded batch entries (CUDA graph replay) point at: it maps to dummy token 0."""
+    padded batch entries (CUDA graph replay) point at: it maps to dummy token 0.
+
+    ``track_releases`` (work on two streams: side-stream prefill): a row given back while work queued on the current
+    stream may still read it (the release's own reads of its slots, behind the decode step in flight) waits in
+    ``behind`` until that work has passed; meanwhile rows given back earlier are handed out, and only a row still
+    behind makes another stream wait (``alloc``), as the token allocators do; so does a stream that writes a row it
+    was not taken on (``wait_for``: the scheduler takes a side-stream prompt's row on the main stream). A stream that
+    wrote a row reused at once would write the new request's slots where the old one's are still read."""
 
     track_releases = False
-    released = None  # see _mark_release
 
     def __init__(self, size: int, max_context_len: int, device: torch.device, num_families: int = 1):
         self.size = size
@@ -56,45 +49,140 @@ class ReqToTokenPool:
 
     def clear(self) -> None:
         self.free_slots = list(range(self.size))
+        self.behind: deque = deque()  # (stream, event, row) given back behind work of that stream, oldest first
+        self.pending: dict = {}  # row -> (stream, event): handed out from ``behind`` before that work had passed
 
     def available_size(self) -> int:
-        return len(self.free_slots)
+        return len(self.free_slots) + len(self.behind)
+
+    def all_free(self) -> list[int]:
+        """Every free row, those still behind queued work included (for checks; ``alloc`` hands rows out)."""
+        return self.free_slots + [b[2] for b in self.behind]
 
     def alloc(self) -> int | None:
-        return self.free_slots.pop() if self.free_slots else None
+        while self.behind and self.behind[0][1].query():
+            self.free_slots.append(self.behind.popleft()[2])
+        if self.free_slots:
+            return self.free_slots.pop()
+        if not self.behind:
+            return None
+        stream, event, row = self.behind.popleft()
+        current = torch.cuda.current_stream(self.req_to_token.device)
+        if current != stream:
+            current.wait_event(event)
+        self.pending[row] = (stream, event)
+        return row
+
+    def wait_for(self, row: int, stream) -> None:
+        """``stream`` is about to write ``row``: let it wait for the work ahead of the row's release if the row was
+        handed out before that work had passed and the release was another stream's."""
+        got = self.pending.pop(row, None)
+        if got is not None and got[0] != stream and not got[1].query():
+            stream.wait_event(got[1])
 
     def free(self, idx: int) -> None:
-        self.free_slots.append(idx)
-        _mark_release(self, self.req_to_token.device)
+        self.pending.pop(idx, None)
+        if self.track_releases and self.req_to_token.is_cuda:
+            stream = torch.cuda.current_stream(self.req_to_token.device)
+            self.behind.append((stream, stream.record_event(), idx))
+        else:
+            self.free_slots.append(idx)
 
 
 class TokenToKVPoolAllocator:
+    """Free list of token slots (page size 1): a device tensor, taken from the front.
+
+    ``track_releases`` (work on two streams: side-stream prefill): slots given back while work queued on the current
+    stream may still read them (a decode step in flight reads the windowed rows that the launch of the next one trims)
+    wait in ``behind`` until that work has passed, and only then join the free list. The free list is rebuilt
+    (``_fold``) on a stream of the allocator's own, which waits for nothing queued elsewhere, so every stream can take
+    slots from it at once, instead of waiting for the work ahead of a release on the stream that made it. Only slots
+    still behind make another stream wait (``alloc``). (With one event for the last release instead, a TML prompt on
+    the side stream waited for the decode step in flight in 9 of 10 launches, 5-6 ms of its first token's 15-20.)"""
+
     page_size = 1
     track_releases = False
-    released = None  # see _mark_release
 
     def __init__(self, size: int, device: torch.device):
         self.size = size
         self.device = device
+        self._own = None  # the stream the free list is rebuilt on (``_fold``), made on first use
         self.clear()
 
     def clear(self) -> None:
         self.free_slots = torch.arange(1, self.size + 1, dtype=torch.int64, device=self.device)
+        self.behind: deque = deque()  # (stream, event, slots) given back behind work of that stream, oldest first
+        self.num_behind = 0
+        self.ready = None  # the event after the last rebuild of the free list on ``_own``
 
     def available_size(self) -> int:
-        return int(self.free_slots.numel())
+        return int(self.free_slots.numel()) + self.num_behind
+
+    def all_free(self) -> torch.Tensor:
+        """Every free slot, those still behind queued work included (for checks; ``alloc`` hands slots out), read on
+        the current stream once the free list's last rebuild there has run (``ready``)."""
+        if self.ready is not None:
+            torch.cuda.current_stream(self.device).wait_event(self.ready)
+        return torch.cat([self.free_slots, *(b[2] for b in self.behind)])
+
+    def _fold(self) -> None:
+        """Move the slots whose release the device has passed from ``behind`` to the free list, rebuilt on ``_own``:
+        its inputs are ready, so it runs at once, and ``ready`` marks its end for the streams that take slots."""
+        done = []
+        while self.behind and self.behind[0][1].query():
+            done.append(self.behind.popleft()[2])
+        if not done:
+            return
+        self.num_behind -= sum(int(t.numel()) for t in done)
+        if self._own is None:
+            self._own = torch.cuda.Stream(device=self.device)
+        own = self._own
+        # (the inputs' storage stays until the rebuild has read it: they were made on other streams)
+        for t in (self.free_slots, *done):
+            t.record_stream(own)
+        with torch.cuda.stream(own):
+            self.free_slots = torch.cat([self.free_slots, *done])
+            self.ready = own.record_event()
 
     def alloc(self, n: int) -> torch.Tensor | None:
         if n > self.available_size():
             return None
+        tracked = self.track_releases and self.device.type == "cuda"
+        if tracked:
+            current = torch.cuda.current_stream(self.device)
+            self._fold()
+            if self.ready is not None:
+                if self.ready.query():
+                    self.ready = None
+                else:  # (the rebuild was just queued on ``_own``: microseconds)
+                    current.wait_event(self.ready)
         out, self.free_slots = self.free_slots[:n], self.free_slots[n:]
-        if self.track_releases and out.is_cuda:
+        if tracked and out.numel() < n:
+            # the free list is short: slots still behind work queued on some stream, the oldest first, waiting for that
+            # work where it is another stream's
+            parts, need = [out], n - int(out.numel())
+            while need:
+                stream, event, slots = self.behind.popleft()
+                if current != stream:
+                    current.wait_event(event)
+                if slots.numel() > need:
+                    self.behind.appendleft((stream, event, slots[need:]))
+                    slots = slots[:need]
+                self.num_behind -= int(slots.numel())
+                need -= int(slots.numel())
+                parts.append(slots)
+            # (their storage, made on other streams and dropped here, stays until this stream has read it: else the
+            # stream that made it reused it first, and TML's side-stream prompts read slots that were never free)
+            for t in parts:
+                t.record_stream(current)
+            out = torch.cat(parts)
+        if tracked and out.is_cuda:
             # Side-stream prefill (``Scheduler._feed_side``): the slots are a view of the free list's
             # storage, allocated on another stream than the forward reading them (or the copy below) may
-            # run on. A release replaces the free list (``free``: torch.cat), and once this view is dropped
+            # run on. A rebuild replaces the free list (``_fold``: torch.cat), and once this view is dropped
             # the caching allocator could hand the storage out again while that forward still reads it.
             # Recording the reading stream keeps the storage until the work queued there has passed.
-            out.record_stream(torch.cuda.current_stream(out.device))
+            out.record_stream(current)
         if out.data_ptr() % 16:
             # a view at an odd offset into the free list: kernels reading the slots specialize
             # on 16-byte alignment, so an unaligned one would compile a second variant
@@ -102,9 +190,16 @@ class TokenToKVPoolAllocator:
         return out
 
     def free(self, indices: torch.Tensor) -> None:
-        if indices.numel():
+        if not indices.numel():
+            return
+        if self.track_releases and self.device.type == "cuda":
+            # (a copy, made in the stream's order: the slots may be a view of a table row that is written again
+            # before the free list takes them in)
+            stream, kept = torch.cuda.current_stream(self.device), indices.to(self.device, copy=True)
+            self.behind.append((stream, stream.record_event(), kept))  # (the event behind the copy)
+            self.num_behind += int(indices.numel())
+        else:
             self.free_slots = torch.cat([self.free_slots, indices.to(self.device)])
-            _mark_release(self, self.free_slots.device)
 
 
 class PagedTokenToKVPoolAllocator:
@@ -175,11 +270,18 @@ class PagedTokenToKVPoolAllocator:
 
 class LoopKVPool:
     """``size`` rows (+ the dummy row 0) per slot, or ``family_sizes[g]`` rows for the slots
-    of family ``families[g]``."""
+    of family ``families[g]``.
+
+    ``stacked`` (mixed-stage forwards, ``loop/stage.py``): the slots of each layer that owns one slot per
+    pass (``CacheLayout.pass_stacks``) are consecutive blocks of rows of one tensor, pass after pass, and the
+    buffer of its pass-0 slot is the whole tensor: row ``loc + pass_offset(p, g)`` of it is row ``loc`` of
+    pass p's slot (g: the slots' family). A forward whose rows run different passes adds that offset to
+    the rows it reads and writes (``ForwardBatch.pass_offsets``) and addresses every pass through the
+    pass-0 slots. The other slots' buffers are their own blocks, as without stacking."""
 
     def __init__(self, layout: CacheLayout, size: int, dtype: torch.dtype, device: torch.device,
                  families: list | None = None, family_sizes: list[int] | None = None,
-                 slot_devices: tuple[list, list] | None = None):
+                 slot_devices: tuple[list, list] | None = None, stacked: bool = False):
         self.layout = layout
         self.size = size
         self.dtype = dtype
@@ -192,18 +294,32 @@ class LoopKVPool:
                 kv_rows[slot] = n
             for slot in fam.state_slots:
                 state_rows[slot] = n
-        self.k_buffers = [
-            torch.zeros((n + 1, s.num_kv_heads, s.head_dim), dtype=dtype, device=d)
-            for s, n, d in zip(layout.slots, kv_rows, kv_dev)
-        ]
-        self.v_buffers = [
-            torch.zeros((n + 1, s.num_kv_heads, s.v_dim), dtype=dtype, device=d)
-            for s, n, d in zip(layout.slots, kv_rows, kv_dev)
-        ]
-        self.state_buffers = [
-            torch.zeros((n + 1, s.dim), dtype=s.dtype or dtype, device=d)
-            for s, n, d in zip(layout.state_slots, state_rows, state_dev)
-        ]
+        # rows of a slot of each family (its dummy row included): the row offset from one pass's slot to the next
+        self.pass_rows = [n + 1 for n in family_sizes] if family_sizes else [size + 1]
+        kv_stacks, state_stacks = layout.pass_stacks() if stacked else ([], [])
+        self.stacked = bool(kv_stacks or state_stacks)
+
+        def buffers(specs, rows, devs, stacks, shape, kind_dtype):
+            out = [None] * len(specs)
+            for group in stacks:
+                n, s = rows[group[0]] + 1, specs[group[0]]
+                whole = torch.zeros((len(group) * n, *shape(s)), dtype=kind_dtype(s), device=devs[group[0]])
+                for p, slot in enumerate(group):
+                    out[slot] = whole if p == 0 else whole[p * n : (p + 1) * n]
+            return [b if b is not None else torch.zeros((n + 1, *shape(s)), dtype=kind_dtype(s), device=d)
+                    for b, s, n, d in zip(out, specs, rows, devs)]
+
+        self.k_buffers = buffers(layout.slots, kv_rows, kv_dev, kv_stacks, lambda s: (s.num_kv_heads, s.head_dim),
+                                 lambda s: dtype)
+        self.v_buffers = buffers(layout.slots, kv_rows, kv_dev, kv_stacks, lambda s: (s.num_kv_heads, s.v_dim),
+                                 lambda s: dtype)
+        self.state_buffers = buffers(layout.state_slots, state_rows, state_dev, state_stacks, lambda s: (s.dim,),
+                                     lambda s: s.dtype or dtype)
+
+    def pass_offset(self, passes, family: int):
+        """The row offset of loop pass ``passes`` (an int, or a tensor of them) in the stacked slots of family
+        ``family``: row ``loc + pass_offset(p, g)`` of the pass-0 slot's buffer is row ``loc`` of pass p's slot."""
+        return passes * self.pass_rows[family]
 
     def set_state(self, slot: int, loc: torch.Tensor, x: torch.Tensor) -> None:
         buf = self.state_buffers[slot]

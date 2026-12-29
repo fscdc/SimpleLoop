@@ -6,7 +6,8 @@ Every field of ``ServerArgs`` (the engine: docs/reference/server_args.md) and of
 (the launcher's own) is a flag, generated from the two dataclasses: ``max_running_requests``
 is ``--max-running-requests``. Boolean fields are switches (``--disable-radix-cache``,
 ``--no-speculative-lflash-adaptive``); fields whose default is ``None`` keep it unless the
-flag is given.
+flag is given, and a field with a value that may be ``None`` takes the word
+``None`` (``--stage-boundaries None``; a switch takes no value).
 """
 
 from __future__ import annotations
@@ -28,6 +29,15 @@ def _base_type(tp):
     return tp
 
 
+def _or_none(tp):
+    """A flag's value type for a field that may be ``None``: the word ``None``, else a ``tp``."""
+    def parse(s: str):
+        return None if s == "None" else tp(s)
+
+    parse.__name__ = tp.__name__  # (argparse names the type in its errors)
+    return parse
+
+
 def add_dataclass_arguments(parser: argparse.ArgumentParser, cls, group: str, given_only: bool = False) -> None:
     """``given_only``: no defaults (a parse then holds only the flags on the command line)."""
     g = parser.add_argument_group(group)
@@ -35,6 +45,7 @@ def add_dataclass_arguments(parser: argparse.ArgumentParser, cls, group: str, gi
     for f in dataclasses.fields(cls):
         flag = "--" + f.name.replace("_", "-")
         tp = _base_type(hints[f.name])
+        optional = type(None) in typing.get_args(hints[f.name])
         required = f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
         default = argparse.SUPPRESS if given_only else None if required else f.default
         required = required and not given_only
@@ -42,7 +53,7 @@ def add_dataclass_arguments(parser: argparse.ArgumentParser, cls, group: str, gi
             g.add_argument(flag, dest=f.name, action=argparse.BooleanOptionalAction, default=default,
                            help=f"(default: {default})")
         else:
-            g.add_argument(flag, dest=f.name, type=tp, default=default, required=required,
+            g.add_argument(flag, dest=f.name, type=_or_none(tp) if optional else tp, default=default, required=required,
                            help="(required)" if required else f"(default: {default})")
 
 

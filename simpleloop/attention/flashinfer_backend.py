@@ -342,8 +342,10 @@ class FlashInferAttnBackend(AttentionBackend):
         return later
 
     def init_forward_metadata_replay_depth_graph(self, bs: int, req_pool_indices: list[int], seq_lens: list[int],
-                                                 depths: list[int]) -> None:
-        self._depth_graph_meta(bs, req_pool_indices, seq_lens, depths, max(depths))
+                                                 depths: list[int], depth: int) -> None:
+        """``depth``: the graph's, which may be deeper than every row's (``DepthGraphs.stand_in``: its later loops read one
+        key for every row)."""
+        self._depth_graph_meta(bs, req_pool_indices, seq_lens, depths, depth)
 
     # ------------------------------------------------ single-request prefill graphs
     def init_prefill_graph_state(self, max_tokens: int) -> None:

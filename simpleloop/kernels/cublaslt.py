@@ -225,10 +225,10 @@ class _Plan:
 
 _PLANS: dict[tuple, _Plan] = {}
 # Devices whose engine replays graphs on two streams at once (side-stream prefill graphs beside decode graphs,
-# ``prefill_side_stream``): the one workspace of a device is shared by its streams, so plans that need one are refused
-# there (the callers fall back to cuBLAS's default, the same bits). B200's plans need none; H200's take 4 bytes, and
-# H200 runs no side stream by default. Set by the engine that has the device: at its start-up, and with every turn it
-# takes there (``Engine._take_over``).
+# ``prefill_side_stream``; stage steps' token boundaries beside a loop pass, ``stage_side_stream``): the one workspace
+# of a device is shared by its streams, so plans that need one are refused there (the callers fall back to cuBLAS's
+# default, the same bits). B200's plans need none; H200's take 4 bytes, and H200 runs no side stream by default. Set by
+# the engine that has the device: at its start-up, and with every turn it takes there (``Engine._take_over``).
 _OVERLAP: set[int] = set()
 
 

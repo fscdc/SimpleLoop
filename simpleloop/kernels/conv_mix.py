@@ -19,6 +19,7 @@ import os
 import torch
 
 from simpleloop.kernels.inkling_triton import _num_sms
+from simpleloop.utils.device import cuda_major
 
 _SOURCE = os.path.join(os.path.dirname(__file__), "csrc", "conv_mix.cu")
 MAX_ROWS = 8  # stack rows (blocks + the conv output) of the compiled kernels
@@ -228,7 +229,7 @@ def _run(x, taps, fb, slot, residual, out_dtype, blocks, queries, eps, topk, x_r
         xs_t, xs_k = x.stride(0), 0
     if x_rows is not None:
         assert x_rows.dtype == torch.int32 and x.is_contiguous()
-    major = torch.cuda.get_device_capability(x.device)[0]
+    major = cuda_major(x.device)
     bt = tokens_per_cta or TOKENS_PER_CTA
     if not bt:
         resident = _num_sms(x.device.index or 0) * _ctas_per_sm(major, nbe, nq)

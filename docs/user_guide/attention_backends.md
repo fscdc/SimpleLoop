@@ -30,7 +30,7 @@ Every backend builds its metadata once per batch and shares it across all (layer
 - **FA3 / FA4 and trtllm** use one page table per batch for every visit, and pass sliding windows as kernel arguments. The trtllm backend views the token-major pool as `[pages, 64, Hkv, D]` without a copy.
 - **rel_bias** builds one index table per window size.
 
-Decode CUDA graphs keep these tables in static buffers, rewritten before each replay.
+Decode CUDA graphs keep these tables in static buffers, rewritten before each replay. The rel_bias backend's [stage graphs](cuda_graphs.md#stage-graphs) build them inside the graph instead, from the graph's static inputs (`device_decode_tables`).
 
 ## FlashAttention 3 / 4
 

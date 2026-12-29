@@ -32,6 +32,8 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
+from simpleloop.config.server_args import CARRY, SYNC
+
 logger = logging.getLogger(__name__)
 
 MEASURED_ENV = "SIMPLELOOP_MEASURED"
@@ -75,12 +77,21 @@ REGISTRY: tuple[Setting, ...] = (
             "config/settings.py resolve_chunked_prefill_size"),
     Setting("prefill_side_stream", "prefill_side_stream",
             "off where the scheduler cannot use it (layer split, tensor parallelism, speculative decoding, no "
-            "overlap scheduling, no prefill graphs, models with state slots, enable_mixed_chunk); otherwise the "
-            "measured value, else on for compute capability 10.0 or newer",
+            "overlap scheduling, no prefill graphs, enable_mixed_chunk) and for models with state slots unless asked "
+            "for (True); otherwise the measured value, else on for compute capability 10.0 or newer",
             "the features in use; a measurement where one exists; else compute capability",
             "an online load (1024-token prompts at 16 requests/s) with and without it, alternating "
             "(scripts/measure_settings.py; round 3: B200 on +3.6-3.9%, H200 off +3.0%)",
             "config/settings.py resolve_side_stream"),
+    Setting("stage_side_stream", "stage_side_stream",
+            "with depth_schedule carry (and stage steps: stage_boundaries and max_loops other than 1): on where the stage graphs run "
+            "(CUDA graphs on a CUDA device); off otherwise",
+            "the features in use (CUDA graphs, the schedule)",
+            "fixed batches and an online load of depths 1-5 with and without it (TML-d24-varloop-research, B200, "
+            "stage_boundaries 2: depth 5's ms per token online 0.94x sync's against 1.12x, fixed-batch tok/s "
+            "1.19-1.31x sync's against 1.16-1.25x, TTFT p50 36 against 29 ms, up to 2 tokens per delivery; "
+            "docs/user_guide/loop_depth.md)",
+            "config/settings.py resolve_depth_schedule"),
     Setting("prefill_mixed_step", "prefill_mixed_step",
             "mixed graphs on compute capability 9 or newer where the scheduler does not use the side stream (H200: "
             "every model; B200: models with state slots); with a layer split or tensor parallelism only on request; "
@@ -110,9 +121,12 @@ REGISTRY: tuple[Setting, ...] = (
             "numerics: validated per architecture (1,000-text likelihood test), never a tuner's choice",
             "none (a numerics class, chosen by the user)", "models/inkling2.py resolve_swiglu_approx"),
     Setting("cuda_graph_max_bs", "cuda_graph_max_bs",
-            "min(max_running_requests, 256); graphs for 1, 2, 4, 8, then every 8 up to it",
-            "a constant", "capture time and graph memory against padding; none taken",
-            "model_executor/cuda_graph_runner.py"),
+            "max_running_requests (256 at most with speculative decoding); graphs for 1, 2, 4, 8, then every 8 up to it",
+            "the running bound",
+            "a step past the largest graph runs eagerly (B200, TML at a bound of 512 with graphs up to 256, up to 294 "
+            "running: 1.9x the time with sync, 2.6-3.2x with stage steps); the graphs above 256 cost start-up time and "
+            "memory (+12-20 s, 1.4-2.2 GiB)",
+            "model_executor/cuda_graph_runner.py graph_max_bs"),
     Setting("max_running_requests", "max_running_requests (cuda_graph_max_bs with it)",
             "256", "a constant: the load and the KV pool's size decide what serves best",
             "the settings search (python -m simpleloop.profile MODEL --goal throughput): a larger bound where the KV "
@@ -333,6 +347,71 @@ def resolve_side_stream(runner, args) -> bool:
     return st.record(name, value, "rule", f"compute capability {cap[0]}.{cap[1]} {'>=' if value else '<'} 10.0")
 
 
+def stage_steps_blocker(runner, args) -> str | None:
+    """Why this engine cannot run stage steps (``depth_schedule="carry"``), None if it can (``max_loops`` 1 aside: every
+    step is a sync step there)."""
+    return runner.model.stage_blocker() or (
+        "speculative decoding" if args.speculative_algorithm
+        else "a layer split" if runner.split else "tensor parallelism" if runner.tp
+        else "num_loops='auto'" if runner.default_auto
+        else "enable_mixed_chunk" if args.enable_mixed_chunk
+        else f"page_size {runner.page_size}" if runner.page_size != 1 else None)
+
+
+def resolve_depth_schedule(runner, args, graphs: bool) -> None:
+    """The decode-step schedule of one engine (``depth_schedule``, ``stage_boundaries``, ``stage_side_stream``,
+    ``stage_side_sms``; loop/stage.py), checked and resolved in place once at start-up, before the KV pool is built
+    and cuBLASLt learns of a second stream: every later reader sees the result. ``graphs``: whether the engine replays
+    CUDA graphs (the stage graphs run with them). Raises where the engine cannot run stage steps or the options
+    contradict one another (each option's own values: ``ServerArgs.__post_init__``).
+
+    ``carry`` with ``stage_boundaries`` 1, or with ``max_loops`` 1, runs only sync steps: it becomes ``sync`` (no stacked
+    pool, stage runner or stage graphs). ``stage_side_stream`` becomes a bool, recorded on ``runner.settings`` for an engine with stage
+    steps: None is on with ``carry`` where the stage graphs run, off otherwise; True where none run still works (the
+    stage steps run its plans eagerly, on one stream), with a warning."""
+    side, sms = args.stage_side_stream, args.stage_side_sms
+    if args.depth_schedule == CARRY and runner.max_loops == 1:
+        logger.info("depth_schedule=%r with max_loops=1 (the default with num_loops=1): every request runs one pass, so "
+                    "every step is a sync step: depth_schedule=%r", CARRY, SYNC)
+        if side or sms:
+            logger.warning("stage_side_stream / stage_side_sms do nothing with max_loops=1 (sync steps)")
+        args.depth_schedule, side, sms = SYNC, False, None
+    elif args.depth_schedule == CARRY:
+        why = stage_steps_blocker(runner, args)
+        if why is not None:
+            raise ValueError(f"depth_schedule={CARRY!r} is not supported with {why}")
+        if args.stage_boundaries == 1:
+            logger.info("depth_schedule=%r with stage_boundaries=1 runs sync steps only: depth_schedule=%r", CARRY, SYNC)
+            if side or sms:
+                logger.warning("stage_side_stream / stage_side_sms do nothing with stage_boundaries=1 (sync steps)")
+            args.depth_schedule, side, sms = SYNC, False, None
+    elif side:
+        raise ValueError(f"stage_side_stream needs depth_schedule={CARRY!r}")
+    if args.depth_schedule == SYNC:
+        if sms:
+            raise ValueError("stage_side_sms needs stage_side_stream")
+        args.stage_side_stream, args.stage_side_sms = False, None  # (resolved: the arguments may build another engine)
+        return
+    if side is None:
+        side, src, why = graphs, "rule", "carry on CUDA graphs" if graphs else "no CUDA graphs"
+    else:
+        src, why = "argument", ""
+        if side and not graphs:
+            logger.warning("stage_side_stream=True without CUDA graphs: the stage steps run its plans eagerly, on one "
+                           "stream%s", " (stage_side_sms does nothing)" if sms else "")
+    if sms:
+        if not side:
+            raise ValueError(f"stage_side_stream is off ({why or 'asked for'}): stage_side_sms needs it")
+        if runner.device.type == "cuda":
+            import torch
+
+            count = torch.cuda.get_device_properties(runner.device).multi_processor_count
+            if sms > count:
+                raise ValueError(f"stage_side_sms={sms}: the device has {count} SMs")
+    args.stage_side_stream = side
+    runner.settings.record("stage_side_stream", side, src, why)
+
+
 def resolve_split_loops(runner, args) -> bool:
     """``prefill_split_loops`` of one engine: off where the split cannot apply (``split_loops_blocker``), also when
     asked for; else the caller's; else on with tensor parallelism (the decode step between the halves halves the
@@ -390,9 +469,21 @@ def side_stream_blocker(runner, args) -> str | None:
         return "no overlap scheduling"
     if args.enable_mixed_chunk:
         return "enable_mixed_chunk"
-    if any(f.state_slots for f in runner.families):
-        return "the model has state slots"
+    if state_slots_keep_side_off(runner, args):
+        return "the model has state slots (on when asked for)"
     return None
+
+
+def state_slots_keep_side_off(runner, args) -> bool:
+    """Whether the model's state slots keep the scheduler from prefilling fresh prompts on the side stream: unless the
+    caller asked for it (``prefill_side_stream=True``). Safe either way (its prefill graphs take a scratch lane of their
+    own, ``cuda_graph_runner.PREFILL_LANE``), but not the better default: on Inkling 2 Mini (TML, B200) with stage steps
+    (carry) the side stream gives end to end -1..-5% and ITL p99 up to -33% for first tokens up to 9% later (p50; p90 up to
+    15%: a deep prompt's prefill shares the GPU with the steps the gate lets run beside it); with sync steps ahead on the
+    longest gaps and end to end, but first tokens' p90 up to 3.5% later at some loads (pooled over depths up to 6%). One
+    rule for both schedules: the settings search measures the side stream for such models under the schedule it picks
+    and takes it where the goal's score wins (docs/user_guide/kv_cache.md)."""
+    return any(f.state_slots for f in runner.families) and args.prefill_side_stream is not True
 
 
 def checkpointed(runner, args) -> bool:

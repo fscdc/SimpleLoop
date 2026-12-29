@@ -39,7 +39,7 @@ https://github.com/user-attachments/assets/d5b360fd-fac9-4639-9600-5099c57b6f39
 - **硬件 profiling 与自动设置。** `python -m simpleloop.profile` 测量本机硬件（显存带宽、GEMM 吞吐、kernel 启动开销、多卡互联），每张卡约 5 秒；`python -m simpleloop.profile MODEL --goal throughput|latency|balanced` 通过真实引擎在几分钟内搜索和机器相关的设置，只保存确认有收益的改动，之后的引擎和 HTTP 服务自动使用；显式传入的参数始终优先（[Profiling 与自动设置](docs/user_guide/profiling.md)）。
 - **兼容 OpenAI 的 HTTP 服务。** 支持 chat 和 completions 接口（含流式输出），以及 SGLang 的 `/generate`。引擎跑在单独的进程里，吞吐和进程内调用相差约 2% 以内（[HTTP 服务](docs/user_guide/http_server.md)）。
 - **图像输入**（Inkling 2 Mini）：视觉塔原生实现（编码器使用 CUDA graph；图像行叠加进 prefill 和混合 graph），支持 `Engine.generate(image_data=...)` 和 HTTP 服务中 OpenAI 格式的 `image_url`（[多模态输入](docs/user_guide/multimodal.md)）。
-- **单机多卡。** 层切分（`device_map`）让一个模型用上多张卡的 KV 显存，输出和单卡逐位相同；张量并行（`tp_size`）在一个进程里把每层的 head 分到各卡，all-reduce 放在 CUDA graph 里（[多 GPU](docs/user_guide/multi_gpu.md)）。
+- **单机多卡。** 层切分（`device_map`）让一个模型用上多张卡的 KV 显存，计算与单卡相同（bf16 的对数概率末位可能有差别）；张量并行（`tp_size`）在一个进程里把每层的 head 分到各卡，all-reduce 放在 CUDA graph 里（[多 GPU](docs/user_guide/multi_gpu.md)）。
 - **按 checkpoint 声明的精度运行。** Inkling 2 Mini 的 NVFP4 / MXFP8 专家连同激活量化一起运行：B200 上用块缩放张量核；H200 上算成精确的 fp16 乘积，NVFP4 直接读 checkpoint 的 4 bit 编码，MXFP8 用无损的单字节编码。默认开了一处近似，和 vLLM 的 kernel 一样：SwiGLU 里的 tanh、指数和倒数用 GPU 的近似指令（[SwiGLU math](docs/user_guide/expert_precision.md#swiglu-math)；`swiglu_math="exact"` 可关闭）。
 - **训练和推理共用一份模型定义。** 训练器直接用引擎自己的模型文件开梯度训练：Ouro、Dory、Nanbeige 和 IQuest 架构的继续训练，FSDP2（循环层每步只 gather 和 reduce 一次），弹性深度采样，以及把稠密的 Qwen3、Qwen3-MoE、Qwen2 / Qwen2.5、Llama 或 Mistral checkpoint 改造成循环模型的 retrofit：改造后与原模型逐位一致，并可选近期循环模型的机制（逐 token 门、后续轮次共享或滑窗 KV、Inkling 式带门控消息的重启轮次）。训好的 checkpoint 仍是它自己的 Hugging Face 格式，引擎直接加载（[训练](docs/user_guide/training.md)）。
 
@@ -83,7 +83,7 @@ https://github.com/user-attachments/assets/d5b360fd-fac9-4639-9600-5099c57b6f39
 - **多卡**（IQuest-40B，B200 上张量并行，对比同样并行度的 vLLM；2 卡时也对比 SGLang）：2 卡解码 1.22× / 1.13× / 1.10×（batch 1 / 16 / 32），batch 32 / 64 / 128 / 256 为 1.14× / 1.13× / 1.11× / 1.07×（第 14–15 轮），预填充 1.04–1.09×，离线 1.03×，每秒 2 个请求的在线测试每一格都领先两个基线（第 14 轮的分段预填充：ITL p99 59 ms，SGLang 79 ms，输出逐位相同）；4 卡解码 1.13–1.35×，预填充 1.03–1.07×；8 卡解码 1.34–1.37× / 1.14–1.16× / 1.17–1.19× / 1.13–1.15×（batch 1 / 16 / 32 / 64），预填充 1.03–1.12×。
 - **图像**（Inkling 2 Mini，B200，对比 vLLM nightly）：在线每个请求一张照片，4–32 req/s 每一列都领先（TTFT p99 36–95 ms，vLLM 95–903 ms）；固定批量全部领先（8 个短图像提示词一起预填充是 1.30×，走多请求预填充 graph）。Inkling 对话（文本提示词经对话模板、开启前缀缓存）：B200 上 16–32 req/s 每一列都领先 vLLM nightly；H200 上 16 req/s 时，在之后一次同一节点、两边服务都已预热的测试中，测到的每一列都领先（TTFT p50 / p99 32 / 52 ms，vLLM 49 / 973 ms；ITL p99 19.8–20.0 ms，vLLM 25.5 ms；端到端 2.62 s，vLLM 3.03 s）。
 - **HTTP 服务：** 吞吐与进程内调用相差约 2% 以内；B200 上（第 16 轮）离线是 `vllm serve` 的 1.08× / 1.11× / 1.26×（Dory，定长 / 变长 / 真实文本）、SGLang 服务端的 1.07× / 1.14× / 1.74×（Nanbeige），共享 prompt 时是 vLLM 服务端的 1.10×（Dory）、SGLang 服务端的 2.04×（Nanbeige）。
-- **启动时间**（B200，服务默认设置）：[kernel 缓存](docs/design/autotuning.md#the-kernel-cache)存好本机的矩阵乘选择后为 18–20 s（第四轮之前 28–29 s）；一台机器第一次启动要测速，需 25–29 s。Triton 缓存为空时，启动阶段还会预先编译后续批次会用到的 kernel 变体（约 15 s，缓存后 0.1 s），服务过程中不再编译：Inkling 长提示在线 TTFT p99 在冷缓存下从 3.7 s 降到 0.37 s（第 12 轮，[Triton kernel 变体](docs/design/autotuning.md#triton-kernel-variants)）。FlashAttention 4 编译好的 kernel 也缓存后，Inkling 2 Mini 启动只需 50 s（第 14 轮之前 60 s）。
+- **启动时间**（B200，服务默认设置）：[kernel 缓存](docs/design/autotuning.md#the-kernel-cache)存好本机的矩阵乘选择后为 18–20 s（第四轮之前 28–29 s）；一台机器第一次启动要测速，需 25–29 s。Triton 缓存为空时，启动阶段还会预先编译后续批次会用到的 kernel 变体（15–25 s，缓存后不到 0.5 s），服务过程中不再编译：Inkling 长提示在线 TTFT p99 在冷缓存下从 3.7 s 降到 0.37 s（第 12 轮，[Triton kernel 变体](docs/design/autotuning.md#triton-kernel-variants)）。FlashAttention 4 编译好的 kernel 也缓存后，Inkling 2 Mini 启动只需 50 s（第 14 轮之前 60 s）。
 - **长上下文**（B200）：Inkling 2 Mini 默认支持它声明的 1M token；从 8k 到 1M，首 token 是 vLLM nightly 的 1.16–1.38 倍快，从 8k 到 1M，token 间隔快 1.09–1.30 倍（第 13–15 轮；8 个 32k 请求为 1.10 倍），在线长 prompt（8–32k token，每秒 0.5 个请求）首 token 快 1.41 倍、token 间隔快 1.33 倍（第 15 轮），共享 32k 前缀快 1.27 倍（与 vLLM nightly 同一任务内对比），128 个请求共用一个已缓存的 32k 前缀也能在一个 batch 里跑；长 prompt 离线吞吐为 1.06–1.07×（第 14–15 轮；第 8 轮为 0.95×）。Dory 在所有长上下文格子里领先 vLLM（在线 TTFT p99 1.17×，ITL p99 6.4×），Nanbeige 在所有长上下文格子里领先 SGLang（32k–256k 首 token 1.02×，其余 1.01–1.13×），IQuest-40B 离线为 vLLM 的 1.03×（第 12 轮；之前为 0.99×）（[长上下文](docs/performance/benchmarks.md#long-context)）。
 - **混合深度 batch**（Ouro、Dory；没有其他引擎支持按请求选深度）：深度 1–4 混合的 decode batch 走 CUDA graph，耗时是同样请求全部跑深度 4 的 0.7–0.98 倍（第 7 轮走 eager，B200 上慢 2.3–23 倍）；在线时 Ouro 输出 3,716 tok/s，ITL 8 ms；新深度的首批请求不再等 CUDA graph 现场捕获（Dory 深度 1–4：TTFT p99 在 B200 上 787 → 35 ms，H200 上 514 → 90 ms，代价是启动多 4–10 秒）（[混合深度 batch](docs/performance/benchmarks.md#mixed-depth-batches)）。
 - **LFlash 投机解码**（Ouro-2.6B，对比我们自己的普通解码，因为没有别的引擎支持 Ouro）：单请求时 GSM8K 上输出吞吐是 8.0×（B200）和 7.2×（H200），论文的七个数据集混合（大多是长推理链）上是 3.8× 和 3.6×；GSM8K 上 16 个并发请求时 5.0× 和 4.4×；混合数据集 32 个并发时 2.8× 和 2.5×。无损：每个 token 都是全深度模型的贪心选择。
@@ -136,7 +136,7 @@ mkdocs serve        # http://127.0.0.1:8000
 ## 开发
 
 ```bash
-.venv/bin/python -m pytest -q tests                                # CPU 上需几分钟，跳过只能在 CUDA 上跑的测试
+.venv/bin/python -m pytest -q tests                                # CPU 上需 12 分钟以上，跳过只能在 CUDA 上跑的测试
 SIMPLELOOP_TEST_DEVICE=cuda .venv/bin/python -m pytest -q tests   # 在 GPU 上跑
 ```
 
