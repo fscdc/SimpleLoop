@@ -5,6 +5,7 @@
 * real text: token prompts made once with the model's own tokenizer (``text/prompts.py``, ``--prompts-file``),
   optionally ending at the file's stop tokens (``--stop-at-eos``)
 * shared prefixes: groups of requests behind one prompt prefix (``prefix`` mode)
+* per-request depths (loop models): a depth mix with shares, apportioned and shuffled (``assign_depths``)
 * arrivals: all at once (offline) or a Poisson process (online)
 * images: a folder of photos, decoded once and varied per request, or sent as data URLs
 """
@@ -107,6 +108,49 @@ def workload_label(row: dict) -> str:
     if (row.get("range_ratio") or 1.0) < 1:
         return "variable"
     return "fixed"
+
+
+# ------------------------------------------------------------------ per-request depths (loop models)
+def parse_depth_mix(spec: str) -> list[tuple[int, float]]:
+    """A depth mix: ``1,2,3,4,5`` (equal shares) or ``1:0.6,5:0.4`` (weights, normalized), optionally named
+    ``NAME=SPEC`` (the name is ``mix_name``'s business) -> [(depth, share)] by depth, shares summing to 1."""
+    body = spec.split("=", 1)[1] if "=" in spec else spec
+    parts = [p.strip() for p in body.split(",") if p.strip()]
+    if not parts:
+        raise ValueError(f"empty depth mix {spec!r}")
+    out: dict[int, float] = {}
+    for p in parts:
+        d, _, w = p.partition(":")
+        depth, weight = int(d), float(w) if w else 1.0
+        if depth < 1 or weight <= 0 or depth in out:
+            raise ValueError(f"depth mix {spec!r}: depths >= 1, each once, with positive weights")
+        out[depth] = weight
+    total = sum(out.values())
+    return [(d, out[d] / total) for d in sorted(out)]
+
+
+def mix_name(spec: str) -> str:
+    """The name of a depth mix in results: the ``NAME`` of ``NAME=SPEC``, else the spec itself."""
+    return spec.split("=", 1)[0] if "=" in spec else spec
+
+
+def depth_counts(n: int, mix: list[tuple[int, float]]) -> dict[int, int]:
+    """How many of ``n`` requests run each depth of ``mix``: the shares rounded by largest remainder (ties to the
+    shallower depth), so the counts sum to ``n`` and a share never drifts by a whole request."""
+    exact = [(d, n * s) for d, s in mix]
+    counts = {d: int(x) for d, x in exact}
+    left = n - sum(counts.values())
+    for d, _ in sorted(exact, key=lambda e: (-(e[1] - int(e[1])), e[0]))[:left]:
+        counts[d] += 1
+    return counts
+
+
+def assign_depths(n: int, mix: list[tuple[int, float]], seed: int) -> list[int]:
+    """Each of ``n`` requests' depth: ``depth_counts`` of the mix in a seeded random order (every run of the same
+    ``n``, mix and seed gets the same depths in the same order, whatever engine or switch it measures)."""
+    out = [d for d, c in depth_counts(n, mix).items() for _ in range(c)]
+    random.Random(seed).shuffle(out)
+    return out
 
 
 # ------------------------------------------------------------------ arrivals

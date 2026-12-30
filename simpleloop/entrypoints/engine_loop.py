@@ -80,6 +80,21 @@ class GcWatch:
         self.seconds = self.longest = 0.0  # count what happens while serving
 
 
+def burst_queue_of(args: Any, burst_queue: int | None = None) -> int:
+    """The queue depth past which an arriving request belongs to a burst (``EngineLoop``'s ``burst_queue``; None: a
+    quarter of the running bound; 0: never)."""
+    return burst_queue if burst_queue is not None else args.max_running_requests // 4
+
+
+def mark_burst(sch: Any, req: Any, burst: int) -> bool:
+    """Mark ``req``, just queued, as part of a backlog if it found more than ``burst`` requests waiting (see
+    ``EngineLoop._loop``); whether it did. The settings search's online driver queues its arrivals the same way."""
+    if burst and len(sch.waiting) + len(sch.auto_waiting) > burst:
+        req.backlog = True
+        return True
+    return False
+
+
 @dataclass
 class GenerateRequest:
     rid: str
@@ -102,12 +117,9 @@ class EngineLoop:
     """
 
     def __init__(self, engine: Any, sink: Callable[[list], None] | None = None, burst_queue: int | None = None,
-                 gc_freeze: bool = False, warm_logits: bool = False):
+                 gc_freeze: bool = False):
         self._make = engine if callable(engine) else (lambda: engine)
         self.sink = sink
-        # Report the LM head's small-batch GEMM kernels the engine chose at start-up for every
-        # batch of up to ``gemm.MAX_M`` rows (``_warm_logits``; it used to warm them here).
-        self.warm_logits = warm_logits
         # After the engine is built: collect once, then keep everything alive at that point out of
         # later garbage collections (GcWatch). Process-wide, so it is the caller's choice.
         self.gc_freeze = gc_freeze
@@ -125,6 +137,9 @@ class EngineLoop:
         self._inbox: queue.SimpleQueue = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
         self._active: dict[str, list] = {}  # rid -> [Req, tokens already handed over]
+        # the entries of ``_active`` that may have tokens to hand over or have ended: those that took a request row
+        # (``Scheduler.admit_hook``) or that the loop ended itself; the others wait in the queue
+        self._live: dict[str, list] = {}
         self._cut: set[str] = set()  # requests being ended by a cut budget (see _abort)
         self._out: list = []  # outputs of the step being run (and of requests refused at intake)
         self._aborts: list = []  # requests to stop at the next turn of the loop
@@ -179,6 +194,7 @@ class EngineLoop:
         e, r = self.engine, self.engine.runner
         spec, a = r.loop_spec, self.engine.args
         gr = r.graph_runner
+        startup = getattr(r, "startup", {})
         return dict(
             model_class=type(r.model).__name__, vocab_size=r.vocab_size, input_vocab_size=r.input_vocab_size,
             max_context_len=r.max_context_len,
@@ -190,6 +206,8 @@ class EngineLoop:
             speculative_algorithm=a.speculative_algorithm, allow_untrained_loop_config=a.allow_untrained_loop_config,
             image=self._image_info(r),
             depth_head=None if r.depth_head is None else {**r.depth_head.cfg.to_dict(), "default": r.default_auto},
+            # the LM head's kernels chosen at start-up, where eager forwards time new shapes (``ModelRunner._warm_logits``)
+            logits_kernels_tuned=int(startup.get("lm_head_shapes", 0)), logits_warm_seconds=round(startup.get("lm_head", 0.0), 3),
         )
 
     @staticmethod
@@ -205,9 +223,7 @@ class EngineLoop:
         try:
             self.engine = self._make()
             self.info = self._describe()
-            if self.warm_logits:  # (done by the engine at start-up: its numbers)
-                self.info.update(logits_kernels_tuned=self._warm_logits(),
-                                 logits_warm_seconds=round(getattr(self.engine.runner, "startup", {}).get("lm_head", 0.0), 3))
+            self._count_kv()
             if self.gc_freeze:
                 self._gc.freeze()
                 self.info.update(gc_frozen_objects=self._gc.frozen,
@@ -230,6 +246,7 @@ class EngineLoop:
             out = [(rid, [], None, ("error", {"message": f"engine failure: {type(e).__name__}: {e}", "kind": "engine"}))
                    for rid in self._active]
             self._active.clear()
+            self._live.clear()
             try:
                 if out and self.sink is not None:
                     self.sink(out)
@@ -241,17 +258,14 @@ class EngineLoop:
         finally:
             if hasattr(self.engine.scheduler, "arrival_hook"):
                 self.engine.scheduler.arrival_hook = None
+            self.engine.scheduler.admit_hook = None
             if self._held is not None:
                 self._held.close()
 
-    def _warm_logits(self) -> int:
-        """The LM head's small-M GEMM kernels for 1 .. ``gemm.MAX_M`` rows: chosen by the engine at
-        start-up now where its eager forwards time new shapes (``ModelRunner._warm_logits``: every caller gets them, from
-        the kernel cache when it has them); this reports how many it chose then. (An eager prefill of a few requests
-        computes logits for M = its request count; over HTTP those counts follow the arrivals, and a
-        kernel timed at first use there stalled every running request: B200, Dory / Nanbeige,
-        shared prefixes, 0.3 s in the first second.)"""
-        return int(getattr(self.engine.runner, "startup", {}).get("lm_head_shapes", 0))
+    def _count_kv(self) -> None:
+        cache = self.engine.scheduler.tree_cache
+        self._stats["kv_free_tokens"] = self.engine.runner.token_allocator.available_size()
+        self._stats["kv_cached_tokens"] = cache.total_size() if hasattr(cache, "total_size") else 0
 
     def _loop(self) -> None:
         from simpleloop.managers.scheduler import CannotSchedule
@@ -268,11 +282,13 @@ class EngineLoop:
         # the batch would fill a few prompts per decode step. A request that finds a deep queue
         # is therefore marked as part of a backlog, which the scheduler prefills first and in
         # full batches, as it does for requests queued while nothing decodes.
-        self._burst = self.burst_queue if self.burst_queue is not None else self.engine.args.max_running_requests // 4
+        self._burst = burst_queue_of(self.engine.args, self.burst_queue)
         if hasattr(sch, "arrival_hook"):
             # a scheduler that polls for arrivals while a decode step is in flight takes them
             # through the same intake (requests only: aborts and a stop wait for the loop)
             sch.arrival_hook = self._arrivals
+        sch.admit_hook = self._watch
+        live = self._live
         idle_at = 0  # the step count when the loop last went idle
         clock = time.perf_counter
         while True:
@@ -300,14 +316,13 @@ class EngineLoop:
                 try:
                     sch.step()
                 except CannotSchedule as e:
-                    if not (sch.waiting or sch.auto_waiting):
+                    blocked = sch.drop_blocked()  # (it needs more KV than the pools hold: answer it and go on)
+                    if blocked is None:
                         raise
-                    # the request at the head of the queue can never be admitted (it needs more
-                    # KV than the pools hold): answer it and go on
-                    blocked = (sch.waiting or sch.auto_waiting).popleft()
                     blocked.finished_reason = "error"
                     stats["errors"] += 1
                     active.pop(blocked.rid, None)
+                    live.pop(blocked.rid, None)
                     self._out.append((blocked.rid, [], None, ("error", {"message": str(e), "kind": "invalid_request"})))
                 stats["steps"] += 1
                 d = clock() - t
@@ -319,7 +334,7 @@ class EngineLoop:
             # ---- hand over what the step produced, in one call
             out = self._out
             done = None
-            for rid, entry in active.items():
+            for rid, entry in (active if stop else live).items():  # (a stop ended every request)
                 req, sent = entry
                 n = len(req.output_ids)
                 if n == sent and req.finished_reason is None:
@@ -338,21 +353,20 @@ class EngineLoop:
             if done:
                 for rid in done:
                     req = active.pop(rid)[0]
+                    live.pop(rid, None)
                     if req.finished_reason == "abort":
                         stats["aborted"] += 1
                     else:
                         stats["finished"] += 1
                     stats["prompt_tokens"] += len(req.origin_input_ids)
                     stats["completion_tokens"] += len(req.output_ids)
-                    stats["cached_tokens"] += min(req.cached_prefix_len, len(req.origin_input_ids))
+                    stats["cached_tokens"] += req.cached_prefix_len
             stats["running"], stats["waiting"] = len(sch.running), len(sch.waiting) + len(sch.auto_waiting)
             stats["retractions"] = sch.num_retractions
             stats["kv_truncations"] = sch.num_kv_truncations
             stats["gc_seconds"], stats["gc_longest_pause_seconds"] = self._gc.seconds, self._gc.longest
             if out or not sch.has_work():  # (the last step may hand over nothing and still free rows)
-                stats["kv_free_tokens"] = runner.token_allocator.available_size()
-                cache = sch.tree_cache
-                stats["kv_cached_tokens"] = cache.total_size() if hasattr(cache, "total_size") else 0
+                self._count_kv()
             if out:
                 self._out = []
                 if self.sink is not None:
@@ -385,6 +399,14 @@ class EngineLoop:
             elif kind == "stop":
                 self._stop = True
 
+    def _watch(self, req) -> None:
+        """One of the loop's requests may produce tokens from now on, or has ended: look at it after every step
+        (``Scheduler.admit_hook``; another caller's requests, such as an ``Engine.generate`` call's between the loop's
+        turns, are not the loop's)."""
+        entry = self._active.get(req.rid)
+        if entry is not None and entry[0] is req:
+            self._live[req.rid] = entry
+
     def _arrivals(self) -> int:
         """``Scheduler.arrival_hook``: hand over the requests that have arrived, without
         blocking; returns how many joined the scheduler."""
@@ -416,8 +438,7 @@ class EngineLoop:
                 stats["errors"] += 1
                 self._out.append((g.rid, [], None, ("error", {"message": str(e), "kind": "invalid_request"})))
                 continue
-            if self._burst and len(sch.waiting) > self._burst:  # it found at least burst_queue waiting
-                req.backlog = True
+            if mark_burst(sch, req, self._burst):  # it found at least burst_queue waiting
                 stats["burst_requests"] += 1
             self._active[g.rid] = [req, 0]
             self._added += 1
@@ -439,30 +460,26 @@ class EngineLoop:
         ``Scheduler.abort`` first commits what is in flight, which costs the next decode step
         its overlap with the previous one: fine for the odd request, not for a workload whose
         every request ends by a stop string. So while steps overlap, a request that is
-        decoding or being prefilled is not torn out: its output budget is cut to the token
-        already in flight, and the scheduler ends it at its next step the way it ends any
+        decoding or being prefilled is not torn out: its output budget is cut to end at its
+        next token (``Scheduler.cut``: the token in flight, or with stage steps the one in
+        progress), and the scheduler ends it when that token is committed, the way it ends any
         request that reaches its budget, releasing its memory on the usual path. A waiting
-        request just leaves the queue (it holds nothing). Everything else (serial decoding,
-        a prompt mid-way through a chunked prefill) goes through ``Scheduler.abort``."""
+        request just leaves the queue (it holds nothing). What ``Scheduler.cut`` refuses (serial
+        decoding, a prompt mid-way through a chunked prefill) goes through ``Scheduler.abort``."""
         hard = []
-        waiting = None
+        queued = {id(r) for r in sch.dequeue([r for r in reqs if r.finished_reason is None])}
         for req in reqs:
             if req.finished_reason is not None:
                 continue
-            if waiting is None:
-                waiting = {id(r) for r in sch.waiting}
-            if id(req) in waiting:
-                sch.waiting.remove(req)
+            if id(req) in queued:  # (also one whose depth is not decided yet: it holds nothing either)
                 req.finished_reason = "abort"
-            elif any(r is req for r in sch.auto_waiting):  # (its depth not decided yet: it holds nothing either)
-                sch.auto_waiting.remove(req)
-                req.finished_reason = "abort"
-            elif not sch.overlap or req is sch.chunked_req:
-                hard.append(req)
+                self._watch(req)  # (its end is handed over after the step)
             else:
-                p = req.sampling_params
-                p.max_new_tokens = min(p.max_new_tokens, len(req.output_ids) + 1)
-                self._cut.add(req.rid)
+                cut = sch.cut(req)  # (its budget cut, or False: torn out by ``Scheduler.abort``)
+                if cut:
+                    self._cut.add(req.rid)
+                else:
+                    hard.append(req)
         if hard:
             sch.abort(hard)
 
@@ -471,9 +488,7 @@ class EngineLoop:
         meta = {
             "prompt_tokens": len(req.origin_input_ids),
             "completion_tokens": len(req.output_ids),
-            # (a request retracted and admitted again looks its prompt and outputs up in the prefix cache: its hit
-            # may run past the prompt; cached_tokens counts prompt tokens)
-            "cached_tokens": min(req.cached_prefix_len, len(req.origin_input_ids)),
+            "cached_tokens": req.cached_prefix_len,
             "loop_schedule": req.loop_schedule(),
         }
         if req.spec_verify_steps:
@@ -497,9 +512,8 @@ class RemoteEngine:
     """
 
     def __init__(self, server_args: Any, sink: Callable[[list], None] | None = None, burst_queue: int | None = None,
-                 log_level: str = "info", gc_freeze: bool = True, warm_logits: bool = True):
+                 log_level: str = "info", gc_freeze: bool = True):
         self._args, self._burst, self._log_level, self._gc_freeze = server_args, burst_queue, log_level, gc_freeze
-        self._warm_logits = warm_logits
         self.sink = sink
         self.info: dict = {}
         self.ready = threading.Event()
@@ -526,8 +540,7 @@ class RemoteEngine:
         ctx = multiprocessing.get_context("spawn")  # never fork a process that may hold a CUDA context
         self._conn, child = ctx.Pipe()
         self._proc = ctx.Process(target=_engine_process,
-                                 args=(child, self._args, self._burst, self._log_level, self._gc_freeze,
-                                       self._warm_logits),
+                                 args=(child, self._args, self._burst, self._log_level, self._gc_freeze),
                                  name="simpleloop-engine")
         self._proc.start()
         child.close()
@@ -557,7 +570,7 @@ class RemoteEngine:
                     self._stats = payload
                     self.idles += 1
                 elif kind == "ready":
-                    self.info = payload
+                    self.info, self._stats = payload
                     self.ready.set()
                 elif kind == "error":
                     self.error = RuntimeError(payload)
@@ -618,7 +631,7 @@ class RemoteEngine:
         return self.error is None and self._proc is not None and self._proc.is_alive()
 
 
-def _engine_process(conn, server_args, burst_queue, log_level="info", gc_freeze=True, warm_logits=True) -> None:
+def _engine_process(conn, server_args, burst_queue, log_level="info", gc_freeze=True) -> None:
     """The engine process: an ``EngineLoop`` whose sink is the pipe, and the pipe's reader."""
     import signal
 
@@ -632,7 +645,7 @@ def _engine_process(conn, server_args, burst_queue, log_level="info", gc_freeze=
         with lock:
             conn.send(msg)
 
-    loop = EngineLoop(lambda: Engine(server_args), burst_queue=burst_queue, gc_freeze=gc_freeze, warm_logits=warm_logits)
+    loop = EngineLoop(lambda: Engine(server_args), burst_queue=burst_queue, gc_freeze=gc_freeze)
     loop.sink = lambda batch: send(("out", (batch, loop._stats, time.time())))
     loop.on_idle = lambda: send(("stats", loop._stats))
     loop.start()
@@ -647,7 +660,7 @@ def _engine_process(conn, server_args, burst_queue, log_level="info", gc_freeze=
             os._exit(0)
     try:
         if loop.error is None:
-            send(("ready", loop.info))
+            send(("ready", (loop.info, loop._stats)))
         while loop.error is None:  # the scheduler loop may die while this thread waits for the front
             if not conn.poll(0.5):
                 continue

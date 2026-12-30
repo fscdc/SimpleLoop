@@ -78,7 +78,7 @@ def run(engine, prompts: list[list[int]], params: dict, concurrency: int, profil
     import torch
 
     from simpleloop.managers.io_struct import SamplingParams
-    from simpleloop.managers.schedule_batch import Req
+    from simpleloop.managers.schedule_batch import Req, Unfinished
 
     sch, runner = engine.scheduler, engine.runner
     sch.args.max_running_requests = concurrency
@@ -96,7 +96,8 @@ def run(engine, prompts: list[list[int]], params: dict, concurrency: int, profil
     for r in reqs:
         sch.add_request(r)
     step, prof, undo, export = 0, None, [], 0.0
-    while not all(r.finished for r in reqs):
+    left = Unfinished(reqs)
+    while left:
         if profile and step == profile[0]:
             prof, undo = _profile_start(sch)
         if prof is not None:

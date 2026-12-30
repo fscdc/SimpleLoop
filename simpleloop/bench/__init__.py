@@ -2,7 +2,7 @@
 
 Two tracks, each with speed and accuracy suites (``python -m simpleloop.bench list``):
 
-  text        speed: throughput, serving, long-context, http, depth-mix, lflash
+  text        speed: throughput, serving, long-context, http, depth-mix, depth-sched, lflash
               accuracy: few-shot tasks through the engine at given depths (gsm8k, mmlu, hellaswag, arc)
   multimodal  speed: images (fixed batches of image prompts), http (image chat over HTTP)
               accuracy: public image benchmarks (mmmu, chartqa)

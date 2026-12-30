@@ -258,17 +258,29 @@ class ParallelGraph:
             raise
 
 
-class TPLoopRunner(LoopRunner):
-    """The loop program on every rank (``TensorParallel.run``); returns rank 0's result."""
+class TPLoopRunner:
+    """The engine's loop runner with tensor parallelism: a whole forward's loop program (``LoopRunner.run``) on every
+    rank (``TensorParallel.run``), rank 0's result returned. Its other entry points would run on rank 0 alone, so
+    they raise; a rank's program is the plain one (``rank``), which ``TensorParallel.run`` runs on each rank."""
 
     def __init__(self, tp: "TensorParallel"):
         self.tp = tp
+        self.rank = LoopRunner()
 
     def run(self, model, fb):
-        return self.tp.run(functools.partial(LoopRunner.run, self), fb)
+        return self.tp.run(self.rank.run, fb)
 
     def run_loops(self, model, fb, start, stop, state=None):
         raise NotImplementedError("loop ranges (speculative verification by depth) are not tensor-parallel")
+
+    def run_range(self, model, fb, state, start, stop):
+        raise NotImplementedError("a forward a loop at a time (prefill pieces) is not tensor-parallel")
+
+    def run_from(self, model, fb, state, start):
+        raise NotImplementedError("resuming a forward after its first loops (automatic depth) is not tensor-parallel")
+
+    def run_masked(self, model, fb, views, active):
+        raise NotImplementedError("depth graphs are not tensor-parallel")
 
 
 class TensorParallel(DeviceSet):
@@ -388,17 +400,18 @@ class TensorParallel(DeviceSet):
             logger.warning("tensor parallelism without the all-reduce kernel and without CUDA graphs: %s", why)
             return False
         from simpleloop.kernels.tp_allreduce import AllReduce
-        from simpleloop.model_executor.cuda_graph_runner import DEFAULT_MAX_BS, PREFILL_BUCKETS
+        from simpleloop.model_executor.cuda_graph_runner import PREFILL_BUCKETS, graph_max_bs
 
         args = runner.args
         hidden = int(runner.hf_config.hidden_size)
-        tokens = max(args.cuda_graph_max_bs or DEFAULT_MAX_BS, PREFILL_BUCKETS[-1], args.chunked_prefill_size or 0)
+        graph_rows = graph_max_bs(args)  # (the largest decode graph's rows)
+        tokens = max(graph_rows, PREFILL_BUCKETS[-1], args.chunked_prefill_size or 0)
         # The one-shot Lamport protocol takes decode batches and, with two ranks, partials of up to
         # LAMPORT_ROWS tokens (prefill graphs, mixed steps), where it beats the push kernel; more ranks send
         # partials from TWO_SHOT_MIN_ELEMENTS on through the two-shot kernel.
-        rows = max(args.cuda_graph_max_bs or DEFAULT_MAX_BS, FUSE_MAX_TOKENS, LAMPORT_ROWS if self.size == 2 else 0)
+        rows = max(graph_rows, FUSE_MAX_TOKENS, LAMPORT_ROWS if self.size == 2 else 0)
         # the multicast two-shot kernel: decode batches only (two ranks' prefill graphs keep the one-shot kernel)
-        mc_rows = max(args.cuda_graph_max_bs or DEFAULT_MAX_BS, FUSE_MAX_TOKENS)
+        mc_rows = max(graph_rows, FUSE_MAX_TOKENS)
         self.kernel = AllReduce(self.devices, tokens * hidden, lamport_elements=rows * hidden, mc_elements=mc_rows * hidden)
         if self.size == 2 and not self.same_gpu:
             # the overlapped all-reduce of eager forwards: an inbox per rank for its peer's partial

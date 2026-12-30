@@ -61,6 +61,8 @@ def rel_bias_attention(
         prefix = seq - n
         kv0 = 0 if window is None else max(0, prefix - window + 1)
         idx = rows[fb.req_pool_indices[i], kv0:seq]
+        if fb.pass_offsets is not None:  # (a mixed-stage forward: the request's pass in the stacked slots)
+            idx = idx + fb.pass_offsets[fam][start]
         ki = k_buf[idx].float().repeat_interleave(h // hkv, dim=1)  # [S, H, D]
         vi = v_buf[idx].float().repeat_interleave(h // hkv, dim=1)
         k_pos = torch.arange(kv0, seq, device=dev)

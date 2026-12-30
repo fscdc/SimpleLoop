@@ -3,7 +3,7 @@
 ## Running the tests
 
 ```bash
-python -m pytest -q tests                                # CPU, float32, a few minutes
+python -m pytest -q tests                                # CPU, float32, 12 minutes or more
 SIMPLELOOP_TEST_DEVICE=cuda python -m pytest -q tests   # the same suite on a GPU, plus the CUDA-only tests
 ```
 

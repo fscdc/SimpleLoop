@@ -56,6 +56,70 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 H, I, E, TOPK = 256, 128, 16, 4
 
 
+def _scratch_cleared() -> bool:
+    """Every kernel scratch tensor (``kernels.lane_scratch``: counters, the fused routing's words) is zero, as each
+    call leaves it for the next."""
+    from simpleloop import kernels
+
+    torch.cuda.synchronize()
+    return all(bool((c == 0).all()) for c in kernels._LANE_SCRATCH.values())
+
+
+def test_lane_scratch_is_one_tensor_per_lane(monkeypatch):
+    """``kernels.lane_scratch``: one zeroed tensor per name, device, shape, dtype and scratch lane (the stage graphs'
+    side stream, lane 1, runs kernels beside lane 0's: each needs counters of its own), the same one at every call. On
+    a CPU device (the capture rule needs CUDA: test_cuda_lane_scratch_users_and_capture)."""
+    from simpleloop import kernels
+
+    monkeypatch.setattr(kernels, "_LANE_SCRATCH", {})
+    a = kernels.lane_scratch("t", "cpu", (3,), torch.int32)
+    assert torch.equal(a, torch.zeros(3, dtype=torch.int32))
+    assert kernels.lane_scratch("t", torch.device("cpu"), [3], torch.int32) is a
+    with kernels.scratch_lane(1):
+        b = kernels.lane_scratch("t", "cpu", (3,), torch.int32)
+        assert kernels.lane_scratch_key("t", "cpu", (3,), torch.int32)[-1] == 1
+    others = [kernels.lane_scratch(*args) for args in (("u", "cpu", (3,), torch.int32), ("t", "cpu", (4,), torch.int32),
+                                                        ("t", "cpu", (3,), torch.int64))]
+    assert len({id(t) for t in (a, b, *others)}) == 5 == len(kernels._LANE_SCRATCH)
+    assert kernels.lane_scratch("t", "cpu", (3,), torch.int32) is a  # (lane 0 again)
+
+
+@cuda
+def test_cuda_lane_scratch_users_and_capture():
+    """The kernels' scratch is ``lane_scratch``'s: the split-K counters (``block_quant_moe``, ``split3``),
+    ``moe_align``'s expert counters, the TRT-LLM-gen routing's counters and the fused routing's words give scratch lane
+    1 tensors of their own, lane 0 the same ones every time. While a stream captures a graph, a tensor that does not
+    exist yet is not allocated (None: the callers' other paths) and one that exists is returned."""
+    from simpleloop import kernels
+    from simpleloop.kernels import block_quant_moe as BQ
+    from simpleloop.kernels import inkling_triton as K
+    from simpleloop.kernels import trtllm_moe as T
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    rows = torch.arange(16, dtype=torch.int32, device=dev)[:, None] * 8
+    ids = (rows + torch.arange(8, dtype=torch.int32, device=dev)) % 8  # 16 tokens, top-8 of 8 experts
+    assert K.align_path(ids.numel(), 16, 16, True) == "atomic"
+
+    def lane_tensors():
+        K.moe_align(ids, 16, 8)
+        align = kernels._LANE_SCRATCH[kernels.lane_scratch_key("moe_align", dev, (8,), torch.int32)]
+        return [BQ._split_counters(dev), align, T._counters(dev, 8), T._route_sync(dev, 8)]
+
+    lane0 = lane_tensors()
+    with kernels.scratch_lane(1):
+        lane1 = lane_tensors()
+    assert all(a.data_ptr() != b.data_ptr() for a, b in zip(lane0, lane1))
+    assert all(a is b for a, b in zip(lane0, lane_tensors()))
+    graph, stream, x = torch.cuda.CUDAGraph(), torch.cuda.Stream(), torch.zeros(4, device=dev)
+    with torch.cuda.graph(graph, stream=stream):
+        x.add_(1)
+        missing = kernels.lane_scratch("not_yet", dev, (4,), torch.int32)
+        found = BQ._split_counters(dev)
+    assert missing is None and found is lane0[0]
+    assert kernels.lane_scratch_key("not_yet", dev, (4,), torch.int32) not in kernels._LANE_SCRATCH
+    assert _scratch_cleared()
+
+
 def _packed(fmt, rows, cols, g, dev, E=E):
     from simpleloop.kernels.block_quant_moe import scale_atoms
     from simpleloop.models.inkling2 import ExpertWeights
@@ -713,7 +777,275 @@ def test_cuda_trtllm_fused_route_matches_three_launches(fmt, monkeypatch):
             if trial == 3:
                 negative += int((T._router_logits(x, router, None).topk(TOPK, 1).values < 0).sum())
     assert negative > 2000  # the case is really exercised
-    assert all(bool((c == 0).all()) for c in T._SYNC.values())
+    assert _scratch_cleared()
+
+
+@pytest.mark.skipif(not _trtllm_ok(), reason="TRT-LLM-gen expert GEMMs need sm_100 and FlashInfer's JIT")
+@pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
+def test_cuda_trtllm_stopped_tokens_take_no_rows(fmt, monkeypatch):
+    """``active`` (a depth graph's running rows, ``SIMPLELOOP_SKIP_UNUSED_ROWS``): a stopped token takes no expert row and
+    points its assignments at row 0, and every running token's routing and expert outputs are those without the mask
+    bit for bit (a stopped token's routing may be left uncomputed: the router GEMM's and the three launches' tiles of
+    stopped tokens only), on the fused launch (up to 64 tokens), the three launches, and the row quantizer of rows
+    that are not 32-bit words; with every token running, none, the first ones (a depth graph's prefix) and a random
+    half, twice in a row (the launch's words are cleared). Inkling 2 Mini's shapes."""
+    from simpleloop.kernels import trtllm_moe as T
+
+    hid, inter, E, TOPK = 2304, 1152, 128, 8
+    g = torch.Generator().manual_seed(3)
+    w13, w2 = _packed(fmt, 2 * inter, hid, g, "cuda", E), _packed(fmt, hid, inter, g, "cuda", E)
+    T.prepare_experts(w13)
+    T.prepare_experts(w2)
+    assert T.tune_all(w13, w2)
+    rw = (torch.randn(E, hid, generator=g) * 0.05).cuda()
+    rb = (torch.randn(E, generator=g) * 0.1).cuda()
+
+    def run(x, active, fused):
+        monkeypatch.setattr(T, "_FUSED_ROUTE", fused)
+        down, rows, (ids, wts) = T.trtllm_moe(x, rw, rb, TOPK, 8.0, w13, w2, 4.0, 25.0, return_routing=True,
+                                              active=active)
+        rows = rows.view(-1, TOPK).long()
+        return down[rows].clone(), rows, ids.clone(), wts.clone()
+
+    for tokens in (1, 2, 9, 33, 64, 65, 150, 600):
+        x = (torch.randn(tokens, hid, generator=g) * 0.7).to("cuda", torch.bfloat16)
+        odd = torch.empty(tokens, hid + 1, dtype=torch.bfloat16, device="cuda")[:, 1:]  # (rows not 32-bit words)
+        odd.copy_(x)
+        ref, _, ref_ids, ref_wts = run(x, None, True)
+        half = torch.rand(tokens, generator=g) < 0.5
+        masks = {"all": torch.ones(tokens, dtype=torch.bool), "none": torch.zeros(tokens, dtype=torch.bool),
+                 "first": torch.arange(tokens) < max(tokens // 3, 1), "half": half}
+        for kind, act in masks.items():
+            act = act.cuda()
+            for xin, fused in ((x, True), (x, True), (x, False), (odd, False)):
+                got, rows, ids, wts = run(xin, act, fused)
+                assert torch.equal(ids[act], ref_ids[act])
+                assert torch.equal(wts[act].view(torch.int32), ref_wts[act].view(torch.int32))
+                assert torch.equal(got[act].view(torch.int16), ref[act].view(torch.int16)), (tokens, kind, fused)
+                assert bool((rows[~act] == 0).all()), (tokens, kind)
+                assert rows[act].unique().numel() == int(act.sum()) * TOPK  # every running assignment its own row
+    assert _scratch_cleared()
+
+
+@pytest.mark.skipif(not _trtllm_ok(), reason="TRT-LLM-gen expert GEMMs need sm_100 and FlashInfer's JIT")
+def test_cuda_trtllm_stopped_tokens_route_from_zero_logits(monkeypatch):
+    """A stopped token's row of the router logits may be unwritten (the router GEMM skips the tiles of stopped tokens):
+    NaN there picked no expert or one past E (with an expert count that is no power of two the top-k runs over padded
+    lanes: an index past E, whose weight amax the fused launch read out of bounds). Stopped tokens are routed from
+    zero logits instead, valid experts on both routing paths, and the used tokens' routing and outputs are those
+    without NaN, bit for bit. 120 experts (EP 128)."""
+    from simpleloop.kernels import trtllm_moe as T
+
+    hid, inter, E, TOPK = 2304, 1152, 120, 8
+    g = torch.Generator().manual_seed(4)
+    w13, w2 = _packed("nvfp4", 2 * inter, hid, g, "cuda", E), _packed("nvfp4", hid, inter, g, "cuda", E)
+    T.prepare_experts(w13)
+    T.prepare_experts(w2)
+    if not T.tune_all(w13, w2):
+        pytest.skip("no TRT-LLM-gen GEMM configuration for 120 experts")
+    rw = (torch.randn(E, hid, generator=g) * 0.05).cuda()
+    rb = (torch.randn(E, generator=g) * 0.1).cuda()
+    logits = T._router_logits
+
+    def run(x, act, fused, nan):
+        monkeypatch.setattr(T, "_FUSED_ROUTE", fused)
+        monkeypatch.setattr(T, "_router_logits", lambda *a, **k: logits(*a, **k).masked_fill(~act[:, None], float("nan"))
+                            if nan else logits(*a, **k))
+        down, rows, (ids, wts) = T.trtllm_moe(x, rw, rb, TOPK, 8.0, w13, w2, 4.0, 25.0, return_routing=True,
+                                              active=act)
+        rows = rows.view(-1, TOPK).long()
+        return down[rows].clone(), ids.clone(), wts.clone()
+
+    for tokens in (9, 33, 64, 150):
+        x = (torch.randn(tokens, hid, generator=g) * 0.7).to("cuda", torch.bfloat16)
+        act = (torch.rand(tokens, generator=g) < 0.6).cuda()
+        act[0] = True
+        for fused in (True, False):
+            ref, ref_ids, ref_wts = run(x, act, fused, False)
+            got, ids, wts = run(x, act, fused, True)
+            assert torch.equal(ids[act], ref_ids[act]) and torch.equal(got[act].view(torch.int16), ref[act].view(torch.int16))
+            assert torch.equal(wts[act].view(torch.int32), ref_wts[act].view(torch.int32))
+            check = ~act
+            if not (fused and tokens <= T.FUSED_ROUTE_MAX_TOKENS):  # (three launches: a program of stopped tokens
+                prog = torch.arange(tokens, device="cuda") // T.ROUTE_TOKENS  # only writes none of their ids)
+                live = torch.zeros(int(prog.max()) + 1, dtype=torch.bool, device="cuda")
+                live[prog[act]] = True
+                check = check & live[prog]
+            assert bool(((ids[check] >= 0) & (ids[check] < E)).all()), (tokens, fused)
+    assert _scratch_cleared()
+
+
+@cuda
+def test_cuda_triton_moe_unused_rows_route_from_zero_logits():
+    """The Triton MoE paths (``quantized_moe``: Hopper, and Blackwell without the TRT-LLM-gen GEMMs; dense experts'
+    ``moe_experts``) with ``active``: a masked forward may leave the rows it does not use unwritten, and their router
+    logits NaN, which with an expert count that is no power of two the top-k turned into an expert one past E. Such
+    rows are routed from zero logits (valid experts, the route of zero logits) on every routing kernel (the fused
+    decode top-k with the row quantizer, the separate top-k of larger batches), and every used row's routing and
+    expert outputs are those of the unmasked call on finite rows, bit for bit: packed and expanded experts, both
+    formats, the fused decode routing, the swapped GEMMs and the sorted prefill GEMMs. 120 experts (EP 128), top-8."""
+    from simpleloop.kernels import block_quant_moe as Q
+    from simpleloop.kernels import inkling_triton as K
+    from simpleloop.models.inkling2 import ExpertWeights
+
+    E, TOPK = 120, 8
+    g = torch.Generator().manual_seed(5)
+    rw = (torch.randn(E, H, generator=g) * 0.05).cuda()
+    rb = (torch.randn(E, generator=g) * 0.1).cuda()
+
+    def masks(tokens):
+        act = torch.rand(tokens, generator=g) < 0.6
+        act[0] = True  # (every masked launch has a used row: ``inkling_triton.active_rows``)
+        return act.cuda()
+
+    def poisoned(x, act):
+        return x.masked_fill(~act[:, None], float("nan"))
+
+    def bits(v):
+        return v.contiguous().view(torch.int16 if v.element_size() == 2 else torch.int32)
+
+    # the top-k alone: unused rows take the route of zero logits, whatever their logits hold
+    for tokens in (2, 9, 64, 300):
+        logits = torch.randn(tokens, E, generator=g).cuda()
+        act = masks(tokens)
+        bad = poisoned(logits, act)
+        bad[~act, ::3] = 0.5  # partly NaN rows too
+        ref_ids, ref_w = K.router_topk(logits, rb, TOPK, 8.0)
+        zero_ids, zero_w = K.router_topk(torch.zeros_like(logits), rb, TOPK, 8.0)
+        ids, w = K.router_topk(bad, rb, TOPK, 8.0, act)
+        assert torch.equal(ids[act], ref_ids[act]) and torch.equal(bits(w[act]), bits(ref_w[act])), tokens
+        assert torch.equal(ids[~act], zero_ids[~act]) and torch.equal(bits(w[~act]), bits(zero_w[~act])), tokens
+        assert bool(((ids >= 0) & (ids < E)).all()), tokens
+
+    # the fused decode routing (top-k + row quantizer in one launch)
+    for fmt in ("nvfp4", "mxfp8"):
+        for values in (False, True):
+            for tokens in (2, 9, 64):
+                x = (torch.randn(tokens, H, generator=g) * 0.7).to("cuda", torch.bfloat16)
+                act = masks(tokens)
+                ref = Q.route_quantize_align(x, rw, rb, TOPK, 8.0, 16, E, fmt, values)
+                got = Q.route_quantize_align(poisoned(x, act), rw, rb, TOPK, 8.0, 16, E, fmt, values, active=act)
+                assert torch.equal(got[0][act], ref[0][act]), (fmt, values, tokens)
+                assert torch.equal(bits(got[1][act]), bits(ref[1][act])), (fmt, values, tokens)
+                assert bool(((got[0] >= 0) & (got[0] < E)).all()), (fmt, values, tokens)
+                for a, b in zip(got[4], ref[4]):  # the used rows' quantized values
+                    if a is not None and a.shape[0] == tokens:
+                        assert torch.equal(a[act], b[act]), (fmt, values, tokens)
+
+    # whole MoE calls: fused routing (<= 64 tokens), separate top-k (swapped GEMMs), sorted prefill GEMMs
+    for fmt in ("nvfp4", "mxfp8"):
+        w13, w2 = _packed(fmt, 2 * I, H, g, "cuda", E), _packed(fmt, H, I, g, "cuda", E)
+        for expanded in (False, True):
+            if expanded:
+                w13, w2 = (ExpertWeights(w.kind, Q.expand_experts(w), w.scale, w.amax, w.rcp, expanded=True)
+                           for w in (w13, w2))
+            for tokens in (2, 9, 64, 100, 300):
+                x = (torch.randn(tokens, H, generator=g) * 0.7).to("cuda", torch.bfloat16)
+                act = masks(tokens)
+                ref = Q.quantized_moe(x, rw, rb, TOPK, 8.0, w13, w2, 4.0, 25.0)
+                got = Q.quantized_moe(poisoned(x, act), rw, rb, TOPK, 8.0, w13, w2, 4.0, 25.0, active=act)
+                assert torch.equal(bits(got[act]), bits(ref[act])), (fmt, expanded, tokens)
+    w13 = (torch.randn(E, 2 * I, H, generator=g) * 0.05).to("cuda", torch.bfloat16)
+    w2 = (torch.randn(E, H, I, generator=g) * 0.05).to("cuda", torch.bfloat16)
+    for tokens in (2, 9, 64, 300):  # dense experts: 16- and 64-row blocks
+        x = (torch.randn(tokens, H, generator=g) * 0.7).to("cuda", torch.bfloat16)
+        act = masks(tokens)
+        ref = K.moe_experts(x, rw, rb, TOPK, 8.0, w13, w2, 4.0, 25.0)
+        got = K.moe_experts(poisoned(x, act), rw, rb, TOPK, 8.0, w13, w2, 4.0, 25.0, active=act)
+        assert torch.equal(bits(got[act]), bits(ref[act])), tokens
+    assert _scratch_cleared()  # (no expert counted past E)
+
+
+_GREEN_ROUTE = r"""
+import sys
+import torch
+sys.path.insert(0, "tests")
+from test_block_quant import _packed
+from simpleloop.kernels import scratch_lane
+from simpleloop.kernels import triton_ops as T_OPS
+from simpleloop.kernels import trtllm_moe as T
+from torch.cuda.green_contexts import GreenContext
+
+hid, inter, E, TOPK = 2304, 1152, 128, 8
+g = torch.Generator().manual_seed(3)
+w13, w2 = _packed("nvfp4", 2 * inter, hid, g, "cuda", E), _packed("nvfp4", hid, inter, g, "cuda", E)
+T.prepare_experts(w13)
+T.prepare_experts(w2)
+assert T.tune_all(w13, w2)
+rw = (torch.randn(E, hid, generator=g) * 0.05).cuda()
+rb = (torch.randn(E, generator=g) * 0.1).cuda()
+launched = []  # (whether the fused launch ran, its kernel's programs per SM)
+fits = T_OPS.cooperative_fits
+
+
+def recorded(n, dev, compiled):
+    launched.append((fits(n, dev, compiled), T_OPS._blocks_per_sm(compiled())))
+    return launched[-1][0]
+
+
+T_OPS.cooperative_fits = recorded
+for sms in (8, 16):
+    green = GreenContext(num_sms=sms)
+    stream = green.Stream()
+    for tokens in (24, 32, 48, 64):
+        x = (torch.randn(tokens, hid, generator=g) * 0.7).to("cuda", torch.bfloat16)
+        act = torch.rand(tokens, generator=g).cuda() < 0.8
+
+        def run():
+            return T.trtllm_moe(x, rw, rb, TOPK, 8.0, w13, w2, 4.0, 25.0, active=act)
+
+        def used(out):  # (the used tokens' expert outputs, by assignment)
+            down, rows = out
+            return down[rows.view(-1, TOPK)[act].long()].clone()
+
+        ref = used(run())
+        with scratch_lane(1, green.sm_count):  # (as the stage graphs' side lane: its warm-up, then the capture)
+            with torch.cuda.stream(stream):
+                eager = run()
+            stream.synchronize()
+            eager = used(eager)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                got = run()
+        with torch.cuda.stream(stream):
+            graph.replay()
+        stream.synchronize()
+        assert torch.equal(eager.view(torch.int16), ref.view(torch.int16)), (sms, tokens)
+        assert torch.equal(used(got).view(torch.int16), ref.view(torch.int16)), (sms, tokens)
+        print("ok", sms, tokens, *launched[-1], flush=True)
+"""
+
+
+@pytest.mark.skipif(not _trtllm_ok(), reason="TRT-LLM-gen expert GEMMs need sm_100 and FlashInfer's JIT")
+def test_cuda_trtllm_fused_route_on_a_small_green_context_finishes():
+    """The fused routing launch is cooperative: its programs (one per token) spin until all have arrived, so all must be
+    resident at once. With a used-row mask it takes 141 registers per thread: 3 programs per SM. On a green context of 8
+    or 16 SMs (``stage_side_sms``, its side lane: ``scratch_lane(1, sms)``) 24 to 64 tokens run eagerly and as a graph
+    captured there (it hung at its replay where 3 per SM do not hold the tokens: 8 SMs x 32, 16 SMs x 64), the fused
+    launch where its programs fit, else the three launches: the expert outputs of the used tokens bit for bit those on
+    every SM. In a subprocess, under a timeout (a hang fails the test)."""
+    import os
+    import subprocess
+    import sys
+
+    try:
+        from torch.cuda import green_contexts
+
+        green_contexts.GreenContext(num_sms=8).Stream()
+    except Exception as e:  # noqa: BLE001 - no green contexts here (driver, cuda-bindings)
+        pytest.skip(f"no green contexts: {e}")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        out = subprocess.run([sys.executable, "-c", _GREEN_ROUTE], capture_output=True, text=True, timeout=600,
+                             cwd=root)
+    except subprocess.TimeoutExpired as e:
+        pytest.fail(f"no result in 600 s (hung): {e.stdout}")
+    assert out.returncode == 0, out.stderr[-3000:]
+    lines = [line.split() for line in out.stdout.splitlines() if line.startswith("ok")]
+    assert len(lines) == 8
+    fused = {(int(s), int(t)): (f == "True", int(b)) for _, s, t, f, b in lines}
+    assert all(f == (t <= b * s) for (s, t), (f, b) in fused.items()), fused
+    assert not all(f for f, _ in fused.values()), fused  # (B200: 3 per SM, the fused launch where t <= 3 sms)
 
 
 @pytest.mark.skipif(not _trtllm_ok(), reason="TRT-LLM-gen expert GEMMs need sm_100 and FlashInfer's JIT")
@@ -794,7 +1126,7 @@ def test_cuda_trtllm_route_packed_changes_nothing(fmt, monkeypatch):
                 if router is tied_w:
                     ties += int(((ref[1] == 5) | (ref[1] == 41) | (ref[1] == 100)).sum())
     assert ties > 0  # the tied experts were picked
-    assert all(bool((c == 0).all()) for c in T._SYNC.values())
+    assert _scratch_cleared()
 
 
 def _offsets_reference(counts, tile, ctas, ntp):
@@ -916,7 +1248,9 @@ def test_cuda_moe_row_kernels_match_the_block_layout(fmt, tokens):
     x = x.to(torch.bfloat16)
     x.view(torch.int16)[6, 1::17] = -64  # 0xFFC0: a negative NaN (conversions canonicalize the sign)
     x = x.to(dev)
-    ids, gam, rank, start, tiles, ctas = T.route(x, torch.randn(e, hid, generator=g).to(dev), None, top_k, 1.0, e, tile)
+    logits = T._router_logits(x, torch.randn(e, hid, generator=g).to(dev), None)
+    ctas = T.max_ctas(tk, tile, e)
+    ids, gam, rank, start, tiles = T.route(logits, None, top_k, 1.0, e, tile, ctas)
     rows = ctas * tile
     w_amax = (torch.rand(e, generator=g) * 2 + 1).to(dev)
     w_rcp = torch.tensor([1 / (2.5 * 1536)], device=dev)

@@ -28,24 +28,6 @@ from .common import OURS
 from .workloads import workload_label
 
 ENGINE_NAMES = {OURS: "ours", "vllm": "vLLM", "sglang": "SGLang"}
-# per suite: the tables (metric, title, metric shown in parentheses, cell fields), in order
-TABLES = {
-    "throughput": [("decode_tok_s", "Decode tok/s (ITL ms)", "itl_ms", None),
-                   ("prefill_tok_s", "Prefill tok/s", None, None),
-                   ("output_tok_s", "Output tok/s", None, None)],
-    "serving": [("output_tok_s", "Output tok/s", None, None),
-                ("ttft_p50_ms", "TTFT p50 ms (p99)", "ttft_p99_ms", None),
-                ("itl_p50_ms", "ITL p50 ms (p99)", "itl_p99_ms", None)],
-    "http": [("output_tok_s", "Output tok/s over HTTP", None, None),
-             ("ttft_p50_ms", "TTFT p50 ms (p99) over HTTP", "ttft_p99_ms", None),
-             ("itl_p50_ms", "ITL p50 ms (p99) over HTTP", "itl_p99_ms", None)],
-    "long_context": [("ttft_max_ms", "Time to the last first token, ms", None, None),
-                     ("itl_steady_ms", "Steady inter-token latency, ms", None, None)],
-    "images": [("prefill_prompts_s", "Prefill prompts/s (tok/s)", "prefill_tok_s", None),
-               ("decode_tok_s", "Decode tok/s (ITL ms)", "itl_ms", None)],
-    "depth_mix": [("wall_ms", "Decode step ms", None, None)],
-    "tasks": [("score", "Accuracy, %", None, None)],
-}
 _LATENCY_ONLINE = ("ttft_p50_ms", "itl_p50_ms")
 
 
@@ -239,7 +221,7 @@ def table(rows: list[dict], suite: registry.Suite, metric: str, title: str, pare
 
     prev_model = None
     for key in sorted(grid, key=lambda k: tuple((0, x) if isinstance(x, (int, float)) else (1, str(x)) for x in k)):
-        model = key[0]
+        model = key[0] or "?"
         out = [model if model != prev_model else "", *[_cell(x) for x in key[1:]]]
         prev_model = model
         for g in gpus:
@@ -285,7 +267,7 @@ def render(records: list[dict], suites: list[str] | None = None, baseline: str =
         if suites and name not in suites and suite.record_name not in suites:
             continue
         rows = [r for r in by.get(key, []) if r.get("track", track) == track]
-        for metric, title, paren, _ in TABLES.get(key, []):
+        for metric, title, paren in suite.tables:
             t = table(rows, suite, metric, title, paren, baseline)
             if t:
                 parts.append(t)
@@ -301,7 +283,10 @@ def main(argv=None) -> None:
     p.add_argument("--gpu", default=None, help="the GPU of records that do not name one")
     p.add_argument("--out", default=None, help="write the markdown here (default: print it)")
     a = p.parse_args(argv)
-    text = render(schema.read(a.files), a.suite, a.baseline, a.gpu)
+    records = schema.read(a.files)
+    text = render(records, a.suite, a.baseline, a.gpu)
+    if not text:
+        raise SystemExit(f"no table: none of the {len(records)} records has a value of a table of the suites asked for")
     if a.out:
         with open(a.out, "w") as f:
             f.write(text)

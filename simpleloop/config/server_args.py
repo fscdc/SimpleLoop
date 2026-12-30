@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+# ``depth_schedule``'s values (loop/stage.py)
+SYNC, CARRY = "sync", "carry"
+
 
 @dataclass
 class ServerArgs:
@@ -26,7 +29,8 @@ class ServerArgs:
     # Windowed KV families (sliding-window KV, short-conv state) keep rows only for the
     # positions a later query reads, in pools of their own. None: each windowed pool holds
     # max_running_requests full windows plus two prefill chunks, capped at 60% of the KV
-    # memory; a float: each windowed pool has this fraction of the full-KV pool's tokens.
+    # memory; a float: each windowed pool has this fraction of the full-KV pool's tokens. Never fewer
+    # rows than one long prompt needs (``ModelRunner.least_window_rows``).
     windowed_kv_ratio: float | None = None
     # Allocate windowed slots for every token, like full-attention ones (A/B checks).
     disable_windowed_kv: bool = False
@@ -79,7 +83,9 @@ class ServerArgs:
     # runs on a CUDA stream of its own, beside the decode steps: it starts at once instead of
     # behind the decode step in flight, and the decoding requests keep stepping (more
     # slowly) instead of waiting for it. Needs overlap scheduling and prefill graphs; other
-    # prompts (cache hits, long ones) and models with state slots take the slots above.
+    # prompts (cache hits, long ones) take the slots above. Models with state slots use it only
+    # when asked for (True), else the slots: there it trades first tokens for the end-to-end
+    # time (docs/user_guide/kv_cache.md).
     # None (the default): by GPU, resolved once at start-up (ModelRunner): on for compute
     # capability 10.0 or newer (B200: every measured cell gains), off otherwise (H200: it buys
     # first tokens and the longest gaps for 2-3% of the decoding requests' speed with short
@@ -117,8 +123,8 @@ class ServerArgs:
     # decode step: one forward for the prompt and one token of every decoding request, so the
     # decoding requests wait for that forward and not for a prefill and a decode step. None
     # (the default): on GPUs of compute capability 9 or newer where the side stream is not
-    # used: on H200-class GPUs for every model, on B200-class GPUs for models that cannot use
-    # the side stream (state slots: Inkling 2 Mini); Dory- or Nanbeige-like models keep the
+    # used: on H200-class GPUs for every model, on B200-class GPUs for models that keep the side
+    # stream off unless asked for (state slots: Inkling 2 Mini); Dory- or Nanbeige-like models keep the
     # side stream there, which gives first tokens sooner. True: on any GPU, also in place of
     # the side stream; False: never. Mixed graphs are captured only where used.
     prefill_mixed_step: bool | None = None
@@ -162,11 +168,17 @@ class ServerArgs:
     # decode step goes right behind it instead of behind the next one as well.
     decode_late_commit: bool = True
     # Refills. With prefill first while requests decode (a backlog, a burst), a prefill step
-    # waits until it can take at least this many requests (or every waiting one): requests
+    # waits until it can take at least this many requests (or every waiting one, or for a bounded
+    # time: ``scheduler._RefillGate``): requests
     # that end one by one (variable lengths, stop tokens) then free slots that are refilled
     # in batches, not by one small prefill step each, which would stall every decoding
     # request. None: max_running_requests // 8 from a bound of 128, else 1; 1: refill at once.
     prefill_refill_min: int | None = None
+    # The order in which the requests of one ``Engine.generate`` call are queued. "given": the call's. "longest": the most
+    # decode work first (max_new_tokens times one more than the depth's passes: Engine._queue_order), as its outputs return together: the last requests of a
+    # batch then end at about the same time, where long ones admitted late decode on in a nearly empty batch. Where outputs
+    # end at a stop token long before max_new_tokens, only the depths tell the requests apart.
+    batch_order: str = "given"
 
     # ---- loops ----
     # Server default depth; None -> checkpoint default. Requests may override within
@@ -186,6 +198,36 @@ class ServerArgs:
     kv_policy: str | None = None
     # Research escape hatch: allow depths/policies the checkpoint was not trained with.
     allow_untrained_loop_config: bool = False
+    # Decode steps of batches that mix depths (loop/stage.py). "sync": every row runs to the batch's deepest
+    # depth, the shallower ones masked (depth graphs). "carry": each row runs passes of its own, its pass counter
+    # carried over from step to step, and a row that ends its token starts its next one (token boundaries:
+    # stage_boundaries). One GPU, models with mixed-stage loop passes (Inkling 2 / TML-d24-varloop), no speculative
+    # decoding. The four options are checked and resolved together at start-up (config/settings.py
+    # resolve_depth_schedule); what each buys: docs/user_guide/loop_depth.md.
+    depth_schedule: str = SYNC
+    # With "carry": each token boundary's codas, sampling and next preludes run on a second CUDA stream beside the
+    # next loop pass, and a request whose token ends at a boundary inside a step idles that pass (loop/stage.py
+    # plan_step's lag); a step then runs the rest of the boundaries' cycle. Batches whose depths gain more on one stream
+    # run there (choose_cycle). None (the default): on with "carry" where the stage graphs run (CUDA graphs on a CUDA
+    # device), else off. True: on (a stage step that no stage graph serves runs the same plan eagerly, on one stream; a
+    # warning where none can); False: off.
+    stage_side_stream: bool | None = None
+    # With "carry": token boundaries (the codas, LM head and sampling of the tokens that end, the preludes of those
+    # that start) per D loop passes, D the batch's deepest depth, evenly spaced (loop/stage.py cycle_segments). A
+    # request of depth D passes that many per token (each costs about a loop pass) and a shallower one ends at most
+    # that many tokens per D passes; a batch whose depths gain nothing from them runs one (choose_cycle). "auto": as many
+    # as make the mean time per token of the batch's requests the shortest (more for a batch of mostly shallow ones). 1:
+    # sync steps only (depth_schedule becomes "sync"); None: a boundary after every pass.
+    stage_boundaries: int | str | None = 2
+    # With stage_side_stream: the side stream's graphs on a green context of this many SMs (CUDA 12.8+ driver and the
+    # cuda-bindings package), so that the loop pass beside them keeps the other SMs: both streams' kernels are sized to
+    # fill the GPU alone. The same values, and the same kernels but where a cooperative launch does not fit those SMs
+    # (the TRT-LLM-gen MoE's fused routing of more tokens than they hold at once: its three launches instead). None:
+    # 65% of the SMs in whole groups of 8 (every SM where green contexts are not available); 0:
+    # every SM. A count needs the side stream on, at most the device's, and one that green contexts give exactly (they
+    # come in groups of SMs: 8 on a B200). With stage_boundaries=1 (sync steps only) both side-stream options do
+    # nothing (a warning).
+    stage_side_sms: int | None = None
 
     # ---- kernels ----
     # "auto": flashinfer on CUDA fp16/bf16 when installed, else torch_native (reference).
@@ -194,20 +236,21 @@ class ServerArgs:
     disable_fused_kernels: bool = False
     # Decode-step CUDA graphs (needs a backend with supports_cuda_graph).
     disable_cuda_graph: bool = False
-    cuda_graph_max_bs: int | None = None  # default: min(max_running_requests, 256)
+    cuda_graph_max_bs: int | None = None  # default: max_running_requests (256 at most with speculative decoding)
     # Single-request prefill graphs (fresh prompts up to 4096 tokens, see CudaGraphRunner).
     disable_prefill_graph: bool = False
     # Where requests may run several depths on one device, start-up captures the prefill and depth graphs of every depth
     # they may run (depth_graph.startup_other_depths). None (the default): for a checkpoint's trained range of at most 4
     # depths (Ouro, Dory with max_loops 4), not with allow_untrained_loop_config, for more depths or for a model whose
-    # graphs are costly to capture (Inkling's coarse_graph_buckets); True / False: as given. Off: those graphs are
-    # captured on first use while serving. Does nothing with a layer split, tensor parallelism,
+    # graphs are costly to capture (Inkling's coarse_graph_buckets); True / False: as given. Off: a prompt of another
+    # depth captures its prefill graph on first use while serving, and a decode batch without its graph replays a
+    # deeper depth graph of its size until its own capture pays (DepthGraphs.stand_in). Does nothing with a layer split, tensor parallelism,
     # SIMPLELOOP_DEPTH_GRAPHS=0 or speculative decoding (a warning says so where it is set).
     cuda_graph_other_depths: bool | None = None
     # This captures their decode graphs too (and implies cuda_graph_other_depths): nothing is captured while serving
     # requests of other depths, for a longer start-up (CudaGraphRunner). Off: a batch of one other depth replays the
-    # depth graph of its size, or captures a decode graph on first use (without warm-up runs where a graph of its size and
-    # two loops or more has run its kernels). Does nothing where cuda_graph_other_depths cannot apply (a warning says so).
+    # depth graph of its size, or a deeper one until its own decode graph pays (DepthGraphs.stand_in). Does nothing where
+    # cuda_graph_other_depths cannot apply (a warning says so).
     cuda_graph_all_depths: bool = False
     # Chunk graphs: a prefill forward of several requests, or of one behind KV already cached, padded to a
     # token and a request bucket and replayed as a CUDA graph (model_executor/chunk_graph.py). None (the
@@ -289,5 +332,19 @@ class ServerArgs:
             raise ValueError(f"swiglu_math must be 'auto', 'exact' or 'approx', got {self.swiglu_math!r}")
         if self.prefill_pack_tokens is not None and self.prefill_pack_tokens <= 0:
             raise ValueError("prefill_pack_tokens must be positive")
+        # (each option's own values; how they combine, and with the engine: config/settings.py resolve_depth_schedule)
+        if self.batch_order not in ("given", "longest"):
+            raise ValueError(f"batch_order must be 'given' or 'longest', got {self.batch_order!r}")
+        if self.depth_schedule not in (SYNC, CARRY):
+            raise ValueError(f"depth_schedule must be {SYNC!r} or {CARRY!r}, got {self.depth_schedule!r}")
+        if isinstance(self.stage_boundaries, str) and self.stage_boundaries.isdecimal():  # (a flag arrives as text)
+            self.stage_boundaries = int(self.stage_boundaries)
+        if self.stage_boundaries not in (None, "auto") and (
+                type(self.stage_boundaries) is not int or self.stage_boundaries < 1):
+            raise ValueError(f"stage_boundaries must be an integer >= 1, 'auto' or None, got {self.stage_boundaries!r}")
+        if self.stage_side_stream not in (None, True, False):
+            raise ValueError(f"stage_side_stream must be True, False or None, got {self.stage_side_stream!r}")
+        if self.stage_side_sms is not None and (type(self.stage_side_sms) is not int or self.stage_side_sms < 0):
+            raise ValueError(f"stage_side_sms is a count of SMs (an integer; 0: every SM), got {self.stage_side_sms!r}")
         if self.state_checkpoint_stride < 0 or self.state_dense_tokens < 0:
             raise ValueError("state_checkpoint_stride and state_dense_tokens must be >= 0")

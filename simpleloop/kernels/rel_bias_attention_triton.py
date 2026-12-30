@@ -18,7 +18,8 @@ import torch
 import triton
 import triton.language as tl
 
-from simpleloop.kernels.triton_ops import _pdl_wait, _prefetch_l2, _round_to, pdl
+from simpleloop.kernels.triton_ops import _pdl_wait, _prefetch_l2, _round_to, cdiv, next_power_of_2, pdl
+from simpleloop.utils.device import cuda_major
 
 
 @triton.jit
@@ -120,9 +121,9 @@ def rel_bias_attention_fwd(
     if max_q_len <= 16:
         block_m, block_n, warps, stages = 16, 64, 4, 2
     else:
-        block_m = 64 if torch.cuda.get_device_capability(q.device)[0] >= 10 else 128
+        block_m = 64 if cuda_major(q.device) >= 10 else 128
         block_n, warps, stages = 128, 8, 3
-    grid = (kv_pos0.numel(), triton.cdiv(max_q_len, block_m), h)
+    grid = (kv_pos0.numel(), cdiv(max_q_len, block_m), h)
     _rel_attn_fwd[grid](
         q, k_buf, v_buf, out, tab, sinks, gate if gate is not None else q,
         kv_indices, kv_indptr, kv_pos0, q_indptr, q_pos0,
@@ -281,9 +282,9 @@ def gather_kv_rows(k_buf: torch.Tensor, v_buf: torch.Tensor, kv_indices: torch.T
     vc = torch.empty_like(kc)
     assert k_buf.stride(1) == v_buf.stride(1) == d and k_buf.stride(2) == v_buf.stride(2) == 1
     sms = torch.cuda.get_device_properties(k_buf.device).multi_processor_count
-    grid = (max(1, min(triton.cdiv(rows, GATHER_ROWS), 4 * sms)),)
+    grid = (max(1, min(cdiv(rows, GATHER_ROWS), 4 * sms)),)
     _gather_rows_kernel[grid](k_buf, v_buf, kc, vc, kv_indices, kv_indptr, kv_indptr.numel() - 1, rows, k_buf.stride(0),
-                              v_buf.stride(0), ROW=hkv * d, ROWP=triton.next_power_of_2(hkv * d), BR=GATHER_ROWS,
+                              v_buf.stride(0), ROW=hkv * d, ROWP=next_power_of_2(hkv * d), BR=GATHER_ROWS,
                               ZPAD=GATHER_ZERO_ROWS, num_warps=8)
     return kc, vc
 
@@ -304,7 +305,8 @@ def _gathered_kv(k_buf, v_buf, kv_indices, kv_indptr, kv_rows):
 # groups of consecutive requests (``kv_groups``), each a call of its own with the whole batch's kernel and query bound:
 # every request's programs and so its output are those of the whole call, and a group never gathers more than
 # ``gather_limit`` rows or, alone, one request of the engine's longest context (which the engine must hold anyway).
-# Fresh batches (keys = their tokens) and static tables (chunk graphs, ``kv_rows``) never exceed it.
+# Fresh batches (keys = their tokens) and static tables (chunk graphs, ``kv_rows``) never exceed it (a fresh batch may run in
+# groups for its bias table: ``STAG_TABLE_MAX_BYTES``).
 # 1M rows (4 GiB of K and V at Inkling 2 Mini's 8 x 128 bf16 heads): what one request of its default 1M context
 # gathers; at 2^18 the prefix cell's batches of 8 requests behind a 32k prefix (264k keys) were split for nothing.
 GATHER_MAX_ROWS = int(os.environ.get("SIMPLELOOP_GATHER_MAX_ROWS", str(1 << 20)))
@@ -316,19 +318,28 @@ def gather_limit(context_len: int) -> int:
     return max(GATHER_MAX_ROWS, context_len)
 
 
-def kv_groups(kv_lens: list[int], q_lens: list[int], limit: int) -> list[tuple[int, int, int, int, int, int]] | None:
-    """Consecutive requests [r0, r1) whose keys add up to at most ``limit`` (a request with more keys: a group of its
-    own), with their key range [k0, k1) and query range [t0, t1) in the batch's tables, in order; None when the whole
-    batch fits."""
-    if sum(kv_lens) <= limit:
+def query_blocks(q_lens) -> int:
+    """Blocks of 128 queries that requests of ``q_lens`` queries take on the staggered kernel (none is shared)."""
+    return sum(-(-n // 128) for n in q_lens)
+
+
+def kv_groups(kv_lens: list[int], q_lens: list[int], limit: int,
+              max_blocks: int | None = None) -> list[tuple[int, int, int, int, int, int]] | None:
+    """Consecutive requests [r0, r1) whose keys add up to at most ``limit`` and whose queries take at most ``max_blocks``
+    ``query_blocks`` (None: any number; a request with more of either: a group of its own), with their key range [k0, k1)
+    and query range [t0, t1) in the batch's tables, in order; None when the whole batch fits."""
+    if max_blocks is None:
+        max_blocks = query_blocks(q_lens)
+    if sum(kv_lens) <= limit and query_blocks(q_lens) <= max_blocks:
         return None
-    out, r0, k0, t0, k, t = [], 0, 0, 0, 0, 0
+    out, r0, k0, t0, k, t, blocks = [], 0, 0, 0, 0, 0, 0
     for i, (n, m) in enumerate(zip(kv_lens, q_lens)):
-        if i > r0 and k + n - k0 > limit:
+        if i > r0 and (k + n - k0 > limit or blocks + query_blocks([m]) > max_blocks):
             out.append((r0, i, k0, k, t0, t))
-            r0, k0, t0 = i, k, t
+            r0, k0, t0, blocks = i, k, t, 0
         k += n
         t += m
+        blocks += query_blocks([m])
     out.append((r0, len(kv_lens), k0, k, t0, t))
     return out
 
@@ -345,13 +356,13 @@ def group_tables(tables: dict, r0: int, r1: int, k0: int, k1: int, t0: int) -> d
 
 
 def prefill_in_groups(call, tables: dict, kv_lens: list[int], q_lens: list[int], limit: int, cache: dict | None,
-                      key=None) -> torch.Tensor:
+                      key=None, max_blocks: int | None = None) -> torch.Tensor:
     """``call(rows, tables, kv_lens, cache)``: a prefill attention call over the query rows ``rows`` (a slice; None:
     every row) of the requests of ``tables`` (their key counts, a scratch dict for the kernels' per-batch maps)
-    returning those rows' output. The whole batch in one call when its keys fit ``limit``; else one call per group
-    of ``kv_groups``, written into one output. ``cache``: the forward batch's scratch dict, which keeps each group's
-    tables and scratch under (``key``, group) for the batch's other layers."""
-    groups = kv_groups(kv_lens, q_lens, limit)
+    returning those rows' output. The whole batch in one call when its keys fit ``limit`` and its queries
+    ``max_blocks``; else one call per group of ``kv_groups``, written into one output. ``cache``: the forward batch's
+    scratch dict, which keeps each group's tables and scratch under (``key``, group) for the batch's other layers."""
+    groups = kv_groups(kv_lens, q_lens, limit, max_blocks)
     if groups is None:
         return call(None, tables, kv_lens, cache)
     out = None
@@ -360,7 +371,7 @@ def prefill_in_groups(call, tables: dict, kv_lens: list[int], q_lens: list[int],
         if cache is not None and ck in cache:
             sub, scratch = cache[ck]
         else:
-            sub, scratch = group_tables(tables, r0, r1, k0, k1, t0), {}
+            sub, scratch = dict(group_tables(tables, r0, r1, k0, k1, t0), q_blocks=query_blocks(q_lens[r0:r1])), {}
             if cache is not None:
                 cache[ck] = (sub, scratch)
         part = call(slice(t0, t1), sub, kv_lens[r0:r1], scratch)
@@ -415,7 +426,7 @@ def tma_prefill_ok(q: torch.Tensor, k_buf: torch.Tensor, gate: torch.Tensor | No
         return False
     if max_q_len < TMA_PREFILL_MIN_QUERIES or os.environ.get("SIMPLELOOP_TMA_PREFILL", "1") == "0":
         return False
-    return torch.cuda.get_device_capability(q.device)[0] in TMA_PREFILL_TILES and q.shape[-1] % 16 == 0 \
+    return cuda_major(q.device) in TMA_PREFILL_TILES and q.shape[-1] % 16 == 0 \
         and q.is_contiguous()
 
 
@@ -435,7 +446,7 @@ def rel_bias_attention_prefill(
 
     t, h, d = q.shape
     hkv = k_buf.shape[1]
-    cap = torch.cuda.get_device_capability(q.device)[0]
+    cap = cuda_major(q.device)
     bm, bn, warps, stages = TMA_PREFILL_TILES[cap]
     pf = TMA_PREFILL_PREFETCH if cap == 10 and tab.element_size() == 2 else 0
     pfn, ln = (pf + 1) * bn // 64 + 1, bn // 64 + 1  # prefetched addresses per row: before the loop, in it
@@ -444,7 +455,7 @@ def rel_bias_attention_prefill(
     qd = TensorDescriptor.from_tensor(q.view(t, h * d), [bm, d])
     kd = TensorDescriptor.from_tensor(kc.view(-1, hkv * d), [bn, d])
     vd = TensorDescriptor.from_tensor(vc.view(-1, hkv * d), [bn, d])
-    nb, mbs = kv_pos0.numel(), triton.cdiv(max_q_len, bm)
+    nb, mbs = kv_pos0.numel(), cdiv(max_q_len, bm)
     flat = kv_rows is not None
     blocks = _block_map(cache, cache_key, q_indptr, nb, mbs, bm, t) if flat else q_indptr
     grid = (h, blocks.numel()) if flat else (nb, mbs, h)
@@ -452,7 +463,7 @@ def rel_bias_attention_prefill(
         qd, kd, vd, tab, out, sinks, gate, q_indptr, kv_indptr, kv_pos0, q_pos0,
         out.stride(0), tab.stride(0), tab.stride(1), sinks.stride(0), gate.stride(0), scale, tab.shape[-1],
         GROUP=h // hkv, D=d, BLOCK_M=bm, BLOCK_N=bn, WINDOW=window or 0, PF=pf, PFN=pfn,
-        PFP=triton.next_power_of_2(pfn), LN=ln, LNP=triton.next_power_of_2(ln), BlockMap=blocks, MBS=mbs, FLAT=flat,
+        PFP=next_power_of_2(pfn), LN=ln, LNP=next_power_of_2(ln), BlockMap=blocks, MBS=mbs, FLAT=flat,
         num_warps=warps, num_stages=stages, **pdl(q),
     )
     return out
@@ -515,19 +526,33 @@ def stag_proj(proj: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tens
 
 
 STAG_SLOT = 136  # table rows per block of 128 queries: the block's rows and up to 8 rows of shift
+# The table holds the extent's distances for every head and row, however few keys a request has, and a request takes whole
+# blocks: with rows for any split of its tokens, a 16384-token forward of 170 prompts of 64-128 tokens wrote one of 2.0 GiB, one
+# of 256 requests 2.4 (Inkling 2 Mini / TML, 24 heads), and ran out of memory beside a KV pool of the default size (B200).
+# It has the rows of the batch's own blocks (``q_blocks``), and a batch whose blocks need more than this runs in groups of
+# requests (``prefill_in_groups``: the same bits). 1 GiB: what 16384 tokens of prompts of 1024 (0.85) and a few shorter ones
+# take. The far-key split (``rel_bias_attention_prefill_far``) runs whole whatever its band's table takes: a group may take
+# another path there (``_far_dense``). Static tables keep rows for any split, whole.
+STAG_TABLE_MAX_BYTES = 1 << 30
+
+
+def stag_max_blocks(heads: int, stag: torch.Tensor) -> int:
+    """The query blocks whose staggered table (bf16, ``heads`` x ``STAG_SLOT`` rows each) fits ``STAG_TABLE_MAX_BYTES``."""
+    return max(1, STAG_TABLE_MAX_BYTES // (2 * heads * STAG_SLOT * (stag.shape[-1] + 1)))
 
 
 def stag_rows(q_indptr: torch.Tensor, q_pos0: torch.Tensor, kv_pos0: torch.Tensor, t: int, extent: int,
-              window: int | None, max_q_len: int, block_m: int = 128):
+              window: int | None, max_q_len: int, block_m: int = 128, q_blocks: int | None = None):
     """The table's rows for a batch, computed on the GPU (no host sync): (token of every row,
     int32 [TP]; the largest distance its query can use, below the extent, int32 [TP]; the first
     row of every (request, query block), int32 [B * MB] with MB = cdiv(max_q_len, block_m); TP).
     Query block (b, m) owns the rows [136 s, 136 s + 136) of its slot s; its first query sits at
     row 136 s + r, r = (first query position - first key of its first key block - extent) mod 8,
-    which puts every bias tile of the block at a multiple of 8 values (see above)."""
+    which puts every bias tile of the block at a multiple of 8 values (see above). ``q_blocks``: the slots, where the
+    host knows the requests' queries (``query_blocks``); None: enough for any."""
     nb = kv_pos0.numel()
     dev = kv_pos0.device
-    mbs = triton.cdiv(max_q_len, block_m)
+    mbs = cdiv(max_q_len, block_m)
     q0 = q_indptr[:nb].long()
     lens = q_indptr[1 : nb + 1].long() - q0
     qp, kp = q_pos0[:nb].long(), kv_pos0.long()
@@ -539,7 +564,7 @@ def stag_rows(q_indptr: torch.Tensor, q_pos0: torch.Tensor, kv_pos0: torch.Tenso
     cum = torch.cumsum(nblk, 0)
     slot = (cum - nblk)[:, None] + mb[None, :]  # blocks past a request's last are never read
     row_start = (STAG_SLOT * slot + res).flatten().int()
-    tp = STAG_SLOT * (t // block_m + nb + 1)  # slots enough for any split of t queries into nb requests
+    tp = STAG_SLOT * (q_blocks or t // block_m + nb + 1)  # (enough for any split of t queries into nb requests)
     x = torch.arange(tp, device=dev)
     s_of_x = x // STAG_SLOT
     bx = torch.bucketize(s_of_x, cum, right=True).clamp_(max=nb - 1)
@@ -703,7 +728,7 @@ def stag_dense_kv_ok(t: int, fresh: bool, device) -> bool:
     for ``rel_bias_attention_prefill_stag``'s ``kv_dense``: a batch without cached prefixes (``fresh``) that
     takes the staggered path (``stag_prefill_ok`` decides; if it then does not, the copy goes unused)."""
     return (fresh and STAG_DENSE_KV and t >= STAG_MIN_TOKENS and os.environ.get("SIMPLELOOP_STAG_BIAS", "1") != "0"
-            and torch.cuda.get_device_capability(device)[0] in STAG_ARCHS)
+            and cuda_major(device) in STAG_ARCHS)
 
 
 def stag_prefill_ok(q: torch.Tensor, k_buf: torch.Tensor, gate: torch.Tensor | None, max_q_len: int,
@@ -720,7 +745,7 @@ def stag_prefill_ok(q: torch.Tensor, k_buf: torch.Tensor, gate: torch.Tensor | N
     tp = STAG_SLOT * (t // 128 + num_reqs + 1)
     if (h * tp + 8 * STAG_TABLE_TILE[0] + 2 * TMA_PREFILL_TILES[10][0] + 8) * (stag.shape[-1] + 1) >= 2**31:
         return False
-    return (torch.cuda.get_device_capability(q.device)[0] in STAG_ARCHS and q.dtype == torch.bfloat16
+    return (cuda_major(q.device) in STAG_ARCHS and q.dtype == torch.bfloat16
             and rel.dtype == torch.bfloat16 and rel.shape[-1] == 16 and rel.is_contiguous())
 
 
@@ -745,7 +770,7 @@ def stag_table(rel: torch.Tensor, stag: torch.Tensor, tok: torch.Tensor, need: t
     sd = TensorDescriptor(view, [8, (view.numel() - 8 * ns) // (8 * pitch), ns], [ns, 8 * pitch, 1], [1, tbm, tbn])
     pd = TensorDescriptor.from_tensor(stag.view(8 * dr, ns), [dr, tbn])
     rel2 = rel.view(t, h * dr)
-    _stag_table_kernel[(8, triton.cdiv(rows, tbm))](
+    _stag_table_kernel[(8, cdiv(rows, tbm))](
         rel2, tok, need, pd, sd, rel2.stride(0), tp, rows, NH=h, NDR=dr, NCOLS=ns, NEXT=extent, BM=tbm, BN=tbn,
         num_warps=twarps, num_stages=tstages, **pdl(rel))
     return buf, front
@@ -756,7 +781,7 @@ def rel_bias_attention_prefill_stag(
     sinks: torch.Tensor, kv_indices: torch.Tensor, kv_indptr: torch.Tensor, kv_pos0: torch.Tensor,
     q_indptr: torch.Tensor, q_pos0: torch.Tensor, max_q_len: int, scale: float, window: int | None,
     gate: torch.Tensor, extent: int, cache: dict | None = None, cache_key=None, heavy_first: bool | None = None,
-    kv_dense=None, kv_rows: int | None = None, partial: bool = False, kv_copy=None, **_,
+    kv_dense=None, kv_rows: int | None = None, partial: bool = False, kv_copy=None, q_blocks: int | None = None, **_,
 ):
     """``rel_bias_attention_prefill`` from the relative states instead of their bias table:
     rel [T, heads, 16] bf16 and ``stag_proj(rel_proj)``; the staggered table is written here.
@@ -767,14 +792,14 @@ def rel_bias_attention_prefill_stag(
     memory). ``kv_dense``: (k, v) [T, kv_heads, head_dim], the keys in token order, for a batch
     without cached prefixes (each request's keys are its tokens: the gathered copies, row for
     row; ``attn_prologue`` writes them); they replace the two gathers. ``kv_rows``: ``kv_indices``
-    is a static table of that many entries (``gather_kv_rows``). ``kv_copy``: the gathered copies, made by the
+    is a static table of that many entries (``gather_kv_rows``). ``q_blocks``: as in ``stag_rows``. ``kv_copy``: the gathered copies, made by the
     caller (``rel_bias_attention_prefill_far``). ``partial``: returns (attention before the gate, fp32 [T, heads,
     head_dim]; its log-sum-exp with the sink, fp32 [T, heads]). Timings: docs/design/inkling_kernels.md."""
     from triton.tools.tensor_descriptor import TensorDescriptor
 
     t, h, d = q.shape
     hkv = k_buf.shape[1]
-    cap = torch.cuda.get_device_capability(q.device)[0]
+    cap = cuda_major(q.device)
     bm, bn, warps, stages = TMA_PREFILL_TILES[cap]
     pitch = stag.shape[-1] + 1
     ns = pitch - 1
@@ -783,7 +808,8 @@ def rel_bias_attention_prefill_stag(
     if cache is not None and rows_key in cache:
         tok, need, row_start, tp = cache[rows_key]
     else:
-        tok, need, row_start, tp = stag_rows(q_indptr, q_pos0, kv_pos0, t, extent, window, max_q_len, bm)
+        tok, need, row_start, tp = stag_rows(q_indptr, q_pos0, kv_pos0, t, extent, window, max_q_len, bm,
+                                              q_blocks)
         if cache is not None:
             cache[rows_key] = (tok, need, row_start, tp)
     buf, front = stag_table(rel, stag, tok, need, tp, extent, bm)
@@ -802,7 +828,7 @@ def rel_bias_attention_prefill_stag(
     cols = ns + bn
     td = TensorDescriptor(buf, [(buf.numel() - cols) // ns, cols], [ns, 1], [bm, bn])
     heavy_first = STAG_HEAVY_FIRST if heavy_first is None else heavy_first
-    nb, mbs = kv_pos0.numel(), triton.cdiv(max_q_len, bm)
+    nb, mbs = kv_pos0.numel(), cdiv(max_q_len, bm)
     flat = kv_rows is not None  # static tables: a block map (``block_map``), the last blocks first
     blocks = _block_map(cache, cache_key, q_indptr, nb, mbs, bm, t) if flat else row_start
     grid = (h, blocks.numel()) if flat else (nb, h, mbs) if heavy_first else (nb, mbs, h)
@@ -934,7 +960,7 @@ def far_prefill_ok(q: torch.Tensor, window: int | None, kv_lens: list[int], kv_r
     least ``FAR_MIN_QUERIES`` queries."""
     return (window is None and kv_rows is None and FAR_MIN_KEYS > 0 and max(kv_lens, default=0) >= FAR_MIN_KEYS
             and max_q_len >= FAR_MIN_QUERIES and q.dtype == torch.bfloat16 and q.shape[-1] in (64, 128) and q.is_cuda
-            and torch.cuda.get_device_capability(q.device)[0] == 10 and not torch.cuda.is_current_stream_capturing()
+            and cuda_major(q.device) == 10 and not torch.cuda.is_current_stream_capturing()
             and _fa4() is not None)
 
 
@@ -1005,7 +1031,7 @@ def rel_bias_attention_prefill_far(
     q: torch.Tensor, k_buf: torch.Tensor, v_buf: torch.Tensor, rel: torch.Tensor, stag: torch.Tensor,
     sinks: torch.Tensor, kv_indices: torch.Tensor, kv_indptr: torch.Tensor, kv_pos0: torch.Tensor,
     q_indptr: torch.Tensor, q_pos0: torch.Tensor, max_q_len: int, scale: float, gate: torch.Tensor, extent: int,
-    kv_lens: list[int], cache: dict | None = None, max_kv_len: int | None = None, **_,
+    kv_lens: list[int], cache: dict | None = None, max_kv_len: int | None = None, q_blocks: int | None = None, **_,
 ) -> torch.Tensor:
     """``rel_bias_attention_prefill_stag`` of a full-attention layer (``window`` None), in two parts (see above):
     the same arguments, plus ``kv_lens``, every request's key count (host side). ``max_kv_len``: FA4's key bound
@@ -1015,7 +1041,8 @@ def rel_bias_attention_prefill_far(
     kc, vc = _gathered_kv(k_buf, v_buf, kv_indices, kv_indptr, None)
     near, lse_near = rel_bias_attention_prefill_stag(
         q, k_buf, v_buf, rel, stag, sinks, kv_indices, kv_indptr, kv_pos0, q_indptr, q_pos0, max_q_len, scale,
-        extent, gate, extent, cache=cache, cache_key=("far", extent), partial=True, kv_copy=(kc, vc))
+        extent, gate, extent, cache=cache, cache_key=("far", extent), partial=True, kv_copy=(kc, vc),
+        q_blocks=q_blocks)
     if _far_dense(t, kv_lens, extent):
         nf = kv_lens[0] - extent
         far, lse_far = _fa4_dense()(q[None], kc[None, :nf], vc[None, :nf], softmax_scale=scale, causal=True,
@@ -1035,7 +1062,7 @@ def rel_bias_attention_prefill_far(
                               causal=True, return_lse=True, **_fa4_kwargs(), **_fa4_pack())
     out = torch.empty_like(q)
     bt = 16
-    _merge_far_kernel[(triton.cdiv(t, bt), h)](
+    _merge_far_kernel[(cdiv(t, bt), h)](
         near, lse_near, far, lse_far, gate, out, t, near.stride(0), lse_near.stride(0), far.stride(0),
         lse_far.stride(0), gate.stride(0), out.stride(0), H=h, D=d, BT=bt, num_warps=4, **pdl(q))
     return out

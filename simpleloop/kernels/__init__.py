@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import threading
 
 import torch
 
@@ -24,25 +25,6 @@ _enabled = True
 # ``set_fused_kernels`` call (a test, an oracle), which chooses for every engine
 _setter: object | None = None
 _HALF = (torch.float16, torch.bfloat16)
-_SCRATCH: list[dict] = []  # the kernels' per-device scratch (``scratch_dict``)
-
-
-def scratch_dict() -> dict:
-    """A kernel module's per-device scratch tensors by key: counters and sync words that each call leaves zeroed for the
-    next (``zero_scratch``)."""
-    _SCRATCH.append({})
-    return _SCRATCH[-1]
-
-
-def zero_scratch(devices) -> None:
-    """Zero the scratch tensors of ``devices`` (idle ones) again: a call stopped between the launch that counts and the one
-    that leaves the counters zeroed (an exception, an interrupt) would spoil the next call's. Not other devices': an engine
-    of its own may run there."""
-    idle = {(d.type, d.index or 0) for d in map(torch.device, devices)}
-    for tensors in tuple(_SCRATCH):
-        for t in tuple(tensors.values()):  # (another GPU's thread may add its own meanwhile)
-            if (t.device.type, t.device.index or 0) in idle:
-                t.zero_()
 
 
 def set_fused_kernels(enabled: bool, setter: object | None = None) -> None:
@@ -79,6 +61,68 @@ def fused_kernels(enabled: bool):
         yield
     finally:
         _enabled, _setter = prev
+
+
+# Kernels' per-device scratch (counters a call leaves zeroed for the next one: ``lane_scratch``) comes in lanes: kernels
+# of different lanes may run at once on two streams (a graph captured in a lane keeps its scratch). Lane 0 is
+# everything's but the stage steps' side stream (lane 1, ``model_executor/stage_graph.py``) and the prefill graphs that
+# replay on the side stream beside decode steps (lane 2, ``cuda_graph_runner.PREFILL_LANE``). A lane also knows the SMs its kernels run on (a green context's, which a graph captured on it keeps): a
+# cooperative launch must fit them (``triton_ops.cooperative_fits``).
+class _Lane(threading.local):  # (per thread: another engine captures its graphs on another GPU meanwhile)
+    index, sms = 0, None
+
+
+_LANE = _Lane()
+_LANE_SCRATCH: dict = {}  # lane_scratch_key -> tensor
+
+
+@contextlib.contextmanager
+def scratch_lane(lane: int, sms: int | None = None):
+    """Within the block, kernels take their per-device scratch from lane ``lane`` and run on ``sms`` SMs (a green
+    context's; None: every SM of the device)."""
+    prev = _LANE.index, _LANE.sms
+    try:
+        _LANE.index, _LANE.sms = lane, sms
+        yield
+    finally:
+        _LANE.index, _LANE.sms = prev
+
+
+def lane_sms() -> int | None:
+    """The SMs the current lane's kernels run on (``scratch_lane``); None: every SM of the device."""
+    return _LANE.sms
+
+
+def lane_scratch_key(name: str, device, shape, dtype: torch.dtype) -> tuple:
+    """The key of the current lane's scratch tensor ``name`` (``lane_scratch``): one tensor per name, device, shape,
+    dtype and scratch lane."""
+    return name, torch.device(device), tuple(shape), dtype, _LANE.index
+
+
+def lane_scratch(name: str, device, shape, dtype: torch.dtype) -> torch.Tensor | None:
+    """The current lane's (``scratch_lane``) scratch tensor ``name``: kernels' per-device scratch that each call
+    leaves zeroed for the next (counters, sync words), one per lane, so that kernels of two lanes can run at once.
+    Allocated, zeroed, at its first use outside CUDA graph capture (the start-up's warm-ups run each kernel in its
+    lane before capturing it: ``StageGraphs.capture``); while the current stream captures, one that does not exist yet
+    is None (an allocation there would come from the graph's pool, its zeroing a node of the graph): the caller then
+    takes a path without it."""
+    key = lane_scratch_key(name, device, shape, dtype)
+    t = _LANE_SCRATCH.get(key)
+    if t is None:
+        if key[1].type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return None
+        t = _LANE_SCRATCH[key] = torch.zeros(key[2], dtype=dtype, device=key[1])
+    return t
+
+
+def zero_lane_scratch(devices) -> None:
+    """Zero the scratch tensors of ``devices`` (idle ones) again (``lane_scratch``): a call stopped between the launch that
+    counts and the one that leaves the counters zeroed (an exception, an interrupt) would spoil the next call's. Not
+    other devices': an engine of its own may run there."""
+    idle = {(d.type, d.index or 0) for d in map(torch.device, devices)}
+    for t in tuple(_LANE_SCRATCH.values()):  # (another GPU's thread may add its own meanwhile)
+        if (t.device.type, t.device.index or 0) in idle:
+            t.zero_()
 
 
 @functools.cache

@@ -83,6 +83,10 @@ class LoopCausalLM(nn.Module):
     # checkpoints between (``mem_cache/state_rows.py``, ``StateCheckpoints.always``), and the model's kernels write a
     # token's state only where its row is not the dummy row 0.
     sparse_state_rows_only = False
+    # Mixed-stage loop passes (``depth_schedule="carry"``, ``loop/stage.py``): the keys of the loop state that a token's
+    # prelude sets and every pass restarts from (kept per request between passes, ``StageRunner``); a model with such
+    # passes also defines ``stage_state_shapes`` and ``loop_step``'s ``first``, and its ``stage_blocker`` returns None.
+    stage_prelude_keys: tuple[str, ...] = ()
 
     def __init__(self, config: HFConfig, runtime: LoopRuntime):
         super().__init__()
@@ -101,7 +105,31 @@ class LoopCausalLM(nn.Module):
     def prelude(self, state: LoopState, fb) -> LoopState:
         return state
 
-    def loop_step(self, state: LoopState, loop_idx: int, fb) -> LoopState:
+    def loop_step(self, state: LoopState, loop_idx: int, fb, first=None) -> LoopState:
+        """Loop pass ``loop_idx`` over every row of ``fb``: without messages at ``loop_idx`` 0, else with messages
+        from the previous pass in ``state``.
+
+        ``first`` only in a mixed-stage pass (``loop/stage.py`` ``run_part``, for a model whose ``stage_blocker`` is
+        None), where ``loop_idx`` is 0, each row runs a pass of its own (addressed from the slots of pass 0 by
+        ``fb.pass_offsets``) and ``state`` holds every row's previous pass (``stage_state_shapes``). It says which rows
+        are at their first pass, which is the pass's kind (``loop_kind``): None, every row (``PLAIN``: the pass without
+        messages, ``loop_idx`` 0's); False, none (``LATER``: every row takes its messages from ``state``); a [T] bool
+        tensor, those rows (``MIXED``: the others take their messages, those drop them)."""
+        raise NotImplementedError
+
+    def stage_blocker(self) -> str | None:
+        """Why this model cannot run mixed-stage loop passes (``loop/stage.py``: ``loop_step`` with ``first``, each
+        row at a pass of its own), or None. Such a model also needs ``stage_prelude_keys``, ``stage_state_shapes`` and
+        an attention backend whose metadata builds take each row's pass (``init_forward_metadata`` with
+        ``ForwardBatch.passes``; for the stage graphs ``init_forward_metadata_capture_cuda_graph`` /
+        ``init_forward_metadata_replay_cuda_graph`` with ``passes`` and ``tables``, and ``stage_side_tables``)."""
+        return f"{type(self).__name__} has no mixed-stage loop pass"
+
+    def stage_state_shapes(self) -> dict[str, tuple[int, ...]]:
+        """Row shapes (model dtype) of the loop state a mixed-stage pass keeps per request between passes: the
+        ``stage_prelude_keys`` and what a loop pass writes and the next pass and the coda read (``StageRunner``). In the
+        order in which a pass gathers its rows, one launch per key right before the model's first: last a key that no
+        kernel launched behind the gathers loads before its PDL wait (``triton_ops.preload``)."""
         raise NotImplementedError
 
     def coda(self, state: LoopState, fb) -> torch.Tensor:

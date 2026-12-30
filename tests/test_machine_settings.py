@@ -237,12 +237,14 @@ def test_a_candidate_that_runs_out_of_memory_is_not_recorded_as_failed(monkeypat
 
 
 def test_warm_up_runs_before_a_capture():
-    """``CudaGraphRunner.warmups_for``: none where a graph of the size ran every kernel of this one."""
-    from simpleloop.model_executor.cuda_graph_runner import CudaGraphRunner
+    """``CudaGraphRunner.warmups_for``: none where a graph of the size ran every kernel of this one, else one (every
+    first-use decision is made at the first eager run: a second decided nothing new)."""
+    from simpleloop.model_executor.cuda_graph_runner import CAPTURE_WARMUPS, CudaGraphRunner
 
     rule = CudaGraphRunner.warmups_for
-    assert [rule(3, c) for c in ([], [1], [2], [1, 2], [4])] == [2, 2, 0, 0, 0]
-    assert [rule(1, c) for c in ([], [1], [3])] == [2, 0, 0]
+    assert CAPTURE_WARMUPS == 1
+    assert [rule(3, c) for c in ([], [1], [2], [1, 2], [4])] == [1, 1, 0, 0, 0]
+    assert [rule(1, c) for c in ([], [1], [3])] == [1, 0, 0]
 
 
 VALIDATORS = (("PT_VERSION", "2.15.0"), ("CUBLASLT_VERSION", "130401"), ("CUDA_DEVICE", "10.0:NVIDIA B200"))

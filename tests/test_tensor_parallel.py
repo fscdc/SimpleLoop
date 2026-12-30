@@ -170,6 +170,32 @@ def test_tp_refuses_what_it_does_not_cover():
         engine.runner.model.load_weights(iter(checkpoint_for("ouro", _cfg("ouro")).items()))
 
 
+def test_tp_loop_runner_runs_whole_forwards_only():
+    """With tensor parallelism the engine's loop runner runs whole forwards on every rank; the entry points that would
+    run on rank 0 alone (a forward a loop at a time, resuming after the first loops, loop ranges, depth graphs' masked
+    loops) raise, and a refill forward is not cut into pieces."""
+    from conftest import build_forward_batch
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+    from simpleloop.model_executor.forward_batch import ForwardMode
+
+    engine = strong_engine("ouro", _cfg("ouro"), tp_size=2, **CPU)
+    r = engine.runner
+    prompt = random_prompts(1, 8, 9, seed=6)[0]
+    req = Req(rid="probe", origin_input_ids=list(prompt), sampling_params=SamplingParams(), num_loops=r.default_loops,
+              kv_policy=r.runtime.kv_policy)
+    req.req_pool_idx = r.req_to_token_pool.alloc()
+    fb = build_forward_batch(r, ForwardMode.EXTEND, [req], [list(prompt)])
+    assert r.default_loops >= 2 and r.prefill_pieces(fb) is None
+    lr, m = r.loop_runner, r.model
+    for call, what in ((lambda: lr.run_range(m, fb, {}, 0, 1), "a loop at a time"),
+                       (lambda: lr.run_from(m, fb, {}, 1), "automatic depth"),
+                       (lambda: lr.run_loops(m, fb, 0, 1), "speculative"),
+                       (lambda: lr.run_masked(m, fb, [fb], None), "depth graphs")):
+        with pytest.raises(NotImplementedError, match=what):
+            call()
+
+
 def test_one_and_several_ranks_share_a_process():
     """Sharded layers remember their rank and group: nothing global is left behind."""
     from simpleloop.distributed import parallel_state
@@ -1094,7 +1120,7 @@ def test_split_slots_form_the_same_forwards(arch, tp, monkeypatch):
     assert got[True] == got[False]
     assert rode[0] >= 1 and len(got[True][0][first][0]) == 1 and f"a{first}" in splits
     # sampled requests: the engine's one generator is drawn from at each launch, the prompt's draw kept where a slot of
-    # one graph takes it (``_launch_split``, ``_launch_second``): the same samples and log-probabilities
+    # one graph takes it (``_launch_split``, ``_sampled``): the same samples and log-probabilities
     hot = [dict(_greedy(12), temperature=1.0, ignore_eos=True) for _ in got[True][0]]
     got = {}
     for split in (False, True):

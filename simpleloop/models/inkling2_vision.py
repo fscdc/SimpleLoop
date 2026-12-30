@@ -584,6 +584,9 @@ class InklingVisionTower(nn.Module):
         self._upload([dummy], dev, bucket, dst=g)
         attn = self._attention()
         torch.cuda.synchronize(dev)
+        # two eager runs before the capture, not the text graphs' one (``cuda_graph_runner.CAPTURE_WARMUPS``): one was
+        # checked kernel by kernel for those only (docs/user_guide/cuda_graphs.md), not for this encoder's fused path
+        # and its varlen attention
         for _ in range(2):
             self._body(g.tables, attn)
         torch.cuda.synchronize(dev)

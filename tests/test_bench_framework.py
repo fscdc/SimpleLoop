@@ -65,7 +65,8 @@ def test_every_suite_and_task_resolves():
         assert callable(mod.main), s
         if s.script:
             assert os.path.exists(os.path.join(ROOT, "scripts", s.script.split()[0])), s.script
-        assert set(s.higher_is_better) >= {m for m in s.metrics if not m.endswith("_ms")}, s
+        assert s.tables and s.cells, s  # (the report shows every suite: test_report_shows_every_suite)
+        assert set(s.higher_is_better) >= {m for m, _, _ in s.tables if not m.endswith("_ms")}, s
     for t in registry.TASKS.values():
         impl = registry.resolve(t.run)
         if t.track == "text":
@@ -120,6 +121,77 @@ def test_report_tables_ratio_against_the_faster_baseline():
     # one baseline only
     only = report.render(recs, ["throughput"], baseline="vllm")
     assert "vLLM 0.34.0 213" in only and "**1.45**" in only
+
+
+def test_report_shows_every_suite(tmp_path, capsys):
+    """A record of any suite of the registry gives each of the suite's tables, with no other change than its entry."""
+    for (track, kind, name), s in registry.SUITES.items():
+        rec = _rec((track, kind, s.record_name), OURS, model="m", mode="online", **{m: 0.5 for m, _, _ in s.tables})
+        md = report.render([rec], [name], gpu="cpu")
+        assert [ln for ln in md.splitlines() if ln.startswith("**")] == [
+            f"**{track.capitalize()} {kind}: {name}, {title}**" for _, title, _ in s.tables], s
+    path = tmp_path / "r.jsonl"
+    schema.append(str(path), rec)
+    report.main([str(path)])
+    assert "| m |" in capsys.readouterr().out
+    assert "| ? |" in report.render([dict(rec, model="m"), {**rec, "model": None}])  # (a record that names no model)
+    with pytest.raises(SystemExit, match="none of the 1 records"):
+        report.main([str(path), "--suite", "throughput"])
+
+
+def test_report_keeps_the_engine_switches_of_depth_sched_apart():
+    """The depth-sched suite's records of one cell under different schedules, tags and prompts are rows of their own."""
+    def rec(value, schedule, prompts="random"):
+        return _rec(("text", "speed", "depth_sched"), OURS, model="m", mode="fixed", mix="u1-5", mix_spec="1:1,2:1",
+                    batch=16, tok_s=value, step_ms=5.0, tag="", prompts=prompts, steps=60,
+                    settings=dict(model="/m", set=[f"depth_schedule={schedule}"], dtype="bfloat16"))
+
+    md = report.render([rec(2200.0, "sync"), rec(3000.0, "carry"), rec(3100.0, "carry"), rec(2000.0, "sync", "text.json")])
+    rows = [ln for ln in md.splitlines() if "u1-5" in ln]
+    assert "| Model | mode | mix | batch | setup | B200 ours |" in md and len(rows) == 3, md
+    (carry,), (random,), (text,) = ([r for r in rows if a in r and b in r] for a, b in (
+        ("carry", "random"), ("sync", "random"), ("sync", "text.json")))
+    assert "| 3050 (5.00) |" in carry and "| 2200 (5.00) |" in random and "| 2000 (5.00) |" in text
+    # (each other condition keeps two runs of one cell apart too)
+    a = rec(2200.0, "sync")
+    for name, value in (("logprobs", True), ("disable_cuda_graph", True), ("attention_backend", "trtllm"), ("max_running", 8)):
+        b = {**a, "tok_s": 1000.0, "settings": {**a["settings"], name: value}}
+        assert "| 1600" not in report.render([{**a, "settings": {**a["settings"], name: None}}, b]), name
+    tau = [_rec(("text", "speed", "lflash"), OURS, model="m", mode="tau", algo="lflash", set="math", tok_s=v, tau=3.0,
+                settings=dict(model="/m", concurrency=[c])) for v, c in ((900.0, 1), (6000.0, 16))]
+    assert "| 3450" not in report.render(tau)
+
+
+def test_serving_logs_every_prefill_under_carry(tmp_path):
+    """``serving --mode offline`` on depths 1 to 3, refilled three requests at a time: the prefill records hold every
+    prompt token under both schedules (carry's refills run in slots of their own), and the requests run at the depths
+    asked for."""
+    pytest.importorskip("transformers.models.inkling2_loop")
+    from safetensors.torch import save_file
+    from test_inkling import TINY, random_checkpoint
+    from transformers.models.inkling2_loop import Inkling2LoopTextConfig
+
+    from simpleloop.bench.engines import ours
+
+    cfg = Inkling2LoopTextConfig(**TINY)
+    save_file(random_checkpoint(cfg), str(tmp_path / "model.safetensors"))
+    (tmp_path / "config.json").write_text(json.dumps({**cfg.to_dict(), "architectures": ["Inkling2LoopForCausalLM"],
+                                                      "loop_config": {"is_varloop": True}}))
+    from simpleloop.bench.text import serving
+
+    for schedule in ("sync", "carry"):
+        out = tmp_path / f"{schedule}.jsonl"
+        serving.main([str(tmp_path), "--mode", "offline", "--device", "cpu", "--dtype", "float32", "--num-prompts", "32",
+                      "--input-len", "12", "--output-len", "16", "--range-ratio", "0.25", "--max-running", "8",
+                      "--depth-mix", "1,2,3", "--max-total-tokens", "2048", "--json-out", str(out),
+                      "--set", f"depth_schedule={schedule}", "--set", "prefill_refill_min=3"])
+        (r,) = schema.read(str(out))
+        tokens = round(r["prefill_steps"] * r["prefill_tok_per_step"])
+        assert tokens + r["cached_tokens"] == r["input_tokens"] and r["prefill_steps"] > 4 and r["prefill_s"] > 0, (schedule, r)
+    one = object.__new__(ours.Serving)
+    one.engine = SimpleNamespace(runner=SimpleNamespace(default_loops=3, runtime=SimpleNamespace(kv_policy="per_loop")))
+    one.depth_mix, one.stop_ids = None, None
+    assert [q.num_loops for q in one._reqs([[1], [2], [3]], [4, 4, 4], 0.0, [2, 1, 5])] == [2, 1, 5]
 
 
 def test_report_latency_ratios_workloads_repeats_and_legacy_rows():
@@ -713,6 +785,37 @@ def _engine(cfg, **kw):
     return make_engine(cfg, **kw)
 
 
+def test_online_arrivals_that_find_a_deep_queue_join_a_backlog_in_the_benchmarks_driver():
+    """The benchmarks' in-process online driver (``Serving.online``: ``bench_serving``, ``text/depth_sched.py``) queues its
+    arrivals as the server does (``engine_loop.mark_burst``): one that finds more than ``burst_queue`` requests waiting (a
+    quarter of the running bound) is part of a backlog, prefilled first in full batches. Without it a run near or past
+    capacity measured interleaved prefills the server never runs."""
+    from conftest import CONFIGS
+
+    from simpleloop.bench.engines.ours import Serving
+    from simpleloop.entrypoints import engine_loop
+
+    e = _engine(CONFIGS["ouro"]())
+    sch, burst = e.scheduler, engine_loop.burst_queue_of(e.args)
+    assert burst == e.args.max_running_requests // 4 == 4
+    serving = Serving.__new__(Serving)
+    serving.engine, serving.stop_ids, serving.depth_mix = e, None, None
+    serving.slow_steps, serving.trace_gc, serving.arrival_hook = 0, False, True
+    (first,) = serving._reqs([[5, 6, 7]], [64], 0.0)
+    sch.add_request(first)
+    sch.step()
+    assert sch.running and not first.finished  # (requests decode when the load's arrivals come)
+    seen, add = [], sch.add_request
+    sch.add_request = lambda q: (add(q), seen.append(q))[0]
+    try:
+        serving.online([[9, 10, 11]] * 10, [4] * 10, 0.0, [0.0] * 10)
+    finally:
+        del sch.add_request
+    # the first ``burst`` find at most that many waiting: arrivals, interleaved; the rest found a deep queue
+    assert [q.backlog for q in seen] == [False] * burst + [True] * (10 - burst)
+    assert all(q.finished for q in seen)
+
+
 def test_scorer_respects_the_engines_request_rows_and_context(monkeypatch):
     """B05: the scorer's batches take at most the request rows that are free (--max-running 4: 5 rows; it asked for
     128 and failed on a None row), a sequence that does not fit the context window is refused before anything is
@@ -887,3 +990,45 @@ def test_long_context_decode_rate_needs_the_whole_burst_decoding():
     assert s["window_tokens"] == 3 and abs(s["window_s"] - 0.3) < 1e-9
     s = cell_stats([[0.5], [0.6]], 1)
     assert s["decode_tok_s"] is None and s["itl_steady_ms"] != s["itl_steady_ms"]  # (no gap: NaN, as before)
+
+
+# ------------------------------------------------------------------------------------------------ depth-sched
+def test_depth_mixes_are_apportioned_exactly_and_the_same_every_run():
+    from simpleloop.bench.workloads import assign_depths, depth_counts, mix_name, parse_depth_mix
+
+    assert parse_depth_mix("1,2,3,4,5") == [(d, 0.2) for d in range(1, 6)]
+    assert parse_depth_mix("shallow=5:0.4,1:0.6") == [(1, 0.6), (5, 0.4)]
+    assert parse_depth_mix("2:3,4:1") == [(2, 0.75), (4, 0.25)]
+    assert mix_name("shallow=1:0.6,5:0.4") == "shallow" and mix_name("1,5") == "1,5"
+    for bad in ("", "0,1", "1,1", "1:0", "1:-2"):
+        with pytest.raises(ValueError):
+            parse_depth_mix(bad)
+    assert depth_counts(16, parse_depth_mix("1,2,3,4,5")) == {1: 4, 2: 3, 3: 3, 4: 3, 5: 3}  # (ties: shallower first)
+    assert depth_counts(64, parse_depth_mix("1:0.6,5:0.4")) == {1: 38, 5: 26}
+    assert depth_counts(7, parse_depth_mix("3")) == {3: 7}
+    for n in (1, 5, 16, 63, 256):
+        mix = parse_depth_mix("1:0.2,3:0.3,5:0.5")
+        got = assign_depths(n, mix, seed=4)
+        want = {d: c for d, c in depth_counts(n, mix).items() if c}
+        assert len(got) == n and {d: got.count(d) for d in set(got)} == want
+        assert got == assign_depths(n, mix, seed=4)
+    assert assign_depths(64, parse_depth_mix("1,5"), 1) != assign_depths(64, parse_depth_mix("1,5"), 2)
+
+
+def test_depth_sched_statistics_per_depth():
+    from simpleloop.bench.text.depth_sched import depth_latency, fixed_stats
+
+    s = fixed_stats([1, 5, 1, 5], [10, 2, 8, 2], seconds=0.5, steps=10)
+    assert s["step_ms"] == 50.0 and s["tok_s"] == 44.0
+    assert s["per_depth"][1] == dict(n=2, tok_s_req=18.0, itl_ms=1e3 / 18.0, tokens_min=8, tokens_max=10)
+    assert s["per_depth"][5]["itl_ms"] == 250.0
+    # two depth-1 requests (tokens two at a time), one depth-3 request arriving late
+    times = [[0.1, 0.2, 0.2, 0.3, 0.3], [0.1, 0.1, 0.3], [1.0, 1.3, 1.6]]
+    per = depth_latency([1, 1, 3], [0.0, 0.0, 0.9], times)
+    assert per[1]["n"] == 2 and per[1]["tokens"] == 8 and per[1]["done_s"] == 0.3
+    assert abs(per[1]["decode_tok_s_req"] - (4 / 0.2 + 2 / 0.2) / 2) < 1e-9
+    assert per[1]["itl_p50_ms"] == 0.0  # (tokens of one step arrive together)
+    # (deliveries after the first token's: 2, 2 and 1 tokens, 100, 100 and 200 ms apart)
+    assert abs(per[1]["burst_mean"] - 5 / 3) < 1e-9 and per[1]["burst_max"] == 2 and per[3]["burst_max"] == 1
+    assert abs(per[1]["gap_p50_ms"] - 100.0) < 1e-9 and abs(per[1]["gap_p99_ms"] - 200.0) < 1e-9
+    assert abs(per[3]["ttft_p50_ms"] - 100.0) < 1e-9 and abs(per[3]["e2e_p50_ms"] - 700.0) < 1e-9

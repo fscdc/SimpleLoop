@@ -16,6 +16,10 @@ start-up report and ``Engine.settings`` then say ``measured``, with the numbers 
   graphs' bound and the refill gate follow the running bound, the page size and the attention
   backend follow each other) is filled only when its driver is filled from the same record; a
   running bound chosen for the search's KV pool is not filled for a caller's own memory fraction.
+* **The depth schedule goes with the record.** A record that chose ``depth_schedule`` was measured with it:
+  nothing of it is filled for a caller who set ``depth_schedule`` or an argument it depends on (``SCHEDULE_ARGS``),
+  unless the search held that argument fixed at the caller's value (``--set page_size=1``: then the record is for
+  exactly such engines); ``stage_boundaries`` follows ``depth_schedule`` too.
 * **Arguments the search held fixed** (``--set``) are part of the key: the record applies only to an
   engine started with the same values (``fixed``); ``max_total_tokens`` is in the key itself.
 * **Which goal.** A record per goal; an engine takes the most recent search's, or the goal named by
@@ -67,11 +71,20 @@ SETTINGS = {
     "attention_backend": lambda v: v in BACKENDS,
     "page_size": lambda v: v in (1, 16, 32, 64, 128),
     "prefill_chunk_graph": lambda v: isinstance(v, bool),
+    "depth_schedule": lambda v: v in ("sync", "carry"),
+    "stage_boundaries": lambda v: v == "auto" or _int(2, 64)(v),
+    "batch_order": lambda v: v in ("given", "longest"),
 }
 # a setting filled only when every setting it depends on is filled from the same record: decode graphs and the refill
 # gate for the chosen bound, a page size for the chosen backend (trtllm refuses 1-token pages) and the other way round
 LINKED = {"cuda_graph_max_bs": ("max_running_requests",), "prefill_refill_min": ("max_running_requests",),
-          "page_size": ("attention_backend",), "attention_backend": ("page_size",)}
+          "page_size": ("attention_backend",), "attention_backend": ("page_size",),
+          "stage_boundaries": ("depth_schedule",)}
+# a record that chose depth_schedule is filled not at all for a caller who set one of these: stage steps run with the
+# caller's own options, a combination the search did not measure, and refuse other page sizes or backends (an engine
+# that started without the record would not start with it)
+SCHEDULE_ARGS = ("depth_schedule", "stage_boundaries", "stage_side_stream", "stage_side_sms", "page_size",
+                 "attention_backend")
 # a setting not filled when the caller sets these (a running bound was chosen for the search's KV pool)
 POOL_BOUND = {"max_running_requests": ("mem_fraction_static",)}
 # the arguments that shape an engine's computation and are not searched: a record applies only to
@@ -81,6 +94,8 @@ KEY_ARGS = ("dtype", "num_loops", "max_loops", "kv_policy", "allow_untrained_loo
             "speculative_algorithm", "speculative_num_draft_tokens", "disable_cuda_graph", "disable_prefill_graph",
             "disable_overlap_schedule", "enable_mixed_chunk", "disable_fused_kernels", "disable_radix_cache",
             "schedule_policy", "schedule_conservativeness", "tp_size", "device_map", "max_total_tokens")
+# (in the key of an engine with stage steps only, so that the records of the others stay valid)
+STAGE_ARGS = ("depth_schedule", "stage_boundaries", "stage_side_stream", "stage_side_sms")
 
 
 def enabled() -> bool:
@@ -115,7 +130,10 @@ def key_of(args, hf_config) -> dict:
     from simpleloop.tuning.cache import digest
 
     cfg = hf_config.to_dict() if hasattr(hf_config, "to_dict") else dict(hf_config)
-    return {"config": digest(cfg), "layout": _layout(args), **{k: getattr(args, k) for k in KEY_ARGS}}
+    from simpleloop.config.server_args import SYNC
+
+    names = KEY_ARGS if args.depth_schedule == SYNC else KEY_ARGS + STAGE_ARGS
+    return {"config": digest(cfg), "layout": _layout(args), **{k: getattr(args, k) for k in names}}
 
 
 def _device_index(args) -> int | None:
@@ -188,6 +206,9 @@ def _fill(rec: dict, explicit: set[str], setter) -> dict:
     settings = rec["settings"]
     fill = {k for k in settings if k not in explicit
             and not any(d in explicit for d in POOL_BOUND.get(k, ()))}
+    held = rec.get("fixed") or {}  # (the search's own --set values: ``lookup`` matched them to the caller's)
+    if "depth_schedule" in settings and any(k in explicit and k not in held for k in SCHEDULE_ARGS):
+        fill = set()  # (every setting of the record was measured with its depth schedule, not the caller's)
     while True:  # (a dependent only with all its drivers; drop until stable)
         drop = {k for k in fill if any(d not in fill for d in LINKED.get(k, ()))}
         if not drop:

@@ -12,6 +12,7 @@ tables in buffers of its own and the one-token rows' in the decode graphs'; chun
 
 from __future__ import annotations
 
+import functools
 from itertools import accumulate
 
 import torch
@@ -19,6 +20,11 @@ import torch
 from simpleloop.attention.base import AttentionBackend, graph_index_capacity
 from simpleloop.kernels import has_triton, fused_kernels_enabled
 from simpleloop.utils.device import _ceil4, pad_rows
+
+
+def triton_block(n: int) -> int:
+    """The least power of 2 of at least ``n`` and 16 (a Triton block)."""
+    return max(16, 1 << max(0, n - 1).bit_length())
 
 # A chunk graph of n tokens keeps n + CHUNK_KV_PREFIX rows of KV indices per window: what its requests have
 # cached before this forward (a prefix-cache hit, the earlier chunks of a long prompt: two of 8192 tokens), on
@@ -38,59 +44,74 @@ class RelBiasAttnBackend(AttentionBackend):
         self.req_to_token = runner.req_to_token_pool.req_to_token
         self.windows = sorted({s.sliding_window for s in runner.cache_layout.slots}, key=lambda w: (w is not None, w or 0))
         self.tables = {w: runner.table_for_window(w) for w in self.windows}
+        self.runner = runner  # (a mixed-stage forward's pass offsets: ``window_family``)
         self.enabled = runner.device.type == "cuda" and has_triton()
+
+    @functools.cached_property
+    def window_family(self) -> dict:
+        """The KV family of each window: a mixed-stage forward's pass offsets (``_build``'s passes)."""
+        return {w: self.runner.family_of_window(w) for w in self.windows}
 
     # A table build's small arrays (per window: request rows, key starts, key counts, index offsets, query positions,
     # then the key and query offsets, bs + 1 each) go to the device as one block, ``TABLE_ROWS`` rows per window of
     # ``_ceil4(bs + 1)`` entries (16-byte aligned rows: the kernels reading them specialize on pointer alignment), one
     # pinned host tensor and one copy. A copy per array into a slice of a static buffer is an H2D copy and a strided
     # copy kernel each: Inkling 2 Mini's two windows made eight small GPU operations before every decode replay, and
-    # as many host-side tensor builds (B200, 8 x 32k decode: 10 operations before the fills -> 1).
+    # as many host-side tensor builds (B200, 8 x 32k decode: 10 operations before the fills -> 1). A build with
+    # passes (a mixed-stage forward) has one row more per window: the requests' pass offsets (``PASS_ROW``).
     TABLE_ROWS = 7
+    PASS_ROW = TABLE_ROWS
 
-    def _stage(self, bs: int) -> int:
-        """Entries of the staged block of a ``bs``-request build (``_build``)."""
-        return len(self.windows) * self.TABLE_ROWS * _ceil4(bs + 1)
+    def _staged(self, bs: int, rows: int = TABLE_ROWS) -> int:
+        """Entries of the staged block of a ``bs``-request build (``_build``) of ``rows`` rows per window."""
+        return len(self.windows) * rows * _ceil4(bs + 1)
 
-    def _build(self, req_idx, seq_lens, ext_lens, out: dict | None = None) -> dict:
+    def _build(self, req_idx, seq_lens, ext_lens, out: dict | None = None, passes: list[int] | None = None) -> dict:
+        """The index tables of every window. ``passes``: each request's loop pass in a mixed-stage forward, whose
+        keys are then read from that pass's block of the stacked slots (``ForwardBatch.pass_offsets``)."""
         from simpleloop.kernels.triton_ops import fill_kv_indices
 
         bs = len(seq_lens)
         prefix = [s - e for s, e in zip(seq_lens, ext_lens)]
         q_indptr = [0, *accumulate(ext_lens)]
+        k = self.TABLE_ROWS + (passes is not None)
         rows, max_lens, totals = [], [], []
         for w in self.windows:
             starts = [0] * bs if w is None else [max(0, p - w + 1) for p in prefix]
             lens = [s - st for s, st in zip(seq_lens, starts)]
             kv_indptr = [0, *accumulate(lens)]
-            rows += [req_idx, starts, lens, kv_indptr[:-1], prefix, kv_indptr, q_indptr]
+            rows += [req_idx, starts, lens, kv_indptr[:-1], prefix, kv_indptr, q_indptr]  # (TABLE_ROWS)
+            if passes is not None:  # (row PASS_ROW)
+                rows.append([self.runner.kv_pool.pass_offset(p, self.window_family[w]) for p in passes])
             max_lens.append(max(lens, default=0))
             totals.append(kv_indptr[-1])
         width = _ceil4(bs + 1)
         host = torch.tensor(pad_rows(rows, 4), dtype=torch.int32, pin_memory=self.device.type == "cuda")
         if out is None:
-            stage = host.to(self.device, non_blocking=True)
+            staged = host.to(self.device, non_blocking=True)
         else:  # (the views depend on bs only: a graph's replays rewrite what its capture read)
-            stage = out["stage"][: self._stage(bs)].view(len(rows), width)
-            stage.copy_(host, non_blocking=True)
+            staged = out["staged"][: self._staged(bs, k)].view(len(rows), width)
+            staged.copy_(host, non_blocking=True)
         tables = {}
         for i, w in enumerate(self.windows):
-            m = stage[i * self.TABLE_ROWS : (i + 1) * self.TABLE_ROWS]
+            m = staged[i * k : (i + 1) * k]
             kv_indices = (torch.empty(totals[i], dtype=torch.int32, device=self.device) if out is None
                           else out["indices"][w])
-            fill_kv_indices(self.tables[w], m[0, :bs], m[1, :bs], m[2, :bs], m[3, :bs], kv_indices, max_len=max_lens[i])
+            fill_kv_indices(self.tables[w], m[0, :bs], m[1, :bs], m[2, :bs], m[3, :bs], kv_indices, max_len=max_lens[i],
+                            offsets=m[self.PASS_ROW, :bs] if passes is not None else None)
             tables[w] = dict(kv_indices=kv_indices, kv_indptr=m[5, : bs + 1], kv_pos0=m[1, :bs], q_indptr=m[6, : bs + 1],
                              q_pos0=m[4, :bs], max_q_len=max(ext_lens))
         return tables
 
     def _table_state(self, max_bs: int, rows: dict) -> dict:
-        """Static tables for builds of up to ``max_bs`` requests: the staged block and ``rows[w]`` index entries."""
-        return {"stage": torch.zeros(self._stage(max_bs), dtype=torch.int32, device=self.device),
+        """Static tables for builds of up to ``max_bs`` requests (with passes or not): the staged block and ``rows[w]``
+        index entries."""
+        return {"staged": torch.zeros(self._staged(max_bs, self.TABLE_ROWS + 1), dtype=torch.int32, device=self.device),
                 "indices": {w: torch.zeros(rows[w], dtype=torch.int32, device=self.device) for w in self.windows}}
 
     def init_forward_metadata(self, fb) -> None:
         if self.enabled and fused_kernels_enabled():
-            fb.attn_metadata = self._build(fb.req_pool_indices, fb.seq_lens, fb.extend_lens)
+            fb.attn_metadata = self._build(fb.req_pool_indices, fb.seq_lens, fb.extend_lens, passes=fb.passes)
 
     def forward(self, *args, **kwargs):
         raise NotImplementedError("models on this backend call rel_bias_attention directly")
@@ -98,17 +119,54 @@ class RelBiasAttnBackend(AttentionBackend):
     # ------------------------------------------------------------- CUDA graph
     def init_cuda_graph_state(self, max_bs: int, max_context_len: int) -> None:
         self.cg_capacity = {w: graph_index_capacity(max_bs, max_context_len, w) for w in self.windows}
+        self.cg_max_bs = max_bs
+        self.cg_max_len = {w: max_context_len if w is None else min(w, max_context_len) for w in self.windows}
         self.cg = self._table_state(max_bs, {w: self.cg_capacity[w] + max_bs for w in self.windows})
-        self.cg_tables: dict[int, dict] = {}
+
+    def device_decode_tables(self, rows: torch.Tensor, positions: torch.Tensor, passes: torch.Tensor | None = None,
+                             tables: dict | None = None) -> dict:
+        """The tables of a graph of one-token rows built by kernels inside it (``triton_ops.decode_index_tables``), from
+        its static inputs (device: request rows, positions, loop passes), into the static tables ``tables`` (None: the
+        decode graphs'): the values ``_build`` writes for the same rows (``init_forward_metadata_replay_cuda_graph``),
+        with nothing built on the host before a replay. A stage step replays a graph per part of each pass (about 11 in
+        a step of 5 passes): the host build of each was most of the step's launch (B200, TML: 0.16-0.36 ms of a replay's
+        0.22-0.50 at 4-256 requests; a stage step's launch 4.0 -> 2.1 ms of host time at 4). Returns the attention
+        metadata, as the capture's (``init_forward_metadata_capture_cuda_graph``)."""
+        from simpleloop.kernels.triton_ops import decode_index_tables
+
+        out = tables or self.cg
+        bs = rows.shape[0]
+        k = self.TABLE_ROWS + (passes is not None)
+        staged = out["staged"][: self._staged(bs, k)].view(len(self.windows) * k, _ceil4(bs + 1))
+        block_b = triton_block(self.cg_max_bs)
+        res = {}
+        for i, w in enumerate(self.windows):
+            decode_index_tables(self.tables[w], rows, positions, passes, staged, out["indices"][w], i * k, w,
+                                self.runner.kv_pool.pass_rows[self.window_family[w]] if passes is not None else 0,
+                                self.cg_max_len[w], block_b)
+            m = staged[i * k : (i + 1) * k]
+            res[w] = dict(kv_indices=out["indices"][w], kv_indptr=m[5, : bs + 1], kv_pos0=m[1, :bs],
+                          q_indptr=m[6, : bs + 1], q_pos0=m[4, :bs], max_q_len=1)
+        return res
 
     def cuda_graph_fits(self, seq_lens: list[int]) -> bool:
         return None not in self.cg_capacity or sum(seq_lens) <= self.cg_capacity[None]
 
-    def init_forward_metadata_capture_cuda_graph(self, fb) -> None:
-        fb.attn_metadata = self._build(fb.req_pool_indices, fb.seq_lens, fb.extend_lens, out=self.cg)
+    def init_forward_metadata_capture_cuda_graph(self, fb, tables: dict | None = None) -> None:
+        """``tables``: static tables of another graph family (``stage_side_tables``) in place of the decode graphs'."""
+        fb.attn_metadata = self._build(fb.req_pool_indices, fb.seq_lens, fb.extend_lens, out=tables or self.cg,
+                                       passes=fb.passes)
 
-    def init_forward_metadata_replay_cuda_graph(self, bs: int, req_pool_indices: list[int], seq_lens: list[int]) -> None:
-        self._build(req_pool_indices, seq_lens, [1] * bs, out=self.cg)
+    def init_forward_metadata_replay_cuda_graph(self, bs: int, req_pool_indices: list[int], seq_lens: list[int],
+                                                passes: list[int] | None = None, tables: dict | None = None) -> None:
+        """``passes``: a stage graph's loop pass (``model_executor/stage_graph.py``), captured with passes too;
+        ``tables``: as in the capture."""
+        self._build(req_pool_indices, seq_lens, [1] * bs, out=tables or self.cg, passes=passes)
+
+    def stage_side_tables(self) -> dict:
+        """Static tables of the decode graphs' capacity for the stage graphs of the side stream, which run beside
+        the decode graphs' family (``model_executor/stage_graph.py``)."""
+        return self._table_state(self.cg_max_bs, {w: self.cg_capacity[w] + self.cg_max_bs for w in self.windows})
 
     # ------------------------------------------------ single-request prefill graphs
     def init_prefill_graph_state(self, max_tokens: int) -> None:

@@ -18,6 +18,14 @@ import triton.language as tl
 from triton.language.extra.cuda import gdc_launch_dependents, gdc_wait
 
 
+# ``triton.cdiv`` and ``triton.next_power_of_2`` are constexpr functions (Triton 3.9): called from host code, each call
+# goes through ``ConstexprFunction.__call__``, which unwraps its arguments into a new list and dict first (about 3 us a
+# call; the launches of an Inkling layer visit made 28 of them, B200 profile of an eager prefill). The same functions,
+# called directly, for host code (a kernel body keeps ``triton.cdiv`` / ``tl.cdiv``):
+cdiv = getattr(triton.cdiv, "fn", triton.cdiv)
+next_power_of_2 = getattr(triton.next_power_of_2, "fn", triton.next_power_of_2)
+
+
 def _warps(block: int) -> int:
     return max(1, min(16, block // 512))
 
@@ -51,9 +59,9 @@ def _round_to(x, DT: tl.constexpr):
     return r
 
 
-# Decode-size kernels load what no kernel of the step writes (weights, queries, taps) before
-# their PDL wait: the early-launched program fetches them while its predecessor runs, and
-# after the wait only the predecessor's output (in L2) is read. Every kernel on sm_100: there every
+# Decode-size kernels load what no kernel of the step writes (weights, queries, taps) before their PDL wait: the
+# early-launched program fetches them while its predecessor runs. The predecessor's output (in L2) is read after the wait
+# only, also behind a launch without PDL (else stale: docs/design/inkling_kernels.md). Every kernel on sm_100: there every
 # variant compiles to the bits of the load-after-wait kernel (tests/test_inkling_decode_kernels.py
 # pins it). On sm_90 only the kernels of ``PRELOAD_SM90``, whose variants give the load-after-wait
 # kernels' bits there too (tests/test_dense_decode_kernels.py, tests/test_inkling_decode_kernels.py); for
@@ -124,19 +132,26 @@ def release_dependents(NT: tl.constexpr):
 # --------------------------------------------------------------------------- KV indices
 @triton.jit
 def _kv_indices_kernel(
-    req_to_token, req_pool_idx, kv_start, kv_len, kv_indptr, out, stride_row, BLOCK: tl.constexpr
+    req_to_token, req_pool_idx, kv_start, kv_len, kv_indptr, out, offsets, stride_row, BLOCK: tl.constexpr,
+    HAS_OFF: tl.constexpr = False,
 ):
-    """Program (i, c) copies blocks c, c + C, c + 2C, ... of request i's entries (C: the grid's second size)."""
+    """Program (i, c) copies blocks c, c + C, c + 2C, ... of request i's entries (C: the grid's second size),
+    plus ``offsets[i]`` with HAS_OFF."""
     pid = tl.program_id(0)
     row = tl.load(req_pool_idx + pid).to(tl.int64)
     start = tl.load(kv_start + pid).to(tl.int64)
     n = tl.load(kv_len + pid)
     dst = tl.load(kv_indptr + pid).to(tl.int64)
     src = req_to_token + row * stride_row + start
+    add = 0
+    if HAS_OFF:
+        add = tl.load(offsets + pid).to(tl.int64)
     for off in range(tl.program_id(1) * BLOCK, n, tl.num_programs(1) * BLOCK):
         idx = off + tl.arange(0, BLOCK)
         m = idx < n
         v = tl.load(src + idx, mask=m)
+        if HAS_OFF:
+            v = v + add
         tl.store(out + dst + idx, v.to(tl.int32), mask=m)
 
 
@@ -157,6 +172,41 @@ def _sm_count(index: int) -> int:
     return torch.cuda.get_device_properties(index).multi_processor_count
 
 
+def cooperative_fits(programs: int, device: torch.device, compiled) -> bool:
+    """Whether a cooperative launch of ``programs`` programs fits the SMs it runs on: those of the current scratch lane
+    (``kernels.scratch_lane``: a green context's), else every SM of the device. Its programs wait for one another, so
+    all of them must be resident at once: one program per SM always is; past that, the compiled kernel's occupancy
+    decides (``compiled()``: the kernel the launch runs, compiled and not launched). A graph captured with a launch that
+    does not fit hangs at its first replay; eagerly the driver refuses it ("too many blocks in cooperative launch")."""
+    from simpleloop.kernels import lane_sms
+
+    sms = lane_sms() or _sm_count(device.index or 0)
+    return programs <= sms or programs <= _blocks_per_sm(compiled()) * sms
+
+
+_BLOCKS_PER_SM: dict[int, int] = {}
+
+
+def _blocks_per_sm(kernel) -> int:
+    """The most blocks of a compiled Triton kernel resident on one SM (the driver's occupancy: registers, shared
+    memory, threads)."""
+    kernel._init_handles()
+    n = _BLOCKS_PER_SM.get(kernel.function)
+    if n is None:
+        import ctypes
+
+        from torch.cuda._utils import _get_cuda_library
+
+        out = ctypes.c_int()
+        err = _get_cuda_library().cuOccupancyMaxActiveBlocksPerMultiprocessor(
+            ctypes.byref(out), ctypes.c_void_p(kernel.function), ctypes.c_int(kernel.metadata.num_warps * 32),
+            ctypes.c_size_t(kernel.metadata.shared))
+        if err:
+            raise RuntimeError(f"cuOccupancyMaxActiveBlocksPerMultiprocessor failed ({err}) for {kernel.name}")
+        n = _BLOCKS_PER_SM[kernel.function] = out.value
+    return n
+
+
 def kv_indices_split(bs: int, max_len: int | None, device: torch.device) -> int:
     """Programs per request of ``fill_kv_indices`` for ``bs`` requests of at most ``max_len`` entries: one up to
     ``KV_INDICES_SPLIT_FROM``, else enough for ``KV_INDICES_BLOCKS_PER_PROGRAM`` blocks each, at most
@@ -165,7 +215,7 @@ def kv_indices_split(bs: int, max_len: int | None, device: torch.device) -> int:
     if not max_len or max_len <= KV_INDICES_SPLIT_FROM or device.type != "cuda" or bs <= 0:
         return 1
     sms = _sm_count(device.index if device.index is not None else torch.cuda.current_device())
-    return max(1, min(triton.cdiv(max_len, span), KV_INDICES_PROGRAMS_PER_SM * sms // bs))
+    return max(1, min(cdiv(max_len, span), KV_INDICES_PROGRAMS_PER_SM * sms // bs))
 
 
 def fill_kv_indices(
@@ -176,15 +226,106 @@ def fill_kv_indices(
     kv_indptr: torch.Tensor,
     out: torch.Tensor,
     max_len: int | None = None,
+    offsets: torch.Tensor | None = None,
 ) -> None:
-    """out[indptr[i] : indptr[i] + len[i]] = req_to_token[req[i], start[i] : start[i] + len[i]].
+    """out[indptr[i] : indptr[i] + len[i]] = req_to_token[req[i], start[i] : start[i] + len[i]] (+ ``offsets[i]``:
+    a mixed-stage forward's pass rows, ``ForwardBatch.pass_offsets``).
     ``max_len``: a bound on every ``len[i]`` (a CUDA graph's: on those of all its replays, since the launch is
     recorded with the graph); long tables are copied by several programs per request (``kv_indices_split``)."""
     bs = req_pool_idx.numel()
     if bs:
         _kv_indices_kernel[(bs, kv_indices_split(bs, max_len, out.device))](
-            req_to_token, req_pool_idx, kv_start, kv_len, kv_indptr, out, req_to_token.stride(0), BLOCK=512
+            req_to_token, req_pool_idx, kv_start, kv_len, kv_indptr, out,
+            offsets if offsets is not None else kv_start, req_to_token.stride(0), BLOCK=512,
+            HAS_OFF=offsets is not None,
         )
+
+
+# (the batch's size, the window and the block's offsets are the same for every replay of a graph: not specialized, so
+# one variant per kind serves every graph size)
+@triton.jit(do_not_specialize=["bs", "row0", "width", "window", "pass_rows"])
+def _decode_index_tables_kernel(
+    req_to_token, rows, pos, passes, staged, out, bs, row0, width, window, pass_rows, stride_row,
+    BLOCK_B: tl.constexpr, BLOCK: tl.constexpr, WINDOWED: tl.constexpr, HAS_PASS: tl.constexpr,
+):
+    """Program (i, c) of ``decode_index_tables``: the staged entries of row i (c == 0; the last row writes the
+    indptrs' last entries and the zeros up to ``width`` too), and blocks c, c + C, ... of its KV indices."""
+    i = tl.program_id(0)
+    j = tl.arange(0, BLOCK_B)
+    pj = tl.load(pos + j, mask=j < bs, other=0).to(tl.int64)
+    p = tl.load(pos + i).to(tl.int64)
+    if WINDOWED:
+        sj = tl.maximum(pj - window + 1, 0)
+        start = tl.maximum(p - window + 1, 0)
+    else:
+        sj = pj * 0
+        start = p * 0
+    n = p + 1 - start
+    dst = tl.sum(tl.where(j < i, pj + 1 - sj, 0))  # (the rows before i: what they take of the table)
+    row = tl.load(rows + i).to(tl.int64)
+    add = p * 0
+    if HAS_PASS:
+        add = tl.load(passes + i).to(tl.int64) * pass_rows
+    if tl.program_id(1) == 0:
+        s = staged + row0.to(tl.int64) * width
+        tl.store(s + i, row.to(tl.int32))
+        tl.store(s + width + i, start.to(tl.int32))
+        tl.store(s + 2 * width + i, n.to(tl.int32))
+        tl.store(s + 3 * width + i, dst.to(tl.int32))
+        tl.store(s + 4 * width + i, p.to(tl.int32))
+        tl.store(s + 5 * width + i, dst.to(tl.int32))
+        tl.store(s + 6 * width + i, i)
+        if HAS_PASS:
+            tl.store(s + 7 * width + i, add.to(tl.int32))
+        if i == bs - 1:  # (the indptrs' last entries; zeros up to ``width``, as the host build's padding)
+            tl.store(s + 5 * width + bs, (dst + n).to(tl.int32))
+            tl.store(s + 6 * width + bs, bs.to(tl.int32))
+            k = tl.arange(0, 4)
+            zero = tl.zeros([4], dtype=tl.int32)
+            for r in tl.static_range(0, 5):
+                tl.store(s + r * width + bs + k, zero, mask=bs + k < width)
+            if HAS_PASS:
+                tl.store(s + 7 * width + bs + k, zero, mask=bs + k < width)
+            for r in tl.static_range(5, 7):
+                tl.store(s + r * width + bs + 1 + k, zero, mask=bs + 1 + k < width)
+    src = req_to_token + row * stride_row + start
+    n32 = n.to(tl.int32)
+    for off in range(tl.program_id(1) * BLOCK, n32, tl.num_programs(1) * BLOCK):
+        idx = off + tl.arange(0, BLOCK)
+        m = idx < n32
+        v = tl.load(src + idx, mask=m)
+        if HAS_PASS:
+            v = v + add
+        tl.store(out + dst + idx, v.to(tl.int32), mask=m)
+
+
+def decode_index_tables(
+    req_to_token: torch.Tensor,
+    rows: torch.Tensor,
+    pos: torch.Tensor,
+    passes: torch.Tensor | None,
+    staged: torch.Tensor,
+    out: torch.Tensor,
+    row0: int,
+    window: int | None,
+    pass_rows: int,
+    max_len: int,
+    block_b: int,
+) -> None:
+    """The index tables of ``rows.numel()`` one-token rows (request rows ``rows``, positions ``pos``; ``passes``: each
+    row's loop pass, its keys ``passes * pass_rows`` rows on in the stacked slots), all on the device: the staged rows
+    of ``RelBiasAttnBackend._build`` (``staged``, rows ``row0`` on of the 2-D block: request rows, key starts, key
+    counts, index offsets, query positions, key and query offsets, the pass offsets), and their KV indices into ``out``
+    (``fill_kv_indices``), the same values the host build gives a decode batch. With no host value in its arguments
+    but the batch's size, it is a kernel a CUDA graph records and replays with the graph's inputs. ``max_len``: a
+    bound on every row's key count (the grid: ``kv_indices_split``); ``block_b``: a power of 2 of at least the rows."""
+    bs = rows.numel()
+    assert bs <= block_b and staged.dim() == 2 and staged.shape[1] >= bs + 1
+    _decode_index_tables_kernel[(bs, kv_indices_split(bs, max_len, out.device))](
+        req_to_token, rows, pos, passes if passes is not None else pos, staged, out, bs, row0, staged.shape[1],
+        window or 0, pass_rows, req_to_token.stride(0), BLOCK_B=block_b, BLOCK=512, WINDOWED=window is not None,
+        HAS_PASS=passes is not None,
+    )
 
 
 # --------------------------------------------------------------------------- embedding rows
@@ -209,9 +350,71 @@ def embed_rows(ids: torch.Tensor, w: torch.Tensor, block: int = 1024) -> torch.T
     out = torch.empty((t, h), dtype=w.dtype, device=w.device)
     if t:
         assert w.stride(1) == 1
-        _embed_rows_kernel[(t, triton.cdiv(h, block))](ids, w, out, h, w.stride(0), out.stride(0), BLOCK=block,
+        _embed_rows_kernel[(t, cdiv(h, block))](ids, w, out, h, w.stride(0), out.stride(0), BLOCK=block,
                                                          num_warps=4)
     return out
+
+
+@triton.jit
+def _scatter_rows_kernel(IDX, S, D, H, stride_s, stride_d, BLOCK: tl.constexpr):
+    """Program (t, b) copies columns [b * BLOCK, (b + 1) * BLOCK) of row t of S into row IDX[t] of D."""
+    t = tl.program_id(0).to(tl.int64)
+    offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < H
+    row = tl.load(IDX + t).to(tl.int64)
+    tl.store(D + row * stride_d + offs, tl.load(S + t * stride_s + offs, mask=m), mask=m)
+
+
+def gather_rows(src: torch.Tensor, rows: torch.Tensor, block: int = 1024) -> torch.Tensor:
+    """``src.index_select(0, rows)`` for a contiguous ``src`` of any row shape (a copy: the same values). PyTorch's
+    small-index kernel runs one block per few rows: B200, 16 rows of 3 x 2304 bf16 in a graph, 10 us against ~2."""
+    return embed_rows(rows, src.view(src.shape[0], -1), block).view(rows.shape[0], *src.shape[1:])
+
+
+def scatter_rows(dst: torch.Tensor, rows: torch.Tensor, src: torch.Tensor, block: int = 1024) -> None:
+    """``dst.index_copy_(0, rows, src)`` for contiguous ``dst`` and ``src`` of the same row shape (a copy). Where
+    ``rows`` repeats a row, one of its sources lands there (as with ``index_copy_``)."""
+    d, s = dst.view(dst.shape[0], -1), src.reshape(src.shape[0], -1)
+    if s.shape[0]:
+        assert d.shape[1] == s.shape[1] and s.stride(1) == 1
+        _scatter_rows_kernel[(s.shape[0], cdiv(d.shape[1], block))](rows, s, d, d.shape[1], s.stride(0),
+                                                                           d.stride(0), BLOCK=block, num_warps=4)
+
+
+@triton.jit
+def _row_slots_kernel(Table, Rows, Pos, Off, Out, Valid, T, stride_t, K: tl.constexpr, KP: tl.constexpr,
+                      HAS_OFF: tl.constexpr, BLOCK: tl.constexpr):
+    """Out[t, j] = Table[Rows[t], max(Pos[t] - j, 0)] (+ Off[t]) and Valid[t, j] = Pos[t] - j >= 0, for j < K."""
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < T
+    row = tl.load(Rows + offs, mask=m, other=0).to(tl.int64)
+    pos = tl.load(Pos + offs, mask=m, other=0).to(tl.int64)
+    j = tl.arange(0, KP)
+    p = pos[:, None] - j[None, :]
+    mk = m[:, None] & (j[None, :] < K)
+    slot = tl.load(Table + row[:, None] * stride_t + tl.maximum(p, 0), mask=mk, other=0)
+    if HAS_OFF:
+        slot += tl.load(Off + offs, mask=m, other=0).to(tl.int64)[:, None]
+    out = offs.to(tl.int64)[:, None] * K + j[None, :]
+    tl.store(Out + out, slot, mask=mk)
+    tl.store(Valid + out, p >= 0, mask=mk)
+
+
+def row_slots(table: torch.Tensor, rows: torch.Tensor, positions: torch.Tensor, k: int,
+              offsets: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """(slots [T, k] of ``table``'s dtype, valid [T, k] bool): ``table[rows, (positions - j).clamp(min=0)]`` (+
+    ``offsets``) and ``positions - j >= 0`` for lags j < k, in one launch (the token windows and KV rows of a decode
+    batch: six small PyTorch kernels each otherwise)."""
+    t = rows.shape[0]
+    slots = torch.empty(t, k, dtype=table.dtype, device=table.device)
+    valid = torch.empty(t, k, dtype=torch.bool, device=table.device)
+    if t:
+        assert table.stride(1) == 1
+        block = 128
+        _row_slots_kernel[(cdiv(t, block),)](
+            table, rows, positions, offsets if offsets is not None else rows, slots, valid, t, table.stride(0), K=k,
+            KP=max(2, next_power_of_2(k)), HAS_OFF=offsets is not None, BLOCK=block, num_warps=4)
+    return slots, valid
 
 
 # --------------------------------------------------------------------------- KV store
@@ -244,7 +447,7 @@ def store_kv(k_buf: torch.Tensor, v_buf: torch.Tensor, loc: torch.Tensor, k: tor
     k2, v2 = k.reshape(t, -1), v.reshape(t, -1)
     dk, dv = k2.shape[1], v2.shape[1]
     assert k2.stride(1) == 1 and v2.stride(1) == 1 and k_buf[0].numel() == dk and v_buf[0].numel() == dv
-    block = triton.next_power_of_2(max(dk, dv))
+    block = next_power_of_2(max(dk, dv))
     _store_kv_kernel[(t, 2)](
         k2, v2, k_buf, v_buf, loc, k2.stride(0), v2.stride(0), k_buf.stride(0), v_buf.stride(0), dk, dv,
         BLOCK=block, num_warps=max(1, min(8, block // 256)), **pdl(k2),
@@ -554,7 +757,7 @@ def rope_qk_store(
         if (is_neox and rotary_dim == d and dv == d and d >= 32 and d & (d - 1) == 0 and q_norm_scale is None
                 and not k_norm):
             hg, tb = _wide_tile(num_heads, num_kv_heads, d)
-            _rope_qk_store_wide_kernel[(triton.cdiv(t, tb), (num_heads + 2 * num_kv_heads) // hg)](
+            _rope_qk_store_wide_kernel[(cdiv(t, tb), (num_heads + 2 * num_kv_heads) // hg)](
                 q, k, v, q_out, k_buf, v_buf, loc, positions, cos_sin, t,
                 q.stride(0), k.stride(0), v.stride(0), q_out.stride(0), k_buf.stride(0), v_buf.stride(0),
                 cos_sin.stride(0), H=num_heads, HKV=num_kv_heads, D=d, HG=hg, TB=tb, num_warps=4, **pdl(q),
@@ -566,30 +769,30 @@ def rope_qk_store(
     # per-head kernel's: tests/test_dense_prefill_kernels.py)
     if (0 < ROPE_HEADS_FROM <= t and q_norm_scale is not None and k_norm and d == dv == 256 and q.dtype == torch.bfloat16
             and q.is_cuda and preload("rope") and _preload_arch()):
-        _rope_qk_store_heads_kernel[(triton.cdiv(t, 2),)](
+        _rope_qk_store_heads_kernel[(cdiv(t, 2),)](
             q, k, v, q_out, k_buf, v_buf, loc, positions, cos_sin, q_norm_scale, t,
             q.stride(0), k.stride(0), v.stride(0), q_out.stride(0), k_buf.stride(0), v_buf.stride(0), cos_sin.stride(0),
             float(q_norm_factor), eps,
             H=num_heads, HKV=num_kv_heads, D=d, DV=dv, ROT=rotary_dim, NEOX=is_neox,
             Q_NORM=q_norm_scale is not None, K_NORM=k_norm,
-            TB=2, BLOCK_D=triton.next_power_of_2(d), BLOCK_DV=triton.next_power_of_2(dv),
+            TB=2, BLOCK_D=next_power_of_2(d), BLOCK_DV=next_power_of_2(dv),
             num_warps=2, **pdl(q),
         )
         return q_out
     if t:
-        tb = min(16, triton.next_power_of_2(t))  # token tile: one program per (tile, head)
-        block = triton.next_power_of_2(max(d, dv))
+        tb = min(16, next_power_of_2(t))  # token tile: one program per (tile, head)
+        block = next_power_of_2(max(d, dv))
         opts = pdl(q)
         # positions, tables and q-norm scale before the PDL wait (sm_100 and sm_90: the same bits,
         # tests/test_dense_decode_kernels.py), at any token count (one binary per configuration, as before)
         pre = opts["USE_PDL"] and preload("rope")
-        _rope_qk_store_kernel[(triton.cdiv(t, tb), num_heads + 2 * num_kv_heads)](
+        _rope_qk_store_kernel[(cdiv(t, tb), num_heads + 2 * num_kv_heads)](
             q, k, v, q_out, k_buf, v_buf, loc, positions, cos_sin, q_norm_scale if q_norm_scale is not None else q, t,
             q.stride(0), k.stride(0), v.stride(0), q_out.stride(0), k_buf.stride(0), v_buf.stride(0), cos_sin.stride(0),
             float(q_norm_factor), eps,
             H=num_heads, HKV=num_kv_heads, D=d, DV=dv, ROT=rotary_dim, NEOX=is_neox,
             Q_NORM=q_norm_scale is not None, K_NORM=k_norm,
-            TB=tb, BLOCK_D=triton.next_power_of_2(d), BLOCK_DV=triton.next_power_of_2(dv),
+            TB=tb, BLOCK_D=next_power_of_2(d), BLOCK_DV=next_power_of_2(dv),
             num_warps=max(1, min(8, tb * block // 512)), PRE=pre, **opts,
         )
     return q_out
@@ -648,9 +851,9 @@ def gate_mix(q: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor, global_o
     out = torch.empty((t, h * d), dtype=q.dtype, device=q.device)
     if t:
         tb = tile or (GATE_MIX_TILE if t >= GATE_MIX_TILE_FROM else 1)
-        _gate_mix_kernel[(triton.cdiv(t, tb), h)](
+        _gate_mix_kernel[(cdiv(t, tb), h)](
             q, weight, bias, global_out, local_out, out, t, q.stride(0), global_out.stride(0), local_out.stride(0),
-            H=h, D=d, BLOCK_D=triton.next_power_of_2(d), TB=tb, num_warps=max(1, min(4, d // 64)), **pdl(q),
+            H=h, D=d, BLOCK_D=next_power_of_2(d), TB=tb, num_warps=max(1, min(4, d // 64)), **pdl(q),
         )
     return out
 
@@ -699,7 +902,7 @@ def silu_and_mul(x: torch.Tensor, block: int = 1024) -> torch.Tensor:
     assert x.stride(1) == 1 and x.dtype == torch.bfloat16
     out = torch.empty((t, d), dtype=x.dtype, device=x.device)
     if t:
-        _silu_and_mul_kernel[(t, triton.cdiv(d, block))](
+        _silu_and_mul_kernel[(t, cdiv(d, block))](
             x, out, d, x.stride(0), out.stride(0), BLOCK=block, num_warps=4, **pdl(x),
         )
     return out
@@ -754,7 +957,7 @@ def l2norm(
     m, hd = x.shape
     d = hd // num_heads
     y = torch.empty((m, hd), dtype=x.dtype, device=x.device)
-    block = triton.next_power_of_2(d)
+    block = next_power_of_2(d)
     _l2norm_kernel[(m * num_heads,)](
         x, y, sq_scale if sq_scale is not None else x, x.stride(0), num_heads, d, float(scale_factor), eps,
         HAS_SCALE=sq_scale is not None, BLOCK=block, num_warps=_warps(block), **pdl(y),
@@ -793,7 +996,7 @@ def gated_l2norm(o: torch.Tensor, gate: torch.Tensor, s_gate: torch.Tensor, s_fa
     assert o.stride(-1) == 1 and gate.stride(-1) == 1
     t, n = o.shape
     y = torch.empty((t, n), dtype=o.dtype, device=o.device)
-    block = triton.next_power_of_2(n)
+    block = next_power_of_2(n)
     opts = pdl(y)
     pre = (2 if gate_ready else 1) if opts["USE_PDL"] and preload("ngpt") else 0
     kw = {}
@@ -837,7 +1040,7 @@ def ngpt_mlp_act(gate_up: torch.Tensor, suv_gate: torch.Tensor, suv_up: torch.Te
     t, n2 = gate_up.shape
     n = n2 // 2
     y = torch.empty((t, n), dtype=gate_up.dtype, device=gate_up.device)
-    block = triton.next_power_of_2(n)
+    block = next_power_of_2(n)
     opts = pdl(y)
     if block == 8192 and opts["USE_PDL"] and _prefill_rows(t, gate_up):  # (NGPT_PREFILL_ROWS)
         _ngpt_mlp_act_kernel[(t,)](
@@ -897,7 +1100,7 @@ def slerp_alpha(a: torch.Tensor, b: torch.Tensor, alpha: torch.Tensor, alpha_sca
     assert a.stride(-1) == 1 and b.stride(-1) == 1 and a.shape == b.shape
     t, n = a.shape
     y = torch.empty((t, n), dtype=a.dtype, device=a.device)
-    block = triton.next_power_of_2(n)
+    block = next_power_of_2(n)
     # (float32: the norm stays a kernel of its own. Fused, some rows of 3000 columns differed from l2norm's in the
     # last bit on B200; bf16 rows matched bit for bit at every width tested, and Dory end to end.)
     fused = renorm and a.dtype != torch.float32
@@ -938,7 +1141,7 @@ def scale_columns(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     m, n = x.shape
     y = torch.empty((m, n), dtype=torch.float32, device=x.device)
     if m:
-        _scale_columns_kernel[(m, triton.cdiv(n, SCALE_COLUMNS_BLOCK))](
+        _scale_columns_kernel[(m, cdiv(n, SCALE_COLUMNS_BLOCK))](
             x, scale, y, x.stride(0), n, BLOCK=SCALE_COLUMNS_BLOCK, num_warps=4, **pdl(y))
     return y
 
@@ -976,7 +1179,7 @@ def rms_add_rms(x: torch.Tensor, residual: torch.Tensor, w1: torch.Tensor, eps1:
     assert x.dim() == 2 and x.shape == residual.shape and x.stride(1) == 1 and residual.stride(1) == 1
     t, n = x.shape
     if t:
-        block = triton.next_power_of_2(n)
+        block = next_power_of_2(n)
         _rms_add_rms_kernel[(t,)](
             x, residual, w1, w2, x.stride(0), residual.stride(0), float(n), eps1, eps2,
             BLOCK=block, num_warps=_warps(block), **pdl(x),

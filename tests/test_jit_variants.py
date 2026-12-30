@@ -91,6 +91,36 @@ def test_listed_arguments_are_integer_parameters_of_the_kernels():
             assert set(listed[arg]) <= set(JV._REPR), (key, arg)
 
 
+def test_split3_rows_compile_ahead_in_both_classes():
+    """Inkling's fp32-on-bf16 GEMM (kernels/split3.py) takes the forward's rows as M: an eager forward of mixed depths
+    has 9-15 rows at its deep loops (16-row tiles), a class no start-up run reached (TML: compiled while serving,
+    0.4-0.6 s each on an empty cache). A launch noted with 16 rows compiles the other class too."""
+    pytest.importorskip("triton")
+    from simpleloop.kernels.split3 import _gemm_split3_kernel as k
+
+    rec = JV._Recorder()
+    x = torch.zeros(4)
+    rec.note(k, (x, x, x, x, x, 16, 64, 512, 0, 512, 0, 0, 512, 0, 64, 0.0),
+             dict(BM=16, BN=32, BK=128, CHUNKED=True, SPLIT=1, USE_PDL=False, TERMS=1, PFL=0, num_warps=4,
+                  num_stages=3))
+    assert sorted(args["M"] for _, _, args, _ in JV._variants(rec)) == [16, 17]
+
+
+@cuda
+def test_split3_rows_of_a_deep_loop_do_not_compile_while_serving():
+    from simpleloop.kernels import split3 as S3
+
+    w3 = S3.split_terms(torch.randn(64, 512, device="cuda").bfloat16().float())  # (bf16 values: one term)
+    a = torch.randn(16, 512, device="cuda", dtype=torch.bfloat16)
+    with JV.recording() as rec:
+        full = S3.gemm_split3(a, w3)
+    JV.compile_recorded(rec)
+    n = JV._cached(S3._gemm_split3_kernel)
+    part = S3.gemm_split3(a[:12], w3)
+    assert JV._cached(S3._gemm_split3_kernel) == n
+    assert torch.equal(part, full[:12])
+
+
 def _toy_kernel():
     import triton
     import triton.language as tl
@@ -154,6 +184,52 @@ def test_variants_noted_on_two_devices_run_on_both(monkeypatch):
                 assert torch.equal(y[:t], x[:t] * 2 + 3)
 
 
+def test_compiled_binaries_are_loaded_once_on_their_devices(monkeypatch):
+    """``load_compiled`` loads what ``warmup`` compiled and did not load, on the devices asked for, once."""
+    import contextlib
+
+    class _Kernel:
+        def __init__(self):
+            self.module, self.loads = None, 0
+
+        def _init_handles(self):
+            self.loads += 1
+            self.module = object()
+
+    k0, k1, loaded, on1 = _Kernel(), _Kernel(), _Kernel(), _Kernel()
+    loaded.module = object()
+    fn = _FakeFn("_k", ["X"])
+    fn.device_caches = {0: ({"a": k0, "b": k1, "c": loaded}, None), 1: ({"a": on1}, None)}
+    monkeypatch.setattr(torch.cuda, "device", lambda dev: contextlib.nullcontext())
+    assert JV.load_compiled([fn], [0]) == 2 and k0.module is not None and k1.module is not None
+    assert loaded.loads == 0 and on1.module is None  # (loaded before; another device)
+    assert JV.load_compiled([fn]) == 1 and on1.loads == 1 and JV.load_compiled([fn]) == 0
+
+
+@cuda
+def test_variants_compiled_ahead_are_loaded_before_their_first_launch(monkeypatch):
+    """Triton loads a binary at its first launch, and a load waits for the device's queue: the variants compiled at
+    start-up are loaded there too, so a batch's first launch of one does not wait for the forwards before it."""
+    k = _toy_kernel()
+    monkeypatch.setitem(JV.VARYING, f"{k.module}:{k.fn.__qualname__}", {"T": "1dn"})
+    x = torch.randn(256, device="cuda")
+    with JV.recording() as rec:
+        _launch(k, x, 32)
+    assert JV.compile_recorded(rec)[0] == 2
+    binaries = [b for c in k.device_caches.values() for b in c[0].values()]
+    assert len(binaries) == 3 and all(b.module is not None for b in binaries)
+
+
+@cuda
+def test_argmax_binaries_are_loaded_at_their_warm_up():
+    from simpleloop.kernels import logits as LG
+
+    LG.warm_up_argmax(torch.device("cuda"), 1000)
+    binaries = [b for k in (LG._argmax_part_kernel, LG._argmax_final_kernel) for c in k.device_caches.values()
+                for b in c[0].values()]
+    assert binaries and all(b.module is not None for b in binaries)
+
+
 @cuda
 def test_each_configuration_gets_every_class(monkeypatch):
     k = _toy_kernel()
@@ -197,6 +273,7 @@ def test_align_block_rows_follow_quantized_moe():
 
 @cuda
 def test_align_warm_up_runs_each_path_and_block_size(monkeypatch):
+    from simpleloop import kernels
     from simpleloop.kernels import hopper_moe as HM, inkling_triton as K
 
     calls, orig = [], K.moe_align
@@ -210,7 +287,8 @@ def test_align_warm_up_runs_each_path_and_block_size(monkeypatch):
     assert K.warm_up_align(dev, 128, 8, 16384, lambda tk: HM.block_rows(tk, 128)) == len(calls) == len(set(calls))
     assert {bm for bm, _ in calls} == {8, 16, 32, 64, 128}
     assert {p for _, p in calls} == {"small", "atomic", "parallel"}
-    assert int(K._ALIGN_COUNTERS[(dev, 128)].abs().sum()) == 0  # reset, as after any call
+    counts = kernels._LANE_SCRATCH[kernels.lane_scratch_key("moe_align", dev, (128,), torch.int32)]  # (lane 0)
+    assert int(counts.abs().sum()) == 0  # reset, as after any call
 
 
 @pytest.mark.parametrize("num_experts,top_k", [(128, 8), (256, 8), (64, 4)])

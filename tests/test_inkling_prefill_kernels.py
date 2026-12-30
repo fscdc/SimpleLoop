@@ -1,7 +1,9 @@
 """Inkling's prefill-shaped kernels (kernels/inkling_triton.py): the token-tiled AttnRes and
 conv-residual kernels against the per-token kernels and the fp32 reference."""
 
+import itertools
 import math
+import types
 
 import pytest
 import torch
@@ -541,6 +543,26 @@ def test_far_key_calls_keep_the_packed_varlen_bits(q_lens, prefixes, monkeypatch
     assert torch.equal(ref.view(torch.int16), got.view(torch.int16))
 
 
+@pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=cuda)])
+def test_message_gate_products_keep_bmms_bits(dev):
+    """The message gates' batched products (``inkling_triton._bmm``: ``torch.bmm`` into an output of its own, which
+    skips the Python router torch keeps in front of ``aten::bmm``) give ``torch.bmm``'s values bit for bit, in the
+    shapes and layouts the gates take (a slice of the stacked gate inputs, the transposed down / up weights)."""
+    pytest.importorskip("triton")  # the module imports Triton (not installed with the CPU wheel of torch)
+    from simpleloop.kernels import inkling_triton as K
+
+    g = torch.Generator(device="cpu").manual_seed(0)
+    g_in = torch.randn(4, 300, 2 * 256, generator=g).to(dev, torch.bfloat16)
+    down = torch.randn(4, 64, 2 * 256, generator=g).to(dev, torch.bfloat16)
+    up = torch.randn(4, 2 * 256, 64, generator=g).to(dev)
+    for a, b in ((g_in[:3], down[:3].transpose(1, 2)), (g_in[3:], down[3:].transpose(1, 2))):
+        got, want = K._bmm(a, b), torch.bmm(a, b)
+        assert got.dtype == want.dtype and got.shape == want.shape and got.is_contiguous()
+        assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    a = torch.bmm(g_in, down.transpose(1, 2)).float()
+    assert torch.equal(K._bmm(a, up.transpose(1, 2)), torch.bmm(a, up.transpose(1, 2)))
+
+
 def test_kv_groups_bound_the_gathered_keys():
     """``kv_groups``: consecutive requests whose keys add up to at most the limit, a request with more alone, the key
     and query ranges in the batch's tables; None when the batch fits."""
@@ -551,6 +573,12 @@ def test_kv_groups_bound_the_gathered_keys():
     assert RB.kv_groups([5, 6, 7], [1, 2, 3], 11) == [(0, 2, 0, 11, 0, 3), (2, 3, 11, 18, 3, 6)]
     assert RB.kv_groups([30, 4, 4, 40, 1], [3, 1, 1, 2, 1], 10) == [
         (0, 1, 0, 30, 0, 3), (1, 3, 30, 38, 3, 5), (3, 4, 38, 78, 5, 7), (4, 5, 78, 79, 7, 8)]
+    # at most three blocks of 128 queries: a request takes whole ones, one of more than three is alone
+    assert RB.query_blocks([1, 128, 129, 600]) == 1 + 1 + 2 + 5
+    assert RB.kv_groups([1, 128, 129, 600, 5], [1, 128, 129, 600, 5], 10**9, 3) == [
+        (0, 2, 0, 129, 0, 129), (2, 3, 129, 258, 129, 258), (3, 4, 258, 858, 258, 858), (4, 5, 858, 863, 858, 863)]
+    assert RB.kv_groups([9, 9, 9], [128, 128, 128], 10**9, 3) is None and len(RB.kv_groups([9, 9, 9], [1, 1, 1], 9, 3)) == 3
+    assert [g[:2] for g in RB.kv_groups([9] * 7, [9] * 7, 10**9, 3)] == [(0, 3), (3, 6), (6, 7)]  # (each group counts anew)
     assert RB.gather_limit(1 << 20) == 1 << 20 and RB.gather_limit(1000) == RB.GATHER_MAX_ROWS
 
 
@@ -647,3 +675,93 @@ def test_far_split_builds_no_kernel_past_the_warm_up(monkeypatch):
     torch.cuda.synchronize()
     assert not built
     assert torch.equal(whole.view(torch.int16), got.view(torch.int16))
+
+
+@pytest.mark.skipif(not _stag_ok(), reason="the staggered bias table: sm_90 / sm_100")
+@pytest.mark.parametrize("window", [None, 1024])
+def test_many_short_prompts_take_a_bounded_bias_table(window, monkeypatch):
+    """A fresh batch of many short prompts (170 of 64-128 tokens in one forward ran out of memory in a 2.4 GiB staggered
+    table): the table has the rows of the prompts' own blocks, and past ``STAG_TABLE_MAX_BYTES`` the batch runs in groups of
+    requests, its keys in token order (``kv_dense``) sliced with them: the bits of one call whose table has rows for any split."""
+    from simpleloop.kernels import rel_bias_attention_triton as RB
+
+    g = torch.Generator().manual_seed(5)
+    q_lens = torch.randint(1, 200, (40,), generator=g).tolist()
+    (q, k_buf, v_buf, _, sinks), kw, rel, proj = _prefill_attention_case(
+        window, **INK, q_lens=q_lens, prefixes=[0] * len(q_lens), with_rel=True)
+    sp, idx = RB.stag_proj(proj), kw["kv_indices"].long()
+    dense = (k_buf[idx].contiguous(), v_buf[idx].contiguous())
+    tables = {k: kw[k] for k in ("kv_indices", "kv_indptr", "kv_pos0", "q_indptr", "q_pos0", "max_q_len")}
+    sizes, table = [], RB.stag_table
+    monkeypatch.setattr(RB, "stag_table", lambda *a: (out := table(*a), sizes.append(2 * out[0].numel()))[0])
+
+    def call(rows, tabs, lens, cache):
+        r = slice(None) if rows is None else rows
+        return RB.rel_bias_attention_prefill_stag(
+            q[r], k_buf, v_buf, rel[r], sp, sinks[r], scale=kw["scale"], window=window, gate=kw["gate"][r], extent=INK["ext"],
+            cache=cache, cache_key=window, kv_dense=tuple(x[r] for x in dense), **tabs)
+
+    want = call(None, tables, q_lens, {})
+    blocks = RB.query_blocks(q_lens)
+    exact = RB.prefill_in_groups(call, dict(tables, q_blocks=blocks), q_lens, q_lens, sum(q_lens), {}, max_blocks=blocks)
+    monkeypatch.setattr(RB, "STAG_TABLE_MAX_BYTES", sizes[0] // 5)
+    most = RB.stag_max_blocks(INK["h"], sp)
+    split = RB.prefill_in_groups(call, tables, q_lens, q_lens, sum(q_lens), {}, key="k", max_blocks=most)
+    assert sizes[1] < sizes[0] and len(sizes) > 4 and max(sizes[2:]) < sizes[0] // 5 * 1.1, sizes
+    for got in (exact, split):
+        assert torch.equal(want.view(torch.int16), got.view(torch.int16))
+
+
+def test_the_bias_tables_rows_and_bound():
+    """``stag_rows`` with the batch's own blocks: the rows of a table for any split of the tokens, without those that no block
+    reads. ``stag_max_blocks``: as many blocks as fit 1 GiB."""
+    pytest.importorskip("triton")
+    from simpleloop.kernels import rel_bias_attention_triton as RB
+
+    n, row = RB.stag_max_blocks(24, torch.empty(8, 16, RB.stag_pitch(1024) - 1)), 2 * 24 * RB.STAG_SLOT * RB.stag_pitch(1024)
+    assert n * row <= 1 << 30 < (n + 1) * row
+    lens = [1, 128, 129, 600, 5]
+    indptr, pos = torch.tensor([0, *itertools.accumulate(lens)]), torch.zeros(5, dtype=torch.int64)
+    blocks = RB.query_blocks(lens)
+    any_split = RB.stag_rows(indptr, pos, pos, sum(lens), 1024, None, 600)
+    own = RB.stag_rows(indptr, pos, pos, sum(lens), 1024, None, 600, q_blocks=blocks)
+    assert own[3] == RB.STAG_SLOT * blocks < any_split[3] and torch.equal(own[2], any_split[2])
+    assert torch.equal(any_split[0][: own[3]], own[0]) and torch.equal(any_split[1][: own[3]], own[1])
+    for starts, m in zip(own[2].view(5, -1), lens):
+        last = (m - 1) // 128
+        assert int(starts[last]) + m - 128 * last <= own[3]
+
+
+def test_the_model_runs_many_short_prompts_in_groups(monkeypatch):
+    """``_prefill_attention`` of a fresh batch whose bias table passes the bound: groups of requests, each with its keys in
+    token order and its own number of blocks, whatever the limit of gathered keys (it gathers none)."""
+    pytest.importorskip("triton")
+    from simpleloop.kernels import rel_bias_attention_triton as RB
+    from simpleloop.models.inkling2 import _prefill_attention
+
+    calls = []
+
+    def stag(q, k_buf, v_buf, rel, sp, sinks, *, kv_dense, q_blocks, **kw):
+        calls.append((q.shape[0], q_blocks))
+        assert torch.equal(kv_dense[0], q)
+        return q
+
+    monkeypatch.setattr(RB, "stag_prefill_ok", lambda *a: True)
+    monkeypatch.setattr(RB, "far_prefill_ok", lambda *a: False)
+    monkeypatch.setattr(RB, "rel_bias_attention_prefill_stag", stag)
+    monkeypatch.setattr(RB, "GATHER_MAX_ROWS", 1)
+    sp, lens = torch.empty(8, 4, RB.stag_pitch(64) - 1), [70, 80, 130, 90, 20]
+    t = sum(lens)
+    q, indptr = torch.randn(t, 2, 8), torch.tensor([0, *itertools.accumulate(lens)])
+    tables = dict(kv_indices=torch.arange(t), kv_indptr=indptr, kv_pos0=torch.zeros(5), q_indptr=indptr, q_pos0=torch.zeros(5),
+                  max_q_len=130)
+    fb = types.SimpleNamespace(scratch={}, req_to_token_pool=types.SimpleNamespace(max_context_len=1))
+    for blocks, want in ((3, [(150, 2), (220, 3), (20, 1)]), (100, [(390, 6)])):
+        monkeypatch.setattr(RB, "STAG_TABLE_MAX_BYTES", blocks * 2 * 2 * RB.STAG_SLOT * RB.stag_pitch(64))
+        for window in (None, 16):
+            fb.scratch.clear()
+            calls.clear()
+            attn = types.SimpleNamespace(head_dim=8, heads=2, window=window)
+            out = _prefill_attention(attn, sp, q, torch.zeros(t, 2, 4), None, None, torch.zeros(4, 64), torch.zeros(t, 2),
+                                     torch.zeros(t, 2), tables, fb, (q, q), lens, lens)
+            assert torch.equal(out, q.reshape(t, -1)) and calls == want

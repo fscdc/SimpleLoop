@@ -4,7 +4,7 @@ One model on several GPUs of one node, in one process. Two modes:
 
 | Mode | What it adds | Exact? | Models |
 |---|---|---|---|
-| Layer split (`device_map`) | memory: a model, or a KV pool, too big for one GPU | bit for bit the one-GPU engine | Ouro, IQuest, Nanbeige, Dory |
+| Layer split (`device_map`) | memory: a model, or a KV pool, too big for one GPU | the one-GPU engine's computation; the last bits can differ ([below](#layer-split)) | Ouro, IQuest, Nanbeige, Dory |
 | Tensor parallelism (`tp_size`) | memory, and speed where the weights' memory traffic bounds a step | within the bf16 envelope (partial sums are rounded before they are added) | Ouro, IQuest, Nanbeige |
 
 Use the layer split when the goal is to fit; use tensor parallelism for a large model whose decode step waits for its weights. For a small model at small batches tensor parallelism is slower than one GPU ([numbers below](#when-it-pays)).
@@ -31,7 +31,7 @@ engine = Engine(model_path="...", device_map="cuda:0=0-39,cuda:1=40-79")        
 Contiguous groups of layers live on different devices, in one process. A token's hidden state is handed from device to device as it passes the layers. A loop model runs its stack once per loop, so the state crosses every boundary once per loop and returns to the first device for the next one.
 
 - **It adds memory, not speed.** At any moment one device works, so a step takes what it takes on one GPU plus the hand-overs. Use it when the weights or the KV pool do not fit one GPU.
-- **It is exact.** Every kernel sees the inputs it sees on one device, and a layer runs the same kernel wherever it lives: the outputs are the one-device engine's, bit for bit.
+- **It is exact, up to the kernel a GEMM runs.** Every layer sees the inputs it sees on one device; in fp32 on the CPU the outputs are the one-device engine's, bit for bit. On GPUs bf16 log-probabilities can differ in their last bits, and with them a near-tie between two tokens: a batch that mixes depths runs eagerly at its own row count instead of in a depth graph, and a GEMM shape that no start-up run covered is timed where the one-device engine takes cuBLAS ([Kernel choice](../design/autotuning.md)). Ouro-1.4B on two B200, 16 running requests: with one depth 40 of 40 outputs equal and 36–40 of 40 bit for bit, with depths 1–4 mixed 40 of 40 equal and 15–16 bit for bit.
 - **Everything else keeps working:** continuous batching, chunked prefill, the prefix cache, retraction, windowed KV families, every KV policy, a depth per request, decode and prefill CUDA graphs, overlap scheduling.
 
 ### What lives where
@@ -76,7 +76,7 @@ Two B200 of one node, bf16, 1024-token prompts, the default attention backend; o
 - Models: Ouro, IQuest, Nanbeige and Dory. Inkling 2 Mini is not covered (its layers read each other's residuals and state).
 - LFlash is single-device (its drafter pass and loop-range graphs). The n-gram speculation works, eagerly as on one device.
 - Side-stream prefill is off with a split: its graphs are chains over the devices, and nothing runs beside a chain.
-- Mixed steps (`prefill_mixed_step`) run on request only (`prefill_mixed_step=True`): a mixed graph is then a chain of graphs over the devices like the others (the prompt's last row is picked on the home device), with the one-GPU engine's outputs, bit for bit.
+- Mixed steps (`prefill_mixed_step`) run on request only (`prefill_mixed_step=True`): a mixed graph is then a chain of graphs over the devices like the others (the prompt's last row is picked on the home device).
 - The `trtllm` attention backend builds one more copy of FlashInfer's TRT-LLM-gen attention library per extra device at the first start (about a minute, cached): the library keeps its loaded kernels per process, bound to the first device that used them.
 - Eager decode (no CUDA graphs) is host-bound and slow, with or without a split. Serve a split with graphs.
 

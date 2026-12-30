@@ -237,13 +237,13 @@ def _no_leak(engine) -> None:
     """Every row of every family is free or held by the prefix cache, exactly once."""
     sch, runner = engine.scheduler, engine.runner
     pool = runner.req_to_token_pool
-    assert not sch.running and sorted(pool.free_slots) == list(range(pool.size))
+    assert not sch.running and sorted(pool.all_free()) == list(range(pool.size))
     cached = sch.tree_cache.total_size() if hasattr(sch.tree_cache, "total_size") else 0
     assert runner.token_allocator.available_size() + cached == runner.max_total_tokens
     for g in range(1, len(runner.allocators)):
         assert runner.allocators[g].available_size() + sch.tree_cache.window_size(g) == runner.family_capacity[g], g
     for g, alloc in enumerate(runner.allocators):
-        rows = alloc.free_slots.tolist() + _tree_rows(sch.tree_cache, g)
+        rows = alloc.all_free().tolist() + _tree_rows(sch.tree_cache, g)
         assert sorted(rows) == list(range(1, alloc.size + 1)), g
 
 

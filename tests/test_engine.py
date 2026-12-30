@@ -15,6 +15,7 @@ import torch
 
 from conftest import (
     CONFIGS,
+    admission_bounds,
     checkpoint_for,
     dory_config,
     full_logits,
@@ -27,6 +28,7 @@ from conftest import (
 from reference_models import REFERENCES, ouro_shared_kv_logits
 from simpleloop.managers.io_struct import SamplingParams
 from simpleloop.managers.schedule_batch import Req
+from simpleloop.managers.scheduler import Launch
 
 ATOL = 2e-4
 REF_ARCHS = sorted(REFERENCES)
@@ -176,6 +178,31 @@ def _streamed(engine, prompts, params):
     return [engine._output(q) for q in reqs]
 
 
+def test_a_batch_queues_its_longest_requests_first_when_asked():
+    """``batch_order="longest"``: a call's requests are queued by decode work (max_new_tokens x (passes + 1)), equal ones in the
+    call's order, and returned in the call's order with the same tokens; a long request given last then no longer decodes
+    on alone. "given" queues them as they come."""
+    lens, depths = [4, 4, 6, 4, 4, 7, 4, 24], [2, 2, 1, 2, 3, 1, 2, 2]
+    params = [{**_greedy(n), "num_loops": d} for n, d in zip(lens, depths)]
+    prompts, seen = random_prompts(8, 6, 14, seed=11), {}
+    for order in ("given", "longest"):
+        engine = strong_engine("ouro", max_running_requests=2, batch_order=order)
+        sch, queued, steps = engine.scheduler, [], []
+        add, step = sch.add_request, sch.step
+        sch.add_request = lambda r: (queued.append(prompts.index(r.origin_input_ids)), add(r))[1]
+        sch.step = lambda: (steps.append(None), step())[1]
+        outs = engine.generate(input_ids=prompts, sampling_params=params)
+        for prompt, out, d in zip(prompts, outs, depths):
+            _check_against_oracle(engine, [prompt], [out], num_loops=d)
+        seen[order] = queued, len(steps), [o["output_ids"] for o in outs]
+        assert [len(o["output_ids"]) for o in outs] == lens
+    assert seen["given"][0] == list(range(8))
+    assert seen["longest"][0] == [7, 4, 5, 0, 1, 2, 3, 6]  # (72, 16, 14, then 12 each; by the passes alone 5 were last)
+    assert seen["longest"][2] == seen["given"][2] and seen["longest"][1] < seen["given"][1], seen
+    with pytest.raises(ValueError, match="batch_order"):
+        strong_engine("ouro", batch_order="shortest")
+
+
 @pytest.mark.parametrize("pack", [None, 12])
 @pytest.mark.parametrize("together", [False, True])
 def test_prefill_pack_tokens_bounds_the_prompts_sharing_a_forward(pack, together):
@@ -234,6 +261,36 @@ def test_mixed_depth_batch_matches_solo_runs(page_size):
         assert out["meta_info"]["loop_schedule"]["num_loops"] == d
         _check_against_oracle(engine, [prompt], [out], num_loops=d)
     assert len({tuple(o["output_ids"]) for o in batched}) > 1
+
+
+def test_forward_and_prefill_pieces_share_the_graph_route(monkeypatch):
+    """``ModelRunner._graph_route`` is the one routing rule of ``forward`` and ``prefill_pieces``: a prefill that a
+    graph serves replays it in ``forward`` and is not cut into pieces; one that none serves runs eagerly, whole or a
+    loop at a time (``EagerForward``), with the same logits."""
+    from conftest import build_forward_batch
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+    from simpleloop.model_executor.forward_batch import ForwardMode
+
+    engine = strong_engine("ouro", max_loops=3, num_loops=3)
+    r = engine.runner
+    prompt = random_prompts(1, 8, 9, seed=7)[0]
+
+    def batch():
+        req = Req(rid="probe", origin_input_ids=list(prompt), sampling_params=SamplingParams(), num_loops=3,
+                  kv_policy=r.runtime.kv_policy)
+        req.req_pool_idx = r.req_to_token_pool.alloc()
+        return build_forward_batch(r, ForwardMode.EXTEND, [req], [list(prompt)])
+
+    assert r.graph_runner is None
+    whole = r.forward(batch())
+    pieces, got = r.prefill_pieces(batch()), None
+    while got is None:
+        got = pieces.launch()
+    assert pieces.loops == 3 and torch.equal(got, whole)
+    replayed = torch.zeros(1, whole.shape[1])
+    monkeypatch.setattr(r, "_graph_route", lambda fb, *a, **k: lambda: replayed)
+    assert r.prefill_pieces(batch()) is None and r.forward(batch()) is replayed
 
 
 def test_depth_outside_trained_range_is_rejected():
@@ -297,8 +354,30 @@ def test_requests_that_cannot_stop_early_reserve_all_they_generate(page_size):
                    num_loops=r.default_loops, kv_policy=r.runtime.kv_policy)
 
     sch.new_token_ratio = 0.25
-    assert sch._reserved([req(ignore_eos=True)]) == 16
-    assert sch._reserved([req()]) == sch._reserved([req(ignore_eos=True, stop_token_ids=[3])]) == 4
+    assert sch._future([req(ignore_eos=True)]).exact() == [16]
+    assert sch._future([req()]).exact() == sch._future([req(ignore_eos=True, stop_token_ids=[3])]).exact() == [4]
+
+
+def test_a_request_that_may_stop_early_gives_its_rows_back_where_its_budget_ends():
+    """What admission lays out for a request that may stop early under ``depth_schedule="sync"`` (``Scheduler._growth``):
+    it grows by the ratio's share of what it may generate and, as a request that cannot stop early does, gives every row
+    back the step after the last token it may make (it ends there at the latest). Laid out as holding them for good, its
+    prompt's rows were kept apart for requests that had ended: a request whose rows grow after it ends waited for it."""
+    eng = strong_engine("nanbeige", max_total_tokens=48, chunked_prefill_size=16)
+    sch, r = eng.scheduler, eng.runner
+    p1, p2 = random_prompts(2, 6, 6, seed=2)
+    reqs = [Req(rid=str(i), origin_input_ids=list(p1), sampling_params=SamplingParams(max_new_tokens=8, **kw),
+                num_loops=r.default_loops, kv_policy=r.runtime.kv_policy)
+            for i, kw in enumerate(({"ignore_eos": True}, {"stop_token_ids": [3]}))]
+    sch.new_token_ratio = 0.5
+    certain, may = (sch._growth(q, sch._expected(q), None) for q in reqs)
+    assert certain[2] == may[2] == 9 and (certain[1], may[1]) == (8, 4)
+    f = sch._future(reqs[1:])
+    assert f.exact() == [4] and f.v[0, -1] == -6  # (after its last token: the 4 rows it took and its 6 prompt rows back)
+    # a later request whose rise comes after it ends: the peak is the larger of the two, not their sum
+    late = Req(rid="late", origin_input_ids=list(p2), sampling_params=SamplingParams(max_new_tokens=40, ignore_eos=True),
+               num_loops=r.default_loops, kv_policy=r.runtime.kv_policy)
+    assert sch._future(reqs[1:]).exact(late) == [40 - 6]
 
 
 @PAGES
@@ -347,8 +426,8 @@ def test_a_chunked_prompt_is_admitted_with_room_for_all_of_it(page_size, whole, 
 def test_a_prompt_that_fits_only_without_its_whole_budget_is_served(whole, monkeypatch):
     """A pool smaller than the context and a chat request's budget (max_new_tokens = context - prompt, reserved at
     new_token_ratio): the whole prompt beside its reservation exceeds the pool, so ``ADMIT_WHOLE_PROMPT`` could never
-    admit it, even on an idle engine (``step`` raised "cannot schedule pending requests"). It is admitted at its first
-    chunk instead, as before the rule, and served (it stops early) with the same tokens either way."""
+    admit it, even on an idle engine (``step`` raised "cannot schedule pending requests"). It is admitted without its
+    reservation, and served (it stops early) with the same tokens as without the rule."""
     from simpleloop.managers import scheduler
     from simpleloop.managers.io_struct import SamplingParams
     from simpleloop.managers.schedule_batch import Req
@@ -676,8 +755,8 @@ def test_an_engine_runs_on_clean_scratch_behind_one_that_stopped_half_way():
     from simpleloop import kernels
 
     a, b = (strong_engine("ouro", disable_radix_cache=True) for _ in range(2))
-    scratch = torch.zeros(4, dtype=torch.int32, device=a.runner.device)
-    kernels._SCRATCH.append({"test_turns": scratch})
+    device = a.runner.device
+    scratch = kernels.lane_scratch("test_turns", device, (4,), torch.int32)
     try:
         for run in ("call", "loop"):  # (both ways an engine takes its devices)
             a.generate(input_ids=[5, 6, 7], sampling_params=_greedy(2))
@@ -699,7 +778,7 @@ def test_an_engine_runs_on_clean_scratch_behind_one_that_stopped_half_way():
         strong_engine("ouro")
         assert not scratch.any()
     finally:
-        kernels._SCRATCH.pop()
+        kernels._LANE_SCRATCH.pop(kernels.lane_scratch_key("test_turns", device, (4,), torch.int32))
 
 
 def test_a_samplers_draws_do_not_follow_the_default_dtype():
@@ -717,17 +796,18 @@ def test_a_samplers_draws_do_not_follow_the_default_dtype():
 
 def test_what_a_thread_sets_for_its_kernels_is_its_own(monkeypatch):
     """An engine that captures its graphs on one GPU's thread leaves what the kernels of another's read alone: whether new GEMM
-    shapes are timed."""
+    shapes are timed, and the scratch lane."""
     import threading
 
+    from simpleloop import kernels
     from simpleloop.kernels import gemm
 
     def read():
-        return gemm._THREAD.pinning
+        return gemm._THREAD.pinning, kernels.lane_sms(), kernels.lane_scratch_key("t", "cpu", (1,), torch.int32)
 
     monkeypatch.setattr(gemm, "_BASE_ONLY", False)  # (set for good by a multi-device engine of an earlier test: ``no_tuning`` does nothing then)
     before, seen = read(), []
-    with gemm.no_tuning():
+    with gemm.no_tuning(), kernels.scratch_lane(1, 96):
         assert read() != before
         thread = threading.Thread(target=lambda: seen.append(read()))
         thread.start()
@@ -748,6 +828,40 @@ def test_every_graph_capture_leaves_other_threads_alone():
     assert len(calls) >= 8 and all("capture_error_mode=CAPTURE_MODE" in call for _, call in calls), calls
 
 
+def test_start_up_ends_with_the_models_products_in_the_eager_gemm_context_then_a_full_collection(monkeypatch):
+    """The end of a start-up: the model's ``prefill_products`` for the chunk size, run by ``gemm.warm_up_rows`` in the
+    GEMM context of eager forwards (``ModelRunner.eager_gemms``: the kernels cuBLAS picks there), then a full garbage
+    collection (the oldest generation's first pause otherwise fell within the first large load)."""
+    import gc
+
+    from simpleloop.model_executor.model_runner import ModelRunner
+    from simpleloop.models.ouro import OuroForCausalLM
+
+    calls, inside = [], [0]
+    eager_gemms = ModelRunner.eager_gemms
+
+    @contextlib.contextmanager
+    def recorded(self):
+        inside[0] += 1
+        with eager_gemms(self):
+            yield
+        inside[0] -= 1
+
+    def products(self, max_tokens):
+        calls.append(("products", max_tokens, inside[0]))
+        return [(lambda m: calls.append(("run", m, inside[0])), range(300, 400))]
+
+    collect = gc.collect
+    monkeypatch.setattr(ModelRunner, "eager_gemms", recorded)
+    monkeypatch.setattr(OuroForCausalLM, "prefill_products", products, raising=False)
+    monkeypatch.setattr(gc, "collect", lambda *a: calls.append(("collect", a, inside[0])) or collect(*a))
+    engine = strong_engine("ouro", chunked_prefill_size=512)
+    first = calls.index(("products", 512, 1))
+    assert calls[first:] == [("products", 512, 1), ("run", 300, 1), ("run", 364, 1), ("run", 399, 1),
+                             ("collect", (), 0)]
+    assert engine.runner.startup["prefill_products"] == 3 and engine.runner.startup["gc_collect_seconds"] >= 0
+
+
 def test_an_engine_starts_on_clean_scratch_behind_a_start_up_interrupted_at_its_end(monkeypatch):
     """A Ctrl-C in the kernels' warm-up, the last part of a start-up (the scheduler exists by then), its exception and with it
     the engine alive, as in a notebook (``sys.last_value``): the next engine zeroes the scratch."""
@@ -756,8 +870,7 @@ def test_an_engine_starts_on_clean_scratch_behind_a_start_up_interrupted_at_its_
     from simpleloop.models.ouro import OuroForCausalLM
 
     device = strong_engine("ouro").runner.device
-    scratch = torch.zeros(4, dtype=torch.int32, device=device)
-    kernels._SCRATCH.append({"test_start": scratch})
+    scratch = kernels.lane_scratch("test_start", device, (4,), torch.int32)
 
     @contextlib.contextmanager
     def recording():
@@ -780,7 +893,7 @@ def test_an_engine_starts_on_clean_scratch_behind_a_start_up_interrupted_at_its_
         assert not scratch.any()
         del last_value
     finally:
-        kernels._SCRATCH.pop()
+        kernels._LANE_SCRATCH.pop(kernels.lane_scratch_key("test_start", device, (4,), torch.int32))
 
 
 def test_a_build_that_waits_for_a_busy_gpu_keeps_no_other_from_theirs(monkeypatch):
@@ -923,8 +1036,7 @@ def test_an_interrupted_step_ends_every_request_and_zeroes_the_scratch():
     engine = strong_engine("ouro", max_running_requests=2)
     sch = engine.scheduler
     device = str(engine.runner.device)
-    scratch = torch.zeros(4, dtype=torch.int32, device=device)
-    kernels._SCRATCH.append({"test_recover": scratch})
+    scratch = kernels.lane_scratch("test_recover", device, (4,), torch.int32)
     try:
         reqs = _requests(engine, random_prompts(4, 6, 12, seed=3))
         for q in reqs:
@@ -966,10 +1078,10 @@ def test_an_interrupted_step_ends_every_request_and_zeroes_the_scratch():
         assert not scratch.any()
         _assert_no_leak(engine)
         scratch.fill_(3)
-        kernels.zero_scratch(["cuda:0" if device == "cpu" else "cpu"])  # (another engine's devices)
+        kernels.zero_lane_scratch(["cuda:0" if device == "cpu" else "cpu"])  # (another engine's devices)
         assert scratch.tolist() == [3] * 4
     finally:
-        kernels._SCRATCH.pop()
+        kernels._LANE_SCRATCH.pop(kernels.lane_scratch_key("test_recover", device, (4,), torch.int32))
 
 
 def test_a_request_that_cannot_be_scheduled_leaves_the_scheduler_whole():
@@ -1178,6 +1290,511 @@ def test_windowed_rows_stay_within_the_window():
     _assert_no_leak(engine)
 
 
+@pytest.mark.parametrize("arch", sorted(_WINDOWED))
+@pytest.mark.parametrize("cached, lens", [(True, (1, 3)), (True, (8, 12)), (False, (1, 3))])
+def test_windows_that_will_grow_are_reserved_at_admission(arch, cached, lens):
+    """Admission keeps free the rows a request's window still grows by (``Scheduler._growth``): its own rows up
+    to the window, beside its prompt's window, which the prefix cache keeps locked for it until then (a prompt longer
+    than the window too). Counted as nothing, a small windowed pool was filled at admission by prompts shorter than the
+    window, or by prompts whose windows were locked in the cache, and the windows then grew into each other: 3-18 of
+    these 16 requests were retracted (TML on B200: 39 retractions at a running bound of 256, 346 at 512)."""
+    kw = _WINDOWED[arch]
+    prompts = random_prompts(16, *lens, seed=3)
+    sp = _greedy(24, ignore_eos=True)
+    ref = strong_engine(arch, **kw).generate(input_ids=prompts, sampling_params=sp)
+    engine = strong_engine(arch, windowed_kv_ratio=0.005, chunked_prefill_size=16, disable_radix_cache=not cached, **kw)
+    out = engine.generate(input_ids=prompts, sampling_params=sp)
+    assert [o["output_ids"] for o in out] == [o["output_ids"] for o in ref]
+    assert engine.scheduler.num_retractions == 0
+    _assert_no_leak(engine)
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_a_window_reserves_what_it_will_hold_step_by_step(cached):
+    """What a request's windowed rows will grow by (``Scheduler._growth``, ``_FutureRows``): its own rows up to the
+    window, beside its prompt's window where the prefix cache keeps that for it (from nothing then; from its prompt's
+    window less the row of its first token otherwise: what its prompt's forward leaves it), and nothing more once its
+    window is full; as many as it grows by in all (the peak of ``_FutureRows``), not more. Weighed before its prompt is
+    computed it grows by what it grows by right after (the bound kept from its admission holds then too)."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    engine = strong_engine("iquest", disable_radix_cache=not cached)
+    sch, runner = engine.scheduler, engine.runner
+    w = runner.families[1].window
+    req = Req("w", random_prompts(1, 3 * w, 3 * w, seed=5)[0], SamplingParams(max_new_tokens=4 * w, temperature=0.0, ignore_eos=True),
+              runner.default_loops, runner.runtime.kv_policy)
+    before = sch._future([req]).exact()
+    assert before[1] == (w if cached else 1)  # (a prompt of three windows, not computed yet)
+    sch.add_request(req)
+    grew = []
+    while not req.finished:
+        sch.step()
+        if req.kv_committed_len >= len(req.origin_input_ids) and not req.finished:
+            grew.append((sch._future([req]).exact(), sch._remaining(req)))
+    sch.flush()
+    assert all(g[0] == left for g, left in grew)  # (family 0: a row per token it may still generate)
+    assert grew[0][0][1] == before[1]  # (its prompt computed, no token yet)
+    assert max(g[1] for g, _ in grew[2 * w:]) <= 1 and max(g[1] for g, _ in grew) <= w
+    _assert_no_leak(engine)
+
+
+@pytest.mark.parametrize("ran, new, peak", [(12, 100, 10), (2, 2, 4)])
+def test_a_prompt_window_given_back_lets_another_request_in(ran, new, peak, monkeypatch):
+    """With the prefix cache a request holds its prompt's window (locked in the cache for it) beside its own rows until those
+    hold a window, and gives it back then, or where it ends (``Scheduler._growth``: ``locked``). Admission counts both: a
+    request that decodes with 5 rows of its window left to grow and one that arrives to grow a window of its own peak at 10
+    rows, not 21 (the first's prompt window goes back before the second's window is full); a request of two tokens beside
+    one that has 15 rows left to grow, at 4, not 15 (its own prompt window goes back where it ends). With exactly that room in
+    the windowed pool the second is admitted at once, and nothing is retracted."""
+    from simpleloop.managers import scheduler as sm
+
+    engine = strong_engine("iquest", cfg=CONFIGS["iquest"](loop_window_size=16), disable_overlap_schedule=True)
+    sch, runner = engine.scheduler, engine.runner
+    w = runner.families[1].window
+    prompts = random_prompts(2, 3 * w, 3 * w, seed=21)
+    first = Req("A", prompts[0], SamplingParams(max_new_tokens=200, temperature=0.0, ignore_eos=True), runner.default_loops,
+                runner.runtime.kv_policy)
+    sch.add_request(first)
+    while len(first.output_ids) < ran:
+        sch.step()
+    second = Req("B", prompts[1], SamplingParams(max_new_tokens=new, temperature=0.0, ignore_eos=True), runner.default_loops,
+                 runner.runtime.kv_policy)
+    alloc, admitted, make_room = runner.allocators[1], [], sm.Scheduler._make_room
+
+    def with_room_for_the_peak(self, needs, future, req, *rest):
+        if req is not second or admitted:
+            return make_room(self, needs, future, req, *rest)
+        assert future.exact(req)[1] == peak
+        held = alloc.alloc(alloc.available_size() - needs[1] - peak)
+        try:
+            admitted.append(make_room(self, needs, future, req, *rest))
+        finally:
+            alloc.free(held)
+        return admitted[0]
+
+    monkeypatch.setattr(sm.Scheduler, "_make_room", with_room_for_the_peak)
+    sch.add_request(second)
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert admitted == [True] and sch.num_retractions == 0 and len(second.output_ids) == new
+    _assert_no_leak(engine)
+
+
+def test_one_request_s_steps_ahead_are_laid_out_as_any_set_s():
+    """``_FutureRows._curve`` (one request weighed at admission, at once) gives what the general layout gives
+    (``_lay``): rises at any rate clipped at their top, windows with and without a locked prompt window, requests that
+    end and requests that may not, events past the last step."""
+    import math
+    import random
+
+    import numpy as np
+
+    from simpleloop.managers.scheduler import _FutureRows
+
+    rng = random.Random(0)
+    for _ in range(600):
+        n, h = rng.choice([1, 2, 3]), rng.choice([50, 300, 1200])
+        f = _FutureRows.__new__(_FutureRows)
+        f.v, f.tail, f.top = np.zeros((n, h)), np.zeros(n), [0] * n
+        rate, left = rng.choice([1.0, 0.4, 1 / 3, 0.25]), rng.randint(0, 600)
+        wins = [(w, min(w, rng.randint(0, 2 * w)), rng.choice([0, rng.randint(1, w)]))
+                for w in (rng.choice([4, 6, 64, 128]) for _ in range(n - 1))]
+        x = (rate, left * rng.choice([1.0, 0.7, 0.1]), left / rate + 1 if rng.random() < 0.6 else math.inf,
+             rng.randint(0, 900), wins, rng.choice([0, 1, 3]))
+        v, tail = f._lay([x])
+        assert np.allclose(f._curve(x), v + tail[:, None] * (np.arange(h) == h - 1), atol=1e-6), x
+
+
+def _assert_read_at_once_as_one_by_one(sch, reqs):
+    """``Scheduler._columns`` / ``_rises_of`` / ``_growths`` (requests read in one pass, as arrays) against
+    ``_expected``, ``_rises`` and ``_growth`` request by request: the same values, bit for bit (the admission's
+    decisions compare them)."""
+    import numpy as np
+
+    from simpleloop.managers.scheduler import _Growths
+
+    takes = [sch._expected(r) for r in reqs]
+    cols = sch._columns(reqs)
+    assert cols.take.tolist() == takes
+    for ahead in (0, 2):
+        assert sch._rises_of(cols, ahead) == sch._rises(reqs, takes, ahead)
+        k = len(reqs) // 2
+        assert sch._rises_of(cols, ahead, 0, k) == sch._rises(reqs[:k], takes[:k], ahead)
+        assert sch._rises_of(cols, ahead, k, len(reqs)) == sch._rises(reqs[k:], takes[k:], ahead)
+    late = [t * 0.5 for t in takes[-3:]]  # (the takes counted where the last requests joined)
+    assert sch._columns(reqs, late).take.tolist() == [*takes[: len(takes) - len(late)], *late]
+    timing = sch._timing(reqs)
+    got, want = sch._growths(cols, timing), _Growths.of([sch._growth(r, t, timing) for r, t in zip(reqs, takes)])
+    for f in ("rate", "grow", "end", "own0", "ahead"):
+        assert getattr(got, f).tobytes() == getattr(want, f).tobytes(), f
+    for f in ("w", "own", "locked"):
+        assert [x.tobytes() for x in getattr(got, f)] == [x.tobytes() for x in getattr(want, f)], f
+    return np.count_nonzero(np.concatenate([np.zeros(1), *got.locked])), timing
+
+
+@pytest.mark.parametrize("arch,cached,page_size", [("iquest", True, 1), ("iquest", False, 1), ("iquest", True, 4),
+                                                   ("iquest", False, 8), ("ouro", True, 1), ("dory", True, 1)])
+def test_a_round_s_requests_are_read_at_once_as_one_by_one(arch, cached, page_size, monkeypatch):
+    """The steps ahead of a round's requests are counted and laid out from their fields read in one pass
+    (``Scheduler._columns``, as arrays): the values counting them request by request gives (``_rises``, ``_growth``:
+    one ``_read`` for both), bit for bit, at every admission of a load whose pool binds (requests decoding with windows
+    of their own, in whole pages too, prompts not computed yet, prefix hits that lock a prompt's window, requests that may
+    stop early and that cannot). Request by request, a round at a running bound of 512 cost TML on B200 up to 1.8 of the
+    3.14 s its admission took per load."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    cfg = CONFIGS[arch](loop_window_size=16) if arch == "iquest" else None
+    engine = strong_engine(arch, cfg=cfg, disable_radix_cache=not cached, max_running_requests=24,
+                           max_total_tokens=1200, chunked_prefill_size=64, page_size=page_size)
+    sch, runner = engine.scheduler, engine.runner
+    assert page_size == 1 or all(pg == page_size for _, _, pg in sch._windows)
+    seen = {"checks": 0, "locked": 0}
+    real = sch._make_room
+
+    def make_room(needs, future, req, *a):
+        locked, _ = _assert_read_at_once_as_one_by_one(sch, [*sch.running, *sch._ahead(), req])
+        seen["checks"] += 1
+        seen["locked"] += locked
+        return real(needs, future, req, *a)
+
+    monkeypatch.setattr(sch, "_make_room", make_room)
+    shared = random_prompts(2, 30, 40, seed=3)
+    for i, p in enumerate(random_prompts(60, 4, 50, seed=4)):
+        p = shared[i % 2] + p[:8] if cached and i % 3 == 0 else p
+        sch.add_request(Req(f"r{i}", p, SamplingParams(max_new_tokens=5 + 7 * (i % 9), temperature=0.0, ignore_eos=True,
+                                                       stop_token_ids=[runner.vocab_size - 1] if i % 2 else None),
+                            runner.default_loops, runner.runtime.kv_policy))
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert seen["checks"] > 20
+    if cached and arch == "iquest":
+        assert seen["locked"] > 0  # (prompt windows the cache holds for one request alone were read)
+
+
+@pytest.mark.parametrize("page_size", [1, 4, 8])
+def test_the_windowed_rows_admission_reads_are_those_the_pools_hold(page_size):
+    """What admission reads a decoding request holds in each windowed family (``Scheduler._read``: its own rows, whole
+    pages in a paged family) is what the pools hold for it: without the prefix cache, at every step where every running
+    request decodes, the rows read add up to the rows each windowed pool has handed out. Counted a page more (or less)
+    per request, admission reserved a page too few (too many) for each running request's window."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    engine = strong_engine("iquest", cfg=CONFIGS["iquest"](loop_window_size=16), disable_radix_cache=True,
+                           disable_overlap_schedule=True, page_size=page_size)
+    sch, runner = engine.scheduler, engine.runner
+    for i, p in enumerate(random_prompts(6, 4, 40, seed=21)):
+        sch.add_request(Req(f"r{i}", p, SamplingParams(max_new_tokens=10 + 9 * i, temperature=0.0, ignore_eos=True),
+                            runner.default_loops, runner.runtime.kv_policy))
+    checks = 0
+    while sch.has_work():
+        sch.step()
+        reqs = [r for r in sch.running if not r.finished]
+        if reqs and all(r.kv_committed_len >= len(r.origin_input_ids) for r in reqs) and len(reqs) == len(sch.running):
+            cols = sch._columns(reqs)
+            for (g, _, _), own in zip(sch._windows, cols.own):
+                assert own.sum() == runner.family_capacity[g] - runner.allocators[g].available_size(), (g, checks)
+            checks += 1
+    sch.flush()
+    assert checks > 20
+    _assert_no_leak(engine)
+
+
+@pytest.mark.parametrize("page_size", [1, 4])
+def test_the_prompt_window_admission_reads_as_locked_covers_what_the_cache_holds_for_it(page_size, monkeypatch):
+    """The rows of a decoding request's prompt window that the prefix cache holds for it alone, which go back once its
+    own rows hold a window (``Scheduler._read``: ``locked``), are at least the rows its lock holds in the cache (the
+    nodes up to the lock's boundary that no other request locks), at every admission of a load of shared prefixes:
+    counted fewer, admission would hand them out while they are still held. (It counts the window, a row more than the
+    window less one a query reads; nodes another request locks too count as its.)"""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    engine = strong_engine("iquest", cfg=CONFIGS["iquest"](loop_window_size=16), max_running_requests=24,
+                           max_total_tokens=1200, chunked_prefill_size=64, page_size=page_size)
+    sch, runner = engine.scheduler, engine.runner
+    seen = {"locked": 0}
+    real = sch._make_room
+
+    def make_room(needs, future, req, *a):
+        reqs = [r for r in sch.running if r.win_start and r.kv_committed_len >= len(r.origin_input_ids)]
+        cols = sch._columns(reqs)
+        for i, r in enumerate(reqs):
+            for j, (g, _, _) in enumerate(sch._windows):
+                lock, held = r.win_locks[g] if r.win_locks else None, 0
+                if lock is not None and lock[0].win_lock[g] == 1:
+                    node, top = lock
+                    while node is not None and node.parent is not None:
+                        held += len(node.key) if node.win[g] is not None and node.win_lock[g] == 1 else 0
+                        if node.uid == top:
+                            break
+                        node = node.parent
+                assert cols.locked[j][i] >= held, (r.rid, g, cols.locked[j][i], held)
+                seen["locked"] += held > 0
+        return real(needs, future, req, *a)
+
+    monkeypatch.setattr(sch, "_make_room", make_room)
+    shared = random_prompts(2, 30, 40, seed=3)
+    for i, p in enumerate(random_prompts(60, 4, 50, seed=4)):
+        sch.add_request(Req(f"r{i}", shared[i % 2] + p[:8] if i % 3 == 0 else p,
+                            SamplingParams(max_new_tokens=5 + 7 * (i % 9), temperature=0.0, ignore_eos=True),
+                            runner.default_loops, runner.runtime.kv_policy))
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert seen["locked"] > 100, seen
+    _assert_no_leak(engine)
+
+
+@pytest.mark.parametrize("kept", [False, True])
+def test_a_round_lays_out_the_requests_it_counted_and_those_that_joined_since(kept):
+    """A round reads its requests once (``Scheduler._columns``) for the bound and the layout after it
+    (``_FutureRows``: made without a kept bound, or counted afresh by ``refresh``); a request that joins in between
+    (``add``, not weighed) is read again with them, and the layout is that of every request at once."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    engine = strong_engine("iquest", cfg=CONFIGS["iquest"](loop_window_size=16))
+    sch, runner = engine.scheduler, engine.runner
+    for i, p in enumerate(random_prompts(5, 8, 40, seed=11)):
+        sch.add_request(Req(f"r{i}", p, SamplingParams(max_new_tokens=30, temperature=0.0, ignore_eos=True),
+                            runner.default_loops, runner.runtime.kv_policy))
+    while not sch.running or any(r.kv_committed_len < len(r.origin_input_ids) for r in sch.running):
+        sch.step()
+    sch.step()
+    new = [Req(f"n{i}", p, SamplingParams(max_new_tokens=200 - 150 * i, temperature=0.0, ignore_eos=True),
+               runner.default_loops, runner.runtime.kv_policy) for i, p in enumerate(random_prompts(2, 6, 30, seed=12))]
+    held = list(sch.running)
+    # (a bound kept from earlier rounds, stale since a decode step; or none: counted where the set is made)
+    sch._bound, sch._bound_fresh = ([0.0] * len(runner.allocators) if kept else None), False
+    future = sch._future(held, track=True)
+    assert future.refresh() == kept  # (read for the bound: by the recount, or where the set was made)
+    future.add(new[0])  # (admitted without a weighing: read again at the layout)
+    assert future.exact(new[1]) == sch._future([*held, new[0]]).exact(new[1])
+    sch.flush()
+
+
+def test_a_fresh_count_of_the_bound_holds_the_requests_only_weighed_beside_the_running_ones():
+    """A bound counted afresh (``_FutureRows.refresh``) is that of the requests that hold rows (the scheduler's, kept for
+    later rounds) and, for this round, of those only weighed beside them (``add(admitted=False)``: a backlog's prompts,
+    ``_backlog_follows``): at least the peak of the steps of all of them laid out."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    engine = strong_engine("iquest", cfg=CONFIGS["iquest"](loop_window_size=16))
+    sch, runner = engine.scheduler, engine.runner
+    for i, p in enumerate(random_prompts(4, 8, 40, seed=13)):
+        sch.add_request(Req(f"r{i}", p, SamplingParams(max_new_tokens=20, temperature=0.0, ignore_eos=True),
+                            runner.default_loops, runner.runtime.kv_policy))
+    while not sch.running or any(r.kv_committed_len < len(r.origin_input_ids) for r in sch.running):
+        sch.step()
+    held = list(sch.running)
+    guests = [Req(f"g{i}", p, SamplingParams(max_new_tokens=300, temperature=0.0, ignore_eos=True), runner.default_loops,
+                  runner.runtime.kv_policy) for i, p in enumerate(random_prompts(3, 30, 40, seed=14))]
+    sch._bound, sch._bound_fresh = [0.0] * len(runner.allocators), False  # (kept from earlier rounds, stale)
+    future = sch._future(held, track=True)
+    for g in guests:
+        future.add(g, admitted=False)
+    assert future.refresh()
+    assert sch._bound == sch._future(held).bound  # (the scheduler keeps the running requests' alone)
+    whole = sch._future([*held, *guests]).exact()
+    assert all(u >= x for u, x in zip(future.upper(), whole)) and future.upper()[0] > sch._future(held).upper()[0] + 800
+    sch.flush()
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_a_request_admitted_after_it_was_weighed_joins_the_steps_laid_out(cached, monkeypatch):
+    """A request admitted right after ``_FutureRows.exact`` weighed it joins the steps laid out with the curve weighed
+    (``_FutureRows.add``): no layout of it alone at the next weighing (numpy's calls cost more than the weighing), and the
+    steps ahead and their peak are those of a layout of every request at once."""
+    import numpy as np
+
+    from simpleloop.managers import scheduler as sm
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    engine = strong_engine("iquest", cfg=CONFIGS["iquest"](loop_window_size=16), disable_radix_cache=not cached)
+    sch, runner = engine.scheduler, engine.runner
+    for i, p in enumerate(random_prompts(6, 8, 40, seed=7)):
+        sch.add_request(Req(f"r{i}", p, SamplingParams(max_new_tokens=20 + 3 * i, temperature=0.0, ignore_eos=i % 2 == 0),
+                            runner.default_loops, runner.runtime.kv_policy))
+    while not sch.running or any(r.kv_committed_len < len(r.origin_input_ids) for r in sch.running):
+        sch.step()
+    sch.step()  # (a decode step: every running request holds rows of its own in the windowed family)
+    new = [Req(f"n{i}", p, SamplingParams(max_new_tokens=12 + 5 * i, temperature=0.0, ignore_eos=i == 1),
+               runner.default_loops, runner.runtime.kv_policy) for i, p in enumerate(random_prompts(3, 6, 30, seed=8))]
+    lays = []
+    real_lay = sm._FutureRows._lay
+    monkeypatch.setattr(sm._FutureRows, "_lay", lambda self, xs: lays.append(len(xs)) or real_lay(self, xs))
+    future = sch._future(list(sch.running))
+    for req in new:
+        weighed = future.exact(req)
+        future.add(req)
+        assert future.exact() == weighed  # (its curve joined: the peak weighed is the peak now)
+    assert lays == [len(sch.running)]  # (the running requests at the first weighing, none alone after it)
+    monkeypatch.setattr(sm._FutureRows, "_lay", real_lay)
+    whole = sch._future([*sch.running, *new])
+    assert whole.exact() == future.exact()
+    assert np.allclose(whole.v[:, : future.v.shape[1]], future.v, atol=1e-9)
+    sch.flush()
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_the_admission_bounds_hold_the_windows_the_layout_finds(cached, monkeypatch):
+    """Where the bound of the steps ahead holds an admission, the steps are not laid out (``_FutureRows.upper``,
+    ``Scheduler._bound``): it is at least their peak (``exact``) at every admission of loads that mix requests that may stop
+    early and requests that cannot, in a small windowed pool. A prompt not computed yet was counted at its prompt's window,
+    where its forward leaves it the window less the row of its first token: without the prefix cache the bound fell 1-4 rows
+    short of the peak (130 of 3,486 admissions), and whether a request was admitted depended on whether the bound was kept or
+    counted afresh."""
+    import random
+
+    seen = admission_bounds(monkeypatch)
+    for seed in range(2):
+        engine = strong_engine("iquest", windowed_kv_ratio=0.01, chunked_prefill_size=16, disable_radix_cache=not cached,
+                               max_total_tokens=1500)
+        rng = random.Random(seed)
+        prompts = random_prompts(40, 4, 60, seed=seed)
+        sp = [{"max_new_tokens": rng.randint(4, 60), "temperature": 0.0,
+               **({"ignore_eos": True} if rng.random() < 0.5 else {"stop_token_ids": [rng.randint(3, 90)]})} for _ in prompts]
+        engine.generate(input_ids=prompts, sampling_params=sp)
+        _assert_no_leak(engine)
+    assert seen["weighed"] > 100 and seen["kept"] > 100, seen
+
+
+@pytest.mark.parametrize("arch", ["iquest", "ouro"])
+def test_the_kept_admission_bound_holds_through_retractions(arch, monkeypatch):
+    """A retraction raises what each running request takes (``new_token_ratio``): the bound admission keeps across rounds
+    (``Scheduler._bound``) is dropped there and counted afresh at the next admission. Kept across it (it only adds what the
+    requests admitted since take), it was below what the requests holding rows grow by at the next admissions of 11 of 12
+    small-pool loads with retractions (27.5 rows against 92), and admission went by it."""
+    import random
+
+    seen = admission_bounds(monkeypatch)
+    retractions = 0
+    for seed in range(3):
+        rng = random.Random(seed)
+        prompts = random_prompts(16, 6, 40, seed=seed)
+        sp = [{"max_new_tokens": rng.randint(8, 48), "temperature": 0.0, "stop_token_ids": [rng.randint(3, 50)]} for _ in prompts]
+        engine = strong_engine(arch, max_total_tokens=400, chunked_prefill_size=32, schedule_conservativeness=0.3,
+                               **({"max_loops": 3} if arch == "ouro" else {}))
+        engine.generate(input_ids=prompts, sampling_params=sp)
+        retractions += engine.scheduler.num_retractions
+        _assert_no_leak(engine)
+    assert retractions >= 3 and seen["kept"] and seen["weighed"], (retractions, seen)
+
+
+def test_a_chunked_prompt_that_fits_alone_keeps_its_future_reserved():
+    """A prompt computed in chunks, admitted beside a running request, is admitted with its own future rows wherever it would
+    fit the pool alone (``Scheduler._rows_to_hold``): both requests cannot stop early, so the layout of the steps ahead is
+    exact and the second waits for the first. Dropped wherever the pool could not hold every request's future at once, the
+    prompt was admitted at once, and the running request was retracted after 74 tokens."""
+    for overlap in (True, False):
+        engine = strong_engine("ouro", max_total_tokens=400, chunked_prefill_size=64, disable_radix_cache=True,
+                               disable_overlap_schedule=not overlap)
+        sch, runner = engine.scheduler, engine.runner
+        run = Req("R", random_prompts(1, 10, 10, seed=1)[0], SamplingParams(max_new_tokens=125, temperature=0.0, ignore_eos=True),
+                  runner.default_loops, runner.runtime.kv_policy)
+        new = Req("Q", random_prompts(1, 250, 250, seed=2)[0], SamplingParams(max_new_tokens=100, temperature=0.0, ignore_eos=True),
+                  runner.default_loops, runner.runtime.kv_policy)
+        sch.add_request(run)
+        for _ in range(3):
+            sch.step()
+        sch.add_request(new)
+        while sch.has_work():
+            sch.step()
+        sch.flush()
+        assert len(run.output_ids) == 125 and len(new.output_ids) == 100
+        assert sch.num_retractions == 0, overlap  # (10 + 125 and 250 + 100 rows do not fit 400 at once)
+        _assert_no_leak(engine)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 6, 36, 40, 78, 84, 98, 136, 153, 185])
+def test_requests_that_cannot_stop_early_are_never_retracted(seed):
+    """Requests that cannot stop early (``ignore_eos``, no stop tokens) in an engine of one KV family: the layout of the steps
+    ahead is exact for them (``_FutureRows``), so admission never takes in a request that a later step has to retract,
+    whatever the pool, chunk and running bound, arrivals while others decode, shared prefixes, with and without overlap
+    scheduling. These loads each retracted a request where a chunked prompt's own future was dropped beside everyone's peak
+    (``_rows_to_hold``)."""
+    import random
+
+    rng = random.Random(seed)
+    cached = rng.random() < 0.5
+    kw = dict(max_total_tokens=rng.choice([200, 300, 500, 800]), chunked_prefill_size=rng.choice([16, 32, 64]),
+              max_running_requests=rng.choice([4, 8, 16]), disable_radix_cache=not cached)
+    if rng.random() < 0.3:
+        kw["disable_overlap_schedule"] = True
+    engine = strong_engine("ouro", **kw)
+    sch, runner = engine.scheduler, engine.runner
+    base, reqs = random_prompts(3, 4, 40, seed=seed), []
+    for i in range(rng.randint(4, 24)):
+        p = random_prompts(1, 1, 60, seed=seed * 100 + i)[0]
+        if cached and rng.random() < 0.5:
+            p = base[rng.randrange(3)] + p[: rng.randint(0, 10)]
+        n = max(1, min(rng.choice([1, 2, 5, 20, 60, 120]), runner.max_context_len - len(p) - 1))
+        reqs.append((rng.randint(0, 40), Req(f"r{i}", p, SamplingParams(max_new_tokens=n, temperature=0.0, ignore_eos=True),
+                                             runner.default_loops, runner.runtime.kv_policy)))
+    reqs.sort(key=lambda x: x[0])
+    step = k = 0
+    while k < len(reqs) or sch.has_work():
+        while k < len(reqs) and reqs[k][0] <= step:
+            sch.add_request(reqs[k][1])
+            k += 1
+        if sch.has_work():
+            sch.step()
+        step += 1
+    sch.flush()
+    assert all(len(r.output_ids) == r.sampling_params.max_new_tokens or r.finished_reason == "length" for _, r in reqs)
+    assert sch.num_retractions == 0
+    _assert_no_leak(engine)
+
+
+def test_the_kept_admission_bound_is_counted_afresh_once_per_decode_step():
+    """The bound admission keeps across rounds (``Scheduler._bound``) decides alone where it holds the admission. Where it
+    does not, it is counted afresh from the rows the requests hold now (``_FutureRows.refresh``): once between two decode
+    steps (what each request takes changes only with a step, ``new_token_ratio``; an admission and the backlog's check after
+    it would count the same twice), then from the first admission after the next step. Requests admitted add what they take."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    engine = strong_engine("iquest", disable_radix_cache=True)
+    sch, runner = engine.scheduler, engine.runner
+
+    def req(i, p):
+        return Req(f"r{i}", p, SamplingParams(max_new_tokens=40, temperature=0.0, stop_token_ids=[95]), runner.default_loops,
+                   runner.runtime.kv_policy)
+
+    for i, p in enumerate(random_prompts(4, 8, 20, seed=3)):
+        sch.add_request(req(i, p))
+    while len(sch.running) < 4 or sch._ahead():
+        sch.step()
+
+    def fresh():
+        held = [*sch.running, *sch._ahead()]
+        return sch._rises(held, list(map(sch._expected, held)), 0)
+
+    sch._bound = None
+    f = sch._future(list(sch.running), track=True)
+    assert sch._bound == fresh() and sch._bound_fresh and not f.stale and not f.refresh()
+    loose = [b + 1000 for b in sch._bound]
+    sch._bound = list(loose)
+    f = sch._future(list(sch.running), track=True)
+    assert f.bound == loose and not f.refresh() and sch._bound == loose  # (counted in this step already)
+    extra = req(9, random_prompts(1, 8, 8, seed=4)[0])
+    f.add(extra)  # (admitted: what it grows by at most joins the bound kept)
+    more = sch._rises([extra], [sch._expected(extra)], 0)
+    assert sch._bound == [b + x for b, x in zip(loose, more)]
+    sch.step()  # (a decode step: what each request takes changed)
+    assert not sch._bound_fresh
+    f = sch._future(list(sch.running), track=True)
+    assert f.stale and f.refresh() and sch._bound == fresh() and sch._bound_fresh and f.bound == sch._bound
+    sch.flush()
+
+
 @pytest.mark.parametrize("window", [64, 8192])
 def test_kv_capacity_of_a_long_window_uses_the_whole_budget(window):
     """``ModelRunner._kv_capacity`` on a GPU budget (stubbed): a windowed family whose share would be more rows than
@@ -1196,7 +1813,8 @@ def test_kv_capacity_of_a_long_window_uses_the_whole_budget(window):
                            windowed_kv_ratio=None, speculative_algorithm=None, chunked_prefill_size=chunk)
     stub = SimpleNamespace(args=args, families=fams, cache_layout=None, dtype=torch.bfloat16, max_context_len=1 << 17,
                            device=torch.device("cuda", 0), tp=SimpleNamespace(free_memory=lambda: free),
-                           family_page_sizes=[64, 64], forward_rows=lambda g, tokens, requests: tokens)
+                           family_page_sizes=[64, 64], forward_rows=lambda g, tokens, requests: tokens,
+                           least_window_rows=lambda g, chunk: mr.ModelRunner.least_window_rows(stub, g, chunk))
     n0, n1 = mr.ModelRunner._kv_capacity(stub)
     budget = free * frac
     want = reqs * (window + 2 * 64) + 2 * chunk + 64
@@ -1205,6 +1823,17 @@ def test_kv_capacity_of_a_long_window_uses_the_whole_budget(window):
     else:
         assert window == 8192 and n1 == n0 == int(budget // (per0 + per1))
     assert n0 * per0 + n1 * per1 <= budget < n0 * per0 + n1 * per1 + per0 + per1
+    # one running request and a chunk shorter than the window, where the least a long prompt needs is more than the rule's rows
+    args.max_running_requests, args.chunked_prefill_size = 1, 1024
+    n0, n1 = mr.ModelRunner._kv_capacity(stub)
+    assert n1 == max(window + 3 * 64 + 2 * 1024, 2 * window + 1024 + 4 * 64) and n0 * per0 + n1 * per1 <= budget < (n0 + 1) * per0 + n1 * per1
+    args.max_running_requests, args.chunked_prefill_size = reqs, chunk
+    # a share of family 0's tokens: as asked, but never fewer rows than one long prompt needs, and within the budget
+    least = 2 * window + chunk + 4 * 64
+    for ratio in (0.001, 0.5):
+        args.windowed_kv_ratio = ratio
+        n0, n1 = mr.ModelRunner._kv_capacity(stub)
+        assert n1 == max(least, int(ratio * n0)) and n0 * per0 + n1 * per1 <= budget < n0 * per0 + n1 * per1 + 2 * per0 + per1
 
 
 
@@ -1284,6 +1913,95 @@ def test_window_eviction_keeps_the_rows_a_branch_reads(page_size):
     assert second[0]["meta_info"]["cached_tokens"] == len(system)
     _check_against_oracle(engine, [a, b], first + second)
     _assert_no_leak(engine)
+
+
+@pytest.mark.parametrize("arch,kw", [("iquest", dict(windowed_kv_ratio=0.3, max_total_tokens=640)),
+                                     ("ouro", dict(max_total_tokens=480))])
+def test_evictions_walk_no_tree(arch, kw, monkeypatch):
+    """Requests admitted one after another each evict a little (``Scheduler._ensure``), and so do decode steps:
+    ``evict`` and ``evict_window`` take what goes next from heaps the tree keeps up to date, never by walking (and
+    sorting) the tree, neither at every call nor after every step that changed it (TML on a B200: 2-4 ms a walk, 3.1 s
+    of a 5.6-second load of 768 short prompts after a load of long ones)."""
+    from simpleloop.mem_cache import radix_cache
+
+    engine = strong_engine(arch, chunked_prefill_size=8, max_running_requests=4, **kw)
+    tree = engine.scheduler.tree_cache
+    inside, walks, calls = [False], [], []
+    walk = radix_cache.RadixCache._iter_nodes
+
+    def counted(self):
+        if inside[0]:
+            walks.append(1)
+        return walk(self)
+
+    def watched(name):
+        real = getattr(radix_cache.RadixCache, name)
+
+        def f(self, *a):
+            inside[0] = True
+            calls.append(name)
+            try:
+                return real(self, *a)
+            finally:
+                inside[0] = False
+        return f
+
+    monkeypatch.setattr(radix_cache.RadixCache, "_iter_nodes", counted)
+    for name in ("evict", "evict_window"):
+        monkeypatch.setattr(radix_cache.RadixCache, name, watched(name))
+    system = random_prompts(1, 26, 26, seed=61)[0]
+    prompts = [system + q for q in random_prompts(12, 2, 9, seed=62)] + random_prompts(18, 8, 16, seed=63)
+    for k in range(0, len(prompts), 6):
+        engine.generate(input_ids=prompts[k : k + 6], sampling_params=_greedy(10))
+    assert len(calls) > 5 and not walks
+    _assert_no_leak(engine)
+
+
+@PAGES
+def test_eviction_order_kept_with_the_tree_is_the_order_of_a_walk(page_size):
+    """At every ``evict_window`` and ``evict`` call of workloads under KV pressure (windowed rows short, then the
+    full-attention KV alone; shared prefixes, chunks, requests beside one another, explicit evictions in between), the
+    order the heaps give is the one a walk of the tree would take now: the unlocked nodes with rows (and those longer
+    than their tail, taken first) or the unlocked leaves, least recently used first. Outputs still match recompute."""
+    from simpleloop.mem_cache import radix_cache
+
+    calls, leaf_calls = [], []
+
+    class Checked(radix_cache.RadixCache):
+        def evict_window(self, family, num_rows):
+            fresh = sorted((n for n in self._iter_nodes() if n.win[family] is not None and n.win_lock[family] == 0),
+                           key=lambda n: n.last_access_time)
+            assert self.eviction_order(family) == fresh
+            keep = self._tail_rows(family)
+            assert self.eviction_order(family, heads=True) == [n for n in fresh if len(n.key) > keep]
+            calls.append(num_rows)
+            super().evict_window(family, num_rows)
+
+        def evict(self, num_tokens):
+            fresh = sorted((n for n in self._iter_nodes() if not n.children and n.lock_ref == 0),
+                           key=lambda n: n.last_access_time)
+            assert self.eviction_order(0) == fresh
+            leaf_calls.append(num_tokens)
+            super().evict(num_tokens)
+
+    system = random_prompts(1, 26, 26, seed=61)[0]
+    prompts = [system + q for q in random_prompts(12, 2, 9, seed=62)] + random_prompts(18, 8, 16, seed=63)
+    # (windowed rows short first; then the full-attention KV alone, evicted by admissions)
+    for arch, kw, explicit in (("iquest", dict(windowed_kv_ratio=0.3, max_total_tokens=640), True),
+                               ("ouro", dict(max_total_tokens=480), False)):
+        engine = strong_engine(arch, page_size=page_size, chunked_prefill_size=8, max_running_requests=4, **kw)
+        tree = engine.scheduler.tree_cache
+        tree.__class__ = Checked
+        outs = []
+        for k in range(0, len(prompts), 6):
+            outs += engine.generate(input_ids=prompts[k : k + 6], sampling_params=_greedy(10))
+            for rows in (1, 3, 7) if explicit else ():
+                tree.evict_window(1, rows)
+                tree.evict(rows)
+        tree.evict(tree.evictable_size())  # (room for the oracle's forwards)
+        _check_against_oracle(engine, prompts, outs)
+        _assert_no_leak(engine)
+    assert len(calls) > 12 and len(leaf_calls) > 15  # (the ouro engine's admissions evicted on their own)
 
 
 @PAGES
@@ -1868,8 +2586,11 @@ def test_a_deeper_queue_is_drained_in_slots(page_size, serial):
         _assert_no_leak(engine)
         return seen, [engine._output(q) for q in reqs], engine
 
-    # 24 tokens per slot: two 10-token prompts; the seventh waits alone and takes a slot of its own
-    seen, out, engine = run(24)
+    # a slot of 24 tokens more than a forward costs at least (``PREFILL_FORWARD_TOKENS``): two 10-token prompts; the seventh
+    # waits alone and takes a slot of its own
+    from simpleloop.managers.scheduler import PREFILL_FORWARD_TOKENS
+
+    seen, out, engine = run(PREFILL_FORWARD_TOKENS + 24)
     if serial:
         assert seen == ["P1", "P1", "D"] * 3 + ["P1"]
     else:
@@ -2240,7 +2961,7 @@ def test_backlog_fills_windowed_families_without_exhaustion(arch, page_size):
     _check_against_oracle(eng, prompts, outs)
     assert sch.num_retractions == 0 and sch.num_pipelined_prefills > 0
     assert max(t for t, _ in log) == 32 and min(free for _, free in log) >= 0
-    assert min(free for _, free in log) < 16  # the windowed families did run near full
+    assert min(free for _, free in log) < min(a.size for a in runner.allocators[1:]) // 8  # the windowed families did run near full
 
 
 def _backlog_run(arch, pipeline, monkeypatch, prompts, **kw):
@@ -2747,8 +3468,8 @@ def _between_halves(plan: list, record: list):
         p = sch._inflight_prefill
         if len(record) < len(plan):
             window, action = plan[len(record)]
-            hit = {"first half": p is not None and p.split is not None,
-                   "second half": p is not None and p.after,
+            hit = {"first half": p is not None and p.kind is Launch.SPLIT,
+                   "second half": p is not None and p.kind is Launch.AFTER_SPLIT,
                    "after": p is None and seen["second"]}[window]
             if hit:
                 target = None
@@ -2759,7 +3480,7 @@ def _between_halves(plan: list, record: list):
                     action = action if target is not None else "flush"
                 record.append((decodes, window, action, target and target.rid, sch._riding is not None))
                 _act(sch, action, target)
-        seen["second"] = p is not None and p.after
+        seen["second"] = p is not None and p.kind is Launch.AFTER_SPLIT
 
     return hook
 

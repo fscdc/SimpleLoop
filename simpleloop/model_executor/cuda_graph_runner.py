@@ -79,6 +79,7 @@ import time
 
 import torch
 
+from simpleloop.kernels import scratch_lane
 from simpleloop.model_executor.forward_batch import ForwardBatch, ForwardMode
 from simpleloop.multimodal import PAD_BASE, ImageOverlay
 from simpleloop.utils.device import CAPTURE_MODE, h2d, make_blas_handles
@@ -106,14 +107,37 @@ def _gc_frozen():
             gc.enable()
 
 
-# Largest decode graph by default: a looped model pays layers x loops launches per step, so
-# eager decode costs it more than a plain model (vLLM captures up to 512, SGLang 256-512).
+# Eager runs before the capture of a graph whose shapes no graph captured before ran (``warmups_for``, mixed and extend
+# graphs). Every first-use decision is made at an eager run and read inside the capture: the GEMM choices of a new shape
+# (``kernels/gemm.py``: timed, or taken from the cache, and checked bit for bit against cuBLAS's default; inside a capture
+# a shape not decided yet keeps cuBLAS's default for the graph's life), Triton compiles and binary loads, scratch
+# allocated at a kernel's first use, FlashInfer's per-loop wrappers. A second run decided nothing new: the same kernels
+# and outputs bit for bit (round 21, B200, TML and Nanbeige; the chunk and stage graphs had one already). It cost 6-10 s
+# of TML's 51 s of captures (12 s of 60 with stage steps), 1.4 s of Nanbeige's 12.6 s: host-bound Python forwards.
+CAPTURE_WARMUPS = 1
+# Decode graphs go up to the running bound by default (``graph_max_bs``): a step of more rows than the largest graph runs
+# eagerly, and a looped model pays layers x loops launches for it (B200, TML-d24-varloop at a bound of 512 with graphs
+# up to 256, an offline load of up to 288-294 running requests: 1.9x (sync) and 2.6-3.2x (stage steps) the time with
+# graphs up to the bound, whose 32 graphs above 256 cost 12-20 s of start-up and 1.4-2.2 GiB). With speculative decoding
+# the default largest graph stays at this size: every graph keeps a logits output of its own there (``own_logits``),
+# memory that grows with the square of the limit.
 DEFAULT_MAX_BS = 256
+# Decode graphs of the default depth up to this batch size keep logits outputs of their own (a graph of another depth
+# copies its logits into the output of its size, ``_shared_out``); a larger one writes them into the largest graph's
+# output (``own_logits``). Outputs of their own add up to the sum of the captured sizes times the vocabulary, the
+# square of the bound: TML-d24-varloop (200,058 float32 logits a row) kept 3.15 GiB at the default bound and 12.4 GiB
+# at 512, where only 20 GiB were left beside the KV pool, and an engine with graphs up to 512 ran out of memory at
+# start-up. The copy a shared output costs (bs x vocabulary values per step) is left to the sizes beyond the default.
+# Speculative decoding keeps outputs of its own: one graph's logits may still be read while another replays.
+OWN_LOGITS_MAX_BS = DEFAULT_MAX_BS
 # Every 64 tokens up to 1024: a prompt of 65-1024 tokens pads by at most 63. (640 and 896 since round 4: H200, prompts of
 # 256-1024 tokens at 16 requests/s with mixed steps, TTFT p99 68.7 -> 65.5 ms for Dory and 77 -> 69.4 for Nanbeige; the
 # other 64-token steps since round 9: Nanbeige there, padding 9.2% -> 5.3% of the prompts' graph tokens, TTFT p99
 # 67.4 -> 63.8-64.6 ms, ITL p99 22.8 -> 22.1, end to end -1%.)
 PREFILL_BUCKETS = (64, 128, 192, 256, 320, 384, 448, 512, 576, 640, 704, 768, 832, 896, 960, 1024, 1536, 2048, 3072, 4096)
+# the scratch lane (``kernels.scratch_lane``) of prefill graphs that replay on the side stream, beside the decode graphs' (0)
+# and the stage steps' side stream (1)
+PREFILL_LANE = 2
 # split prefill graphs (``prefill_split_loops``): buckets of at least this many tokens. Below, half a prefill graph is
 # not much longer than a decode step, and splitting would cost a prompt's first token a decode step for little
 # (IQuest-40B on two B200: 512 tokens take about 40 ms, a decode step beside ~11 running requests 19 ms).
@@ -150,13 +174,27 @@ def default_batch_sizes(max_bs: int) -> list[int]:
     return sorted(b for b in sizes if b <= max_bs)
 
 
+def graph_max_bs(args) -> int:
+    """The largest decode graph's batch size: ``cuda_graph_max_bs``, by default ``max_running_requests`` (with
+    speculative decoding ``DEFAULT_MAX_BS``), never more than the running bound. Read by the graph runner and by
+    whatever is sized for its largest graph (the tensor-parallel all-reduce buffers)."""
+    limit = args.cuda_graph_max_bs or (DEFAULT_MAX_BS if args.speculative_algorithm else args.max_running_requests)
+    return min(limit, args.max_running_requests)
+
+
+def own_logits(bs: int, max_bs: int, shared_ok: bool) -> bool:
+    """Whether the default depth's decode graph of ``bs`` rows keeps a logits output of its own (``OWN_LOGITS_MAX_BS``),
+    else writes them into the largest graph's (``max_bs`` rows). ``shared_ok``: graphs may share outputs (not with
+    speculative decoding, whose worker may hold one graph's logits while it replays another)."""
+    return not shared_ok or bs <= OWN_LOGITS_MAX_BS or bs == max_bs
+
+
 class CudaGraphRunner:
     def __init__(self, runner):
         self.runner = runner
         args = runner.args
         self.backend = runner.attn_backend
-        max_bs = min(args.cuda_graph_max_bs or DEFAULT_MAX_BS, args.max_running_requests)
-        self.batch_sizes = default_batch_sizes(max_bs)
+        self.batch_sizes = default_batch_sizes(graph_max_bs(args))
         self.max_bs = self.batch_sizes[-1]
         dev = runner.device
         self.input_ids = torch.zeros(self.max_bs, dtype=torch.int64, device=dev)
@@ -176,6 +214,9 @@ class CudaGraphRunner:
         self.backend.init_cuda_graph_state(self.extend_max_bs, runner.max_context_len)
         # decode graphs by (batch, depth, long context: ``_long``)
         self.graphs: dict[tuple[int, int, bool], tuple[torch.cuda.CUDAGraph, torch.Tensor]] = {}
+        # seconds the capture of each decode graph (batch, depth; not the long-context ones) took, its warm-up runs not
+        # counted (``DepthGraphs.capture_cost``)
+        self.capture_times: dict[tuple[int, int], float] = {}
         self.pool = None
         self.stream = torch.cuda.Stream(device=dev)
         self.prefill_ok = getattr(self.backend, "supports_prefill_graph", False) and not args.disable_prefill_graph
@@ -310,6 +351,11 @@ class CudaGraphRunner:
         from simpleloop.model_executor.depth_graph import DepthGraphs, depth_graphs_enabled
 
         self.depth = DepthGraphs(self) if depth_graphs_enabled(runner) else None
+        # stage steps' passes (``depth_schedule``, model_executor/stage_graph.py), last: ``StageRunner.graphs``
+        if runner.stage is not None:
+            from simpleloop.model_executor.stage_graph import StageGraphs
+
+            runner.stage.graphs = StageGraphs(self)
 
     # ---------------------------------------------------------------- capture
     def _new_graph(self):
@@ -348,8 +394,10 @@ class CudaGraphRunner:
         )
 
     def capture(self, depth: int) -> None:
-        for bs in reversed(self.batch_sizes):  # largest first so smaller graphs reuse its pool
-            self._capture_one(bs, depth)
+        shared_ok = not self.runner.args.speculative_algorithm
+        for bs in reversed(self.batch_sizes):  # largest first so smaller graphs reuse its pool (and its logits: own_logits)
+            into = None if own_logits(bs, self.max_bs, shared_ok) else self.graphs[(self.max_bs, depth, False)][1][:bs]
+            self._capture_one(bs, depth, into=into)
 
     def declared_depths(self) -> list[int]:
         """The depths a request may run (``depth_graph.declared_depths``)."""
@@ -398,11 +446,11 @@ class CudaGraphRunner:
     @staticmethod
     def warmups_for(depth: int, captured) -> int:
         """Eager runs before the capture of a graph at ``depth``, ``captured`` the depths of the graphs of its size: none
-        where one of them ran every kernel and GEMM shape of this one's, else two. The passes after the first are alike,
-        but the first one lacks what they add (Inkling's messages from the pass before, whose k / v GEMMs have shapes of
-        their own): a graph of depth 1 warms no deeper one. A shape first met inside a capture is not timed and runs
-        cuBLAS for the graph's life (``gemm.linear``), slower, and with other bits than an engine that timed it."""
-        return 0 if any(d >= min(depth, 2) for d in captured) else 2
+        where one of them ran every kernel and GEMM shape of this one's, else ``CAPTURE_WARMUPS``. The passes after the
+        first are alike, but the first one lacks what they add (Inkling's messages from the pass before, whose k / v GEMMs
+        have shapes of their own): a graph of depth 1 warms no deeper one. A shape first met inside a capture is not timed
+        and runs cuBLAS for the graph's life (``gemm.linear``), slower, and with other bits than an engine that timed it."""
+        return 0 if any(d >= min(depth, 2) for d in captured) else CAPTURE_WARMUPS
 
     @torch.no_grad()
     def _capture_one(self, bs: int, depth: int, long: bool = False, into=None) -> None:
@@ -430,11 +478,14 @@ class CudaGraphRunner:
             # recomputed inside the graph, not baked in from tensors that die with ``fb``.
             fb.scratch.clear()
             graph = self._new_graph()
+            t = time.perf_counter()
             with _gc_frozen(), self._capturing(graph, self.pool, self.stream):
                 out = self.runner.run_decode_step(fb)
                 if into is not None:
                     into.copy_(out)
                     out = into
+            if not long:
+                self.capture_times[(bs, depth)] = time.perf_counter() - t
         finally:
             if long:
                 self.backend.capturing_long = False
@@ -496,13 +547,19 @@ class CudaGraphRunner:
         self.backend.init_forward_metadata_capture_prefill_graph(fb)
         own = self.side_stream is not None  # a pool and a capture stream apart from the decode graphs'
         stream, pool = (self.side_stream, self.prefill_pool) if own else (self.stream, self.pool)
+        # beside decode graphs the kernels' scratch (``kernels.lane_scratch``: the MoE routing's counters) is a lane of
+        # its own, as the stage steps' side stream's (lane 1); wherever the runner has a side stream, also for a model
+        # with state slots whose scheduler leaves it unused (B200 by rule, ``settings.state_slots_keep_side_off``): the
+        # same values
+        lane = (lambda: scratch_lane(PREFILL_LANE)) if own else contextlib.nullcontext
         torch.cuda.synchronize()
-        for _ in range(self.warmups_for(depth, [k[1] for k in self.prefill_graphs if k[0] == n])):
-            self.runner.loop_runner.run(self.runner.model, fb)  # (on the current stream: see _capture_mixed)
+        with lane():
+            for _ in range(self.warmups_for(depth, [k[1] for k in self.prefill_graphs if k[0] == n])):
+                self.runner.loop_runner.run(self.runner.model, fb)  # (on the current stream: see _capture_mixed)
         torch.cuda.synchronize()
         fb.scratch.clear()
         graph = self._new_graph()
-        with _gc_frozen(), self._capturing(graph, pool, stream):
+        with _gc_frozen(), lane(), self._capturing(graph, pool, stream):
             hidden = self.runner.loop_runner.run(self.runner.model, fb)
         if own:
             self.prefill_pool = graph.pool()
@@ -575,13 +632,14 @@ class CudaGraphRunner:
     def _split_program(self, piece: int, n: int):
         """``piece`` of the loop program over a prompt of ``n`` (padded) tokens, as a function of (a rank's model, its
         view of the batch): 0, the embeddings and loops [0, split_at), whose state it leaves in that model's buffers;
-        1, the other loops from those buffers and the coda (``LoopRunner.run_loops`` / ``run_from``)."""
+        1, the other loops from those buffers and the coda (``LoopRunner.run_loops`` / ``run_from``: a rank's program is
+        the plain loop program, which ``TensorParallel.run`` runs on each rank)."""
         from simpleloop.loop.runner import LoopRunner
 
-        lr, at = self.runner.loop_runner, self.split_at
+        lr, at = LoopRunner(), self.split_at
 
         def first(model, fb):
-            state = LoopRunner.run_loops(lr, model, fb, 0, at)
+            state = lr.run_loops(model, fb, 0, at)
             bufs = self.split_state.get(id(model))
             if bufs is None:  # (the eager run before the first capture: outside any graph's pool)
                 rows = self.p_buckets[-1]
@@ -592,7 +650,7 @@ class CudaGraphRunner:
 
         def second(model, fb):
             bufs = self.split_state[id(model)]
-            return LoopRunner.run_from(lr, model, fb, {k: v[:n] for k, v in bufs.items()}, at)
+            return lr.run_from(model, fb, {k: v[:n] for k, v in bufs.items()}, at)
 
         return first if piece == 0 else second
 
@@ -752,7 +810,7 @@ class CudaGraphRunner:
         # graphs' warm-ups, earlier in start-up, left the context as it was on the capture stream
         # too; the first-use tuning of the LM head's new row counts, 9 / 17 / 25 ..., warms up on the
         # current stream as well: ``kernels/gemm.py``).
-        for _ in range(2):
+        for _ in range(CAPTURE_WARMUPS):
             self._run_mixed_step(fb)
         torch.cuda.synchronize()
         fb.scratch.clear()
@@ -907,11 +965,11 @@ class CudaGraphRunner:
     # ---------------------------------------------------------- extend graphs
     @torch.no_grad()
     def capture_fn(self, fn):
-        """Warm ``fn`` up twice (on the current stream: see ``_capture_mixed``), then capture it
+        """Warm ``fn`` up (``CAPTURE_WARMUPS`` runs, on the current stream: see ``_capture_mixed``), then capture it
         into a graph that shares this runner's pool and stream (with autograd off: under
         autograd the fused kernels fall back to reference ops). Returns (graph, fn's outputs)."""
         torch.cuda.synchronize()
-        for _ in range(2):
+        for _ in range(CAPTURE_WARMUPS):
             fn()
         torch.cuda.synchronize()
         graph = self._new_graph()
@@ -1107,8 +1165,12 @@ class CudaGraphRunner:
         depth = fb.num_loops[0]
         long = self._long(fb)
         if (bs, depth, long) not in self.graphs:
-            if UNIFORM_ON_DEPTH_GRAPHS and not long and self.depth is not None and (bs, depth) in self.depth.graphs:
-                return self.depth.replay(fb)  # (UNIFORM_ON_DEPTH_GRAPHS: every row active)
+            if UNIFORM_ON_DEPTH_GRAPHS and not long and self.depth is not None:
+                # the depth graph of its size and depth (every row active), else a deeper one as a stand-in (its later
+                # loops masked: ``DepthGraphs.stand_in``) until its own decode graph is worth capturing
+                g = depth if (bs, depth) in self.depth.graphs else self.depth.stand_in(bs, depth, uniform=True)
+                if g is not None:
+                    return self.depth.replay(fb, g)
             t = time.perf_counter()
             torch.cuda.synchronize()  # (a side-stream prefill may still read the static inputs a capture resets)
             # the logits into the default depth's output of this size (an output of its own keeps bs x vocabulary floats

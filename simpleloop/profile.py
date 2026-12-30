@@ -42,6 +42,16 @@ def _conv(v: str):
     return v
 
 
+def _depths(v: str) -> list[int]:
+    try:
+        out = [int(x) for x in v.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"depths are integers separated by commas, got {v!r}") from None
+    if not out or min(out) < 1:
+        raise argparse.ArgumentTypeError(f"depths must be >= 1, got {v!r}")
+    return out
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m simpleloop.profile", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -62,6 +72,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--rate", type=float, default=None,
                    help="online requests per second (default: 60%% of the capacity the default engine measures)")
     s.add_argument("--prompts-file", default=None, help="token prompts (scripts/make_prompts_file.py) instead of random ones")
+    s.add_argument("--depths", type=_depths, default=None, metavar="D,D,...",
+                   help="the requests' depths (num_loops) in these proportions, e.g. 1,1,1,1,5: a load that mixes depths "
+                        "(the search then also measures the depth schedule on models with stage steps, and the order of "
+                        "an offline call); the engine needs max_loops >= the deepest (--set max_loops=N)")
     s.add_argument("--gpus", type=int, default=1, help="GPUs to serve with: tensor parallelism against the layer split")
     s.add_argument("--set", action="append", default=[], metavar="ARG=VALUE",
                    help="a server argument held fixed: no stage changes it, and the result applies only to engines "
@@ -136,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     search = Search(a.model, goal=a.goal, mode=a.mode, hw=prof, engine_args=engine_args, gpus=a.gpus,
                     input_len=a.input_len, output_len=a.output_len, range_ratio=a.range_ratio, rate=a.rate,
-                    prompts_file=a.prompts_file, work_dir=a.work_dir,
+                    prompts_file=a.prompts_file, work_dir=a.work_dir, depths=a.depths,
                     log=(lambda *x: None) if a.json else (lambda msg: print(msg, flush=True)))
     if a.restart and os.path.exists(search.jpath):
         os.unlink(search.jpath)
@@ -148,8 +162,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"hardware": prof, "search": result, "stored": where}, indent=1, default=str))
         return 0
     print("", flush=True)
+    starts = (f", {result['startup_seconds'] / 60:.1f} of them starting {result['engines']} engines"
+              if result.get("engines") else "")
     print(f"Settings for {os.path.basename(a.model.rstrip('/'))}, goal {a.goal} ({a.mode} search, "
-          f"{result['seconds'] / 60:.1f} min of measurement)")
+          f"{result['seconds'] / 60:.1f} min of measurement{starts})")
     width = max((len(k) for k in result["settings"]), default=10)
     for name in sorted(result["settings"]):
         mark = "*" if name in result["changed"] else " "

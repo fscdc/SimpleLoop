@@ -210,6 +210,40 @@ def random_prompts(n: int, lo: int, hi: int, seed: int = 0) -> list[list[int]]:
     return [torch.randint(0, VOCAB, (L,), generator=g).tolist() for L in lens]
 
 
+def poison(engine, monkeypatch) -> None:
+    """Rows given back are overwritten with NaN, so that a row read after its release (or held by two owners) shows in
+    the outputs instead of being stale but right (the free lists would not hand it out again in a test): in every
+    family, every KV and state slot of it (in a stacked pool each slot's buffer is its own pass's block, the pass-0
+    slot's buffer starting with its own block); request-pool rows given back: their rows of the stage runner's
+    loop-state store."""
+    r = engine.runner
+    for g, alloc in enumerate(r.allocators):
+        kv = [s for s, f in r.slot_family.items() if f == g]
+        st = [s for s, f in r.state_family.items() if f == g]
+        free = alloc.free
+
+        def poisoned(idx, free=free, kv=kv, st=st):
+            if idx.numel():
+                for s in kv:
+                    r.kv_pool.k_buffers[s][idx] = float("nan")
+                    r.kv_pool.v_buffers[s][idx] = float("nan")
+                for s in st:
+                    r.kv_pool.state_buffers[s][idx] = float("nan")
+            free(idx)
+
+        monkeypatch.setattr(alloc, "free", poisoned)
+    pool, stage = r.req_to_token_pool, r.stage
+    if stage is not None:
+        free_row = pool.free
+
+        def poisoned_row(idx, free_row=free_row):
+            for t in stage.store.values():
+                t[idx] = float("nan")
+            free_row(idx)
+
+        monkeypatch.setattr(pool, "free", poisoned_row)
+
+
 @pytest.fixture(params=sorted(CONFIGS))
 def arch(request):
     return request.param
@@ -252,3 +286,54 @@ def interrupts(line: int, cleanup: int | None = None, within: str | None = None,
     finally:
         sys.settrace(before)
         Scheduler.abort = release
+
+
+def asked_cycles(monkeypatch) -> None:
+    """``depth_schedule="carry"`` with the boundaries and the stream its arguments ask for, whatever depths a batch mixes
+    (``loop/stage.py choose_cycle`` takes another cycle for many mixes): for a test of what may happen inside a step."""
+    from simpleloop.loop import stage
+
+    chosen = stage.choose_cycle
+    monkeypatch.setattr(stage, "choose_cycle", lambda depths, boundaries, side, *batch: (
+        chosen(depths, boundaries, side, *batch) if boundaries == stage.AUTO  # (it asks for none)
+        else (tuple(stage.cycle_segments(depths[-1], boundaries)), side)))
+
+
+def admission_bounds(monkeypatch) -> dict:
+    """Within the test, every admission checks the bounds the scheduler decides by without laying out the steps ahead
+    (``scheduler._FutureRows``): the one it keeps across rounds (``Scheduler._bound``) is at least the peak of the steps
+    ahead of every request that holds rows (laid out afresh: ``exact``), and ``upper`` (with the request weighed and
+    without it) at least the peak of the layout of the admission's set (on a copy: the engine decides as it would). Returns
+    how many of each it checked."""
+    import copy
+    import math
+
+    import numpy as np
+
+    from simpleloop.managers import scheduler as sm
+
+    seen = {"kept": 0, "weighed": 0}
+    init, make_room = sm._FutureRows.__init__, sm.Scheduler._make_room
+
+    def checked_init(self, sch, reqs, track=False):
+        if track and sch._bound is not None:
+            peak = sch._future([*sch.running, *sch._ahead()]).exact()  # (not tracked: the scheduler's bound stays)
+            assert all(math.ceil(k) >= p for k, p in zip(sch._bound, peak)), (sch._bound, peak)  # (as ``upper`` rounds)
+            seen["kept"] += 1
+        init(self, sch, reqs, track)
+
+    def checked_make_room(self, needs, future, req, *rest):
+        laid = copy.copy(future)  # (a copy of every field that changes: the engine's set decides as it would)
+        for k, x in vars(future).items():
+            if isinstance(x, (list, np.ndarray, sm._Columns)):
+                setattr(laid, k, copy.deepcopy(x) if isinstance(x, sm._Columns) else x.copy())
+        laid._weighed = None
+        peak, alone = laid.exact(req), laid.exact()
+        up, up_alone = future.upper(req), future.upper()
+        assert all(u >= p for u, p in zip(up, peak)) and all(u >= p for u, p in zip(up_alone, alone)), (up, peak, up_alone, alone)
+        seen["weighed"] += 1
+        return make_room(self, needs, future, req, *rest)
+
+    monkeypatch.setattr(sm._FutureRows, "__init__", checked_init)
+    monkeypatch.setattr(sm.Scheduler, "_make_room", checked_make_room)
+    return seen

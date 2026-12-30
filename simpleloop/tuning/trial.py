@@ -20,10 +20,12 @@ import time
 import traceback
 
 # scheduler arguments a run may switch inside one engine (read at every step; ``prefill_refill_min``
-# and the running bound also reset the scheduler's refill gate, which it computes once)
+# and the running bound also reset the scheduler's refill gate, which it computes once; ``stage_boundaries``
+# the stage steps' cycle, which an idle engine starts afresh anyway; ``batch_order`` is read when an offline
+# call's requests are queued)
 RUNTIME = ("chunked_prefill_size", "max_running_requests", "prefill_refill_min", "prefill_interleave_waiting",
            "prefill_drain_tokens", "prefill_mixed_burst", "prefill_mixed_tokens", "prefill_mixed_max_running",
-           "prefill_mixed_share", "prefill_side_max_running", "prefill_side_gate")
+           "prefill_mixed_share", "prefill_side_max_running", "prefill_side_gate", "stage_boundaries", "batch_order")
 
 
 def engine_facts(engine) -> dict:
@@ -48,6 +50,9 @@ def engine_facts(engine) -> dict:
         "args": {k: getattr(a, k) for k in RUNTIME + ("mem_fraction_static", "cuda_graph_max_bs", "prefill_side_stream",
                                                       "prefill_mixed_step", "attention_backend", "tp_size", "device_map")},
         "default_loops": r.default_loops,
+        "max_loops": r.max_loops,
+        "depth_schedule": a.depth_schedule,
+        "stage_blocker": _stage_blocker(r, a),
         "vocab": r.vocab_size,
         "kv_bytes_per_token": _kv_bytes(r),
     }
@@ -55,6 +60,18 @@ def engine_facts(engine) -> dict:
         free, total = torch.cuda.mem_get_info(r.device)
         facts.update(free_gib=round(free / 2**30, 2), total_gib=round(total / 2**30, 2))
     return facts
+
+
+def _stage_blocker(r, a) -> str | None:
+    """Why the engine's model and arguments cannot run stage steps (``depth_schedule="carry"``), None if they can."""
+    if r.max_loops == 1:
+        return "max_loops 1"
+    try:
+        from simpleloop.config.settings import stage_steps_blocker
+
+        return stage_steps_blocker(r, a)
+    except Exception as e:  # noqa: BLE001 - informational: the search then leaves the schedule alone
+        return f"unknown ({type(e).__name__}: {e})"
 
 
 def _kv_bytes(r) -> int | None:
@@ -78,8 +95,21 @@ class Variants:
 
     def reset(self) -> None:
         for k, v in self.base.items():
-            setattr(self.engine.args, k, v)
+            if k == "stage_boundaries":
+                self._boundaries(v)
+            else:
+                setattr(self.engine.args, k, v)
         self.engine.scheduler.refill_min = self.base_refill
+
+    def _boundaries(self, value) -> None:
+        """``stage_boundaries`` and the cycle the scheduler built from it (only where the value changes)."""
+        from simpleloop.loop.stage import CarryCycle
+
+        a, sch = self.engine.args, self.engine.scheduler
+        if a.stage_boundaries != value:
+            a.stage_boundaries = value
+            if sch._cycle is not None:
+                sch._cycle = CarryCycle(value, a.stage_side_stream)
 
     def check(self, variant: dict) -> str | None:
         """Why this engine cannot run ``variant`` (None: it can)."""
@@ -91,6 +121,10 @@ class Variants:
                 return f"running bound {v} above the engine's {self.base[k]}"
             if k == "chunked_prefill_size" and len(r.families) > 1 and v > self.base[k]:
                 return "windowed KV pools are sized for the engine's own chunk"
+            if k == "stage_boundaries" and (self.engine.scheduler._cycle is None or v == 1):
+                return "stage boundaries need an engine with stage steps (1: sync steps, an engine of their own)"
+            if k == "batch_order" and v not in ("given", "longest"):
+                return f"batch_order {v!r}"
         return None
 
     def apply(self, variant: dict) -> None:
@@ -99,7 +133,10 @@ class Variants:
         self.reset()
         a, sch = self.engine.args, self.engine.scheduler
         for k, v in variant.items():
-            setattr(a, k, v)
+            if k == "stage_boundaries":
+                self._boundaries(v)
+            else:
+                setattr(a, k, v)
         if "prefill_refill_min" in variant:
             sch.refill_min = variant["prefill_refill_min"]
         elif "max_running_requests" in variant and self.base["prefill_refill_min"] is None:
@@ -116,6 +153,10 @@ def resolve_workloads(engine, specs: dict, emit) -> dict:
     out, resolved = {}, {}
     for name, d in specs.items():
         d = dict(d)
+        deep = max(d.get("depths") or [0])
+        if deep > engine.runner.max_loops:
+            raise ValueError(f"the workload's depths reach {deep}, beyond this engine's max_loops "
+                             f"{engine.runner.max_loops}: give the search --set max_loops={deep}")
         rate, count = d.get("rate"), d.get("num_prompts")
         if isinstance(rate, str) and rate.startswith("auto:"):
             n = min(engine.args.max_running_requests, 256)
@@ -147,7 +188,9 @@ def resolve_variant(engine, variant: dict, wl) -> None:
             variant["max_running_requests"] = fit
 
 
-def main(spec_path: str) -> int:
+def main(spec_path: str, freeze_gc: bool = False) -> int:
+    """``freeze_gc``: after the warm-up, what is alive goes out of the garbage collector's sight (``gc.freeze``, process-wide:
+    a trial's own process does it)."""
     with open(spec_path) as f:
         spec = json.load(f)
     out = open(spec["out"], "a", buffering=1)
@@ -159,6 +202,7 @@ def main(spec_path: str) -> int:
     import torch
 
     from simpleloop import Engine
+    from simpleloop.entrypoints.engine_loop import GcWatch
     from simpleloop.tuning import workload as W
 
     t0 = time.time()
@@ -197,6 +241,12 @@ def main(spec_path: str) -> int:
             if off is not None:
                 W.run(engine, W.Workload.from_dict({**off.as_dict(), "num_prompts": max(8, min(off.num_prompts, 32))}), seed=998)
         var.reset()
+        # what start-up and the warm-up left alive goes out of the collector's sight (as the server does after
+        # start-up, ``EngineLoop``'s gc_freeze): a full collection walked the engine's heap in the middle of a run,
+        # 0.22-0.29 s every few runs (TML, B200), noise that a choice must beat
+        gcw = GcWatch.get()
+        if freeze_gc:
+            gcw.freeze()
         emit({"type": "warmup", "seconds": round(time.time() - t, 1), "runs": len(plan)})
         for n, (rid, label, wl, v) in enumerate(plan):
             why = var.check(v)
@@ -204,7 +254,9 @@ def main(spec_path: str) -> int:
                 emit({"type": "skipped", "id": rid, "label": label, "variant": v, "why": why})
                 continue
             var.apply(v)
+            gc0, gcw.longest = gcw.seconds, 0.0
             m = W.run(engine, wls[wl], seed=1, salt=len(done) + n)
+            m["gc_s"], m["gc_longest_s"] = round(gcw.seconds - gc0, 4), round(gcw.longest, 4)
             var.reset()
             if torch.cuda.is_available():  # (the allocator keeps what a run reserved: free now is the run's headroom)
                 m["max_reserved_gib"] = round(torch.cuda.max_memory_reserved() / 2**30, 2)
@@ -226,4 +278,4 @@ if __name__ == "__main__":
                                              "builds the engine of a JSON spec, runs its workloads and variants, and "
                                              "appends JSON lines to the spec's output file.")
     ap.add_argument("spec", help="the trial's JSON spec")
-    sys.exit(main(ap.parse_args().spec))
+    sys.exit(main(ap.parse_args().spec, freeze_gc=True))

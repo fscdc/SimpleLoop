@@ -13,10 +13,15 @@ request has stopped (``LoopRunner.run_masked``):
 * where the attention backend has metadata per loop (trtllm: KV lengths; flashinfer: plans of their
   own), its query in a later loop reads one key instead of its context, so a later loop's attention
   costs what the eager prefix view's does. Elsewhere it reads its context (correct, and as costly as
-  in a uniform batch of the deepest depth).
+  in a uniform batch of the deepest depth), unless the model skips it (below).
 
 What a masked row still costs is its share of the GEMMs and elementwise kernels: at decode batch
-sizes a GEMM reads its weights whatever its row count. Every GEMM runs at the padded batch size, as
+sizes a GEMM reads its weights whatever its row count. With ``skip_unused_rows`` (the default) each view
+carries its running rows (``ForwardBatch.active_rows``: loop 0 and the stages around the loops
+the batch's rows, without its padding), and a model skips what it can for the others (Inkling 2
+Mini: the programs of their rows return at once in its Triton kernels, the rel-bias decode
+attention's included, and its TRT-LLM-gen MoE gives them no expert rows, so the experts only they
+chose are not read). Every GEMM runs at the padded batch size, as
 in the decode graph of that size and depth, so a depth graph meets no GEMM shape that a decode graph of
 its size and two loops or more has not timed (``CudaGraphRunner.warmups_for``), while an eager mixed step
 meets the row counts of its prefixes (timed at first use beside a full KV pool, they ran out of memory:
@@ -28,6 +33,9 @@ every depth above the shallowest a request may run where ``startup_other_depths`
 for a trained range of at most ``OTHER_DEPTHS_AUTO_MAX`` depths), else for the default depth and
 ``max_loops``, other depths on first use. A batch of one depth without a decode graph of its
 size and depth replays the depth graph of both where one exists (``CudaGraphRunner.replay``).
+A batch whose graph is missing first replays the next deeper graph of its size, its later loops
+masked for every row (``DepthGraphs.stand_in``), and captures its own only once those masked
+passes have cost what the capture would.
 Not with several devices (a layer split, tensor parallelism: their batches of mixed depths run
 eagerly). ``SIMPLELOOP_DEPTH_GRAPHS=0`` turns them off.
 """
@@ -41,7 +49,7 @@ import time
 
 import torch
 
-from simpleloop.model_executor.forward_batch import ForwardBatch
+from simpleloop.model_executor.forward_batch import ForwardBatch, skip_unused_rows
 from simpleloop.utils.device import copy_h2d
 
 logger = logging.getLogger(__name__)
@@ -52,6 +60,25 @@ logger = logging.getLogger(__name__)
 # untrained depths (``allow_untrained_loop_config``: any depth from 1) or a model whose graphs are costly to capture
 # (``coarse_graph_buckets``: Inkling 2 Mini, about 0.25 s a graph)
 OTHER_DEPTHS_AUTO_MAX = 4
+# A decode batch whose (padded size, deepest depth) has no graph replays the next deeper graph of its size, its later loops
+# masked for every row, instead of capturing its own at once (``DepthGraphs.stand_in``): the same outputs bit for bit (its
+# rows' loops run the same kernels at the same padded size; the masked loops write their KV to the dummy row and leave the
+# states as they were), each step one masked pass per depth more, until those passes have cost what the capture would (ski
+# rental: never more than twice the cheaper of the two). A capture while serving stalls every running request: TML on B200
+# 40-180 ms each (the host launches the whole forward), against 0.6-1.0 ms of GPU per masked pass at 1-64 rows; a fresh
+# process's first offline load of 512 requests at depths 1-5 captured 5-8 graphs at its tail (depth 4 at 8-24 rows, depth 2
+# at 2 and 4, depth-1 decode graphs), each then replayed 6-41 times: 19.03 / 18.96 -> 18.47 / 18.47 s; the three loads
+# after it pay the stand-ins not yet worth a capture (-0.3..+1.6% each), four loads in all 69.46 / 69.21 -> 68.95 /
+# 69.21 s, the same tokens. (A module switch for tests.)
+STAND_IN = True
+# A batch stands in only on a graph at most this many times its own depth (``DepthGraphs.stand_in``), else it captures its
+# own at once: a stand-in's steps take that many times as long meanwhile, for every request it runs, which online makes
+# for longer gaps than the stall of a capture. TML on B200 (depth graphs of depths 3 and 5), online at 8 requests/s of
+# depths 1,1,1,1,5: with uniform batches of depth 1 standing in on the depth-3 graph (three passes a step for one) the
+# depth-1 requests' end-to-end p50 was 787-814 ms in 6 of 11 runs (763-768 in the others), 760-768 in all 8 runs without
+# them, the other metrics within 1% either way; the stand-ins of depth 2 on 3 and 4 on 5, most of what stand-ins save a
+# first load, stay.
+STAND_IN_MAX_RATIO = 2
 
 
 def declared_depths(runner) -> list[int]:
@@ -120,11 +147,14 @@ class DepthGraphs:
         # (rows of a whole number of 16 entries: every loop's row starts 16-byte aligned, as the decode graphs' buffers
         # do, so a Triton kernel that reads it is the decode graphs' specialization, not one compiled in a capture)
         stride = -(-gr.max_bs // 16) * 16
-        # active[r, i]: row i runs loop r (its request's depth > r); padding rows run loop 0 only
+        # active[r, i]: row i runs loop r (its request's depth > r). A padding row (depth 0) is used in no loop: every
+        # loop runs over it (its KV to the dummy row, its outputs unused), and with ``skip_unused_rows`` the stages
+        # around the loops and loop 0 skip it as the later loops do (``ForwardBatch.active_rows``)
         self.active = torch.zeros(self.max_depth, stride, dtype=torch.bool, device=dev)
         # per KV family: the rows loop r writes (the dummy row 0 for a request that has stopped)
         self.locs = [torch.zeros(self.max_depth, stride, dtype=torch.int64, device=dev) for _ in range(gr.n_fam)]
         self.logits = None  # [max_bs, vocab] float32, at the first capture (an engine without mixed batches pays nothing)
+        self.skip = skip_unused_rows()  # (the views carry their running rows)
         self.per_loop_attn = hasattr(gr.backend, "init_forward_metadata_capture_depth_graph")
         if self.per_loop_attn:
             gr.backend.init_depth_graph_state(gr.max_bs, self.max_depth)
@@ -132,6 +162,12 @@ class DepthGraphs:
         self.graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
         self.replays = 0
         self.capture_seconds = 0.0
+        # seconds each graph's capture took, its warm-up runs not counted (``capture_cost``)
+        self.capture_times: dict[tuple[int, int], float] = {}
+        # replays of a deeper graph for a batch without its own graph: (size, depth, uniform) (``stand_in``)
+        self.stand_ins: dict[tuple[int, int, bool], int] = {}
+        # GPU milliseconds of a deeper graph's replay as a stand-in (a pair of CUDA events until the replay has ended)
+        self.stand_in_ms: dict[tuple[int, int], float | tuple] = {}
         # At start-up: those of every depth above the shallowest where ``startup_other_depths`` holds (``gr.other_depths``),
         # else of the default depth and of max_loops (round 8), wherever a request may run shallower. Every mixed batch
         # whose deepest request runs at one of them then replays a graph from its first step on (Ouro: depths 2-4; Dory
@@ -161,6 +197,9 @@ class DepthGraphs:
             backend.init_forward_metadata_capture_cuda_graph(fb)
             metas = [fb.attn_metadata] * (depth - 1)
         bs = fb.batch_size
+        skip = self.skip
+        if skip:  # (embed + prelude, loop 0 and the coda: the batch's rows, not its padding)
+            fb.active_rows = self.active[0, :bs]
         views = [fb]
         for r in range(1, depth):
             locs = [t[r, :bs] for t in self.locs]
@@ -174,6 +213,8 @@ class DepthGraphs:
                 scratch=fb.scratch,  # (rotary tables and token windows: the rows' positions are the same)
             )
             v.attn_metadata = metas[r - 1]
+            if skip:
+                v.active_rows = self.active[r, :bs]
             views.append(v)
         return views
 
@@ -192,14 +233,13 @@ class DepthGraphs:
         from simpleloop.model_executor.cuda_graph_runner import _gc_frozen
 
         gr = self.gr
-        warm_free = not self.per_loop_attn or getattr(gr.backend, "depth_graph_warm_free", False)
-        captured = [k[1] for k in gr.graphs if k[0] == bs and not k[2]] + [k[1] for k in self.graphs if k[0] == bs]
-        warmups = max(gr.warmups_for(depth, captured), 0 if warm_free else 1)
+        warmups = self._warmups(bs, depth)
         t = time.perf_counter()
         if self.logits is None:
             self.logits = torch.empty(gr.max_bs, gr.runner.vocab_size, dtype=torch.float32, device=gr.runner.device)
         gr._reset_static_inputs()
         self.active.zero_()
+        self.active[:, 0] = True  # (row 0 runs every loop, as a batch's deepest row: a launch needs a used row)
         fb = gr._static_batch(bs, depth)
         views = self._views(fb, depth)
         torch.cuda.synchronize()
@@ -208,21 +248,81 @@ class DepthGraphs:
         torch.cuda.synchronize()
         fb.scratch.clear()  # (the views share it)
         graph = gr._new_graph()
+        c = time.perf_counter()
         with _gc_frozen(), gr._capturing(graph, gr.pool, gr.stream):
             self._body(fb, views, depth)
         gr.pool = graph.pool()
         self.graphs[(bs, depth)] = graph
-        self.capture_seconds += time.perf_counter() - t
+        end = time.perf_counter()
+        self.capture_times[(bs, depth)] = end - c
+        self.capture_seconds += end - t
+
+    def _warmups(self, bs: int, depth: int, uniform: bool = False) -> int:
+        """The eager runs before a capture at (``bs``, ``depth``) now: a depth graph's (``capture``: at least one where the
+        backend's per-loop metadata have objects of their own to set up at a first run), or with ``uniform`` a decode
+        graph's (``CudaGraphRunner._capture_one``), both ``CudaGraphRunner.warmups_for`` over the graphs of that size."""
+        gr = self.gr
+        captured = [k[1] for k in gr.graphs if k[0] == bs and not k[2]] + [d for b, d in self.graphs if b == bs]
+        w = gr.warmups_for(depth, captured)
+        warm_free = uniform or not self.per_loop_attn or getattr(gr.backend, "depth_graph_warm_free", False)
+        return w if warm_free else max(w, 1)
+
+    def capture_cost(self, bs: int, depth: int, uniform: bool = False) -> float | None:
+        """Seconds that capturing a graph of ``bs`` rows and ``depth`` loops would take now, its warm-up runs (``_warmups``)
+        too: per loop, the cheapest capture of a graph of that size so far (decode graphs and depth graphs, each timed
+        without its warm-ups: ``capture_times``); None: none of that size. A capture is the host launching the forward,
+        loop by loop, and its instantiation; the cheapest per loop, as the first captures of a size may also hold the first
+        uses of their kernels, which a later capture of the same kernels does not pay (Triton compiles in a cold process:
+        TML's depth graphs of depth 3, which start-up captures without warm-up runs, took 2.8-7.4 s each at 1-64 rows
+        there, against 0.14-0.19 s warm, its depth-5 ones 0.11-0.21 s either way, and a depth-1 decode graph captured while
+        serving 0.06 s; timed so, a uniform batch of depth 1 stood in for the depth-3 graph's three passes for good). Per loop
+        prices a capture's fixed part (instantiation, the host's work around the loops) low where it comes from a deeper
+        graph: at least ``depth / d`` of the true price, ``d`` the depth of the graph that set it (TML: warm depth-5 graphs
+        took 0.11-0.21 s, depth-3 ones 0.13-0.19 s, a depth-1 decode graph 0.04-0.11 s, so a depth-2 stand-in is priced at
+        about 0.04-0.08 s). A stand-in then captures no later than at the true price, and in the worst case (its batch never
+        comes back) pays at most ``1 + d / depth`` times the best in hindsight, against 2 at the true price."""
+        per = [t / d for (b, d), t in (*self.capture_times.items(), *self.gr.capture_times.items()) if b == bs]
+        return depth * min(per) * (1 + self._warmups(bs, depth, uniform)) if per else None
 
     # ----------------------------------------------------------------- replay
-    def replay(self, fb: ForwardBatch) -> torch.Tensor:
+    def stand_in(self, bs: int, depth: int, uniform: bool = False) -> int | None:
+        """The depth of the graph that a batch of ``bs`` padded rows, ``depth`` its deepest, replays while it has no graph
+        of its own (``STAND_IN``): the next deeper one of its size, its loops from ``depth`` on masked for every row; None:
+        capture its own now (no deeper graph of its size, the next one more than ``STAND_IN_MAX_RATIO`` times as deep, or
+        the masked passes of its replays so far have cost what the capture would, ``capture_cost``, against the masked
+        loops' share of the deeper graph's replay time, an upper bound of their cost, as the masked rows' programs return
+        at once; its first replay is timed by ``replay``). ``uniform``: a batch of one depth (``CudaGraphRunner.replay``),
+        whose capture is a decode graph, not a depth graph: each kind of batch pays for its own capture (a depth graph
+        bought with what a uniform batch's replays had paid would cost a capture at a mixed batch's first step)."""
+        if not STAND_IN:
+            return None
+        deeper = min((d for b, d in self.graphs if b == bs and d > depth), default=None)
+        if deeper is None or deeper > STAND_IN_MAX_RATIO * depth:
+            return None
+        ms = self.stand_in_ms.get((bs, deeper))
+        if isinstance(ms, tuple):  # (the timed replay's events: not waited for)
+            ms = ms[0].elapsed_time(ms[1]) if ms[1].query() else None
+            if ms is not None:
+                self.stand_in_ms[(bs, deeper)] = ms
+        key = bs, depth, uniform
+        n = self.stand_ins.get(key, 0)
+        if ms is not None and n * ms * (deeper - depth) >= 1e3 * deeper * self.capture_cost(bs, depth, uniform):
+            return None
+        self.stand_ins[key] = n + 1
+        return deeper
+
+    def replay(self, fb: ForwardBatch, depth: int | None = None) -> torch.Tensor:
         """Logits [B, V] of a decode batch whose depths differ (sorted, non-increasing). A view of the
-        depth graphs' shared buffer: valid until the next depth-graph replay."""
+        depth graphs' shared buffer: valid until the next depth-graph replay. ``depth``: of the graph to replay (a
+        ``stand_in`` the caller chose); None: the batch's deepest, its stand-in, or captured now."""
         gr = self.gr
         n = fb.batch_size
         bs = self.sizes[bisect.bisect_left(self.sizes, n)]
-        depth = fb.num_loops[0]
-        if (bs, depth) not in self.graphs:
+        own = fb.num_loops[0]
+        if depth is None:
+            depth = own if (bs, own) in self.graphs else self.stand_in(bs, own)
+        if depth is None:
+            depth = own
             t = time.perf_counter()
             torch.cuda.synchronize()  # (a side-stream prefill may still read the static inputs a capture resets)
             self.capture(bs, depth)
@@ -244,9 +344,16 @@ class DepthGraphs:
         copy_h2d(self.active[:depth, :bs], [[d > r for d in depths] for r in range(depth)], torch.bool)
         rows, lens = fb.req_pool_indices + [gr.dummy_row] * pad, fb.seq_lens + [1] * pad
         if self.per_loop_attn:
-            gr.backend.init_forward_metadata_replay_depth_graph(bs, rows, lens, depths)
+            gr.backend.init_forward_metadata_replay_depth_graph(bs, rows, lens, depths, depth)
         else:
             gr.backend.init_forward_metadata_replay_cuda_graph(bs, rows, lens)
+        timed = depth != own and (bs, depth) not in self.stand_in_ms  # (a stand-in's first replay: its time, for stand_in)
+        if timed:
+            ends = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            ends[0].record()
         self.graphs[(bs, depth)].replay()
+        if timed:
+            ends[1].record()
+            self.stand_in_ms[(bs, depth)] = ends
         self.replays += 1
         return self.logits[:n]

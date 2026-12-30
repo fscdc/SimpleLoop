@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import gc
 import itertools
 import logging
 import threading
@@ -19,9 +20,9 @@ from typing import Any
 import torch
 
 from simpleloop.config.server_args import ServerArgs
-from simpleloop.kernels import cublaslt, jit_variants, zero_scratch
+from simpleloop.kernels import cublaslt, gemm, jit_variants, zero_lane_scratch
 from simpleloop.managers.io_struct import SamplingParams
-from simpleloop.managers.schedule_batch import Req, request_depth
+from simpleloop.managers.schedule_batch import Req, Unfinished, request_depth
 from simpleloop.managers.scheduler import Scheduler
 from simpleloop.model_executor.model_runner import ModelRunner, engine_devices
 from simpleloop.multimodal import expand_prompt, make_items
@@ -116,6 +117,20 @@ class Engine:
         self.runner.startup.update(jit_variants=n, jit_variants_seconds=secs)
         if jit_rec is not None:
             logger.info("start-up: %d Triton kernel variants compiled ahead of serving (%.1fs)", n, secs)
+        # the kernels cuBLAS picks by an eager forward's rows, loaded now: a first use while serving waits for the
+        # device's queue (kernels/gemm.py warm_up_rows)
+        products = getattr(getattr(self.runner, "model", None), "prefill_products", None)
+        if products is not None and gemm.WARM_ROWS_STEP > 0 and len(self._devices) == 1:
+            with self.runner.eager_gemms():
+                rows, secs = gemm.warm_up_rows(products(int(self.args.chunked_prefill_size)))
+            self.runner.startup.update(prefill_products=rows, prefill_products_seconds=round(secs, 3))
+        # what start-up left behind, collected now: Python collects its oldest generation once it has grown by a
+        # quarter of what survived the last full collection (the graph captures', ``cuda_graph_runner``), and the
+        # objects made after that collection otherwise tipped it within the first large load (TML: one 0.24 s pause
+        # over 0.7 M objects in its first offline load, none in a repeat)
+        t = time.perf_counter()
+        gc.collect()
+        self.runner.startup["gc_collect_seconds"] = round(time.perf_counter() - t, 3)
         self._rid = itertools.count()
         self._serving = threading.Lock()  # one ``generate`` call at a time (calls from several threads take turns)
         self._server: int | None = None  # the thread of the call that runs
@@ -240,14 +255,22 @@ class Engine:
         # one output per request, prompt-major (all samples of prompt 0, then prompt 1, ...)
         return outs[0] if single and len(outs) == 1 else outs
 
+    def _queue_order(self, reqs: list[Req]) -> list[Req]:
+        """A call's requests as they are queued (``batch_order``). (The samples of a prompt stay together: equal work.)"""
+        if self.args.batch_order == "given":
+            return reqs
+        # (a token takes its depth's passes, and the layers outside the loop, LM head and sampling: about one more)
+        return sorted(reqs, key=lambda r: -r.sampling_params.max_new_tokens * (r.num_loops + 1))
+
     def _run(self, reqs: list[Req]) -> None:
         """Serve a call's requests until all have ended."""
         self.release_call()  # (the cleanup of an interrupted call was interrupted too)
         self._call = reqs
         try:
-            for req in reqs:
+            for req in self._queue_order(reqs):
                 self.scheduler.add_request(req)
-            while not all(r.finished for r in reqs):
+            left = Unfinished(reqs)
+            while left:
                 self.scheduler.step()
             self.scheduler.flush()  # release requests whose last (discarded) step was still in flight
         except BaseException:
@@ -301,7 +324,7 @@ class Engine:
             if before is not self and (before is None or not before._started or before.scheduler._torn):
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
-                zero_scratch([device])
+                zero_lane_scratch([device])
             if before is not self and self._started and device.type == "cuda" and device == self.runner.device:
                 cublaslt.streams_overlap(device.index or 0, self.runner.streams_overlap)
             _LAST_ON[device] = weakref.ref(self)

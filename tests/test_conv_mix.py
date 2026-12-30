@@ -48,7 +48,7 @@ def _batch(mode: str, c: int, kw: int = 4, seed: int = 0):
     fb = SimpleNamespace(
         kv_pool=SimpleNamespace(state_buffers={0: state}), num_tokens=t, positions=pos.long(),
         token_window=lambda k, fam: (slots, win >= 0), state_family=lambda s: 0, loc_of_state=lambda s: loc,
-        extend_offsets=lambda: ext,
+        extend_offsets=lambda: ext, active_rows=None,
     )
     return fb, t
 

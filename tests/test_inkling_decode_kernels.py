@@ -338,3 +338,29 @@ def test_tiled_conv_residual_preload_changes_nothing(topk, row_map, decode):
                 outs.append((out, st))
         for out, st in outs[1:]:
             assert torch.equal(_bits(outs[0][0]), _bits(out)) and torch.equal(_bits(outs[0][1]), _bits(st))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_message_gates_take_the_first_rows_plain_inputs():
+    """``message_gates`` with ``first`` / ``plain`` (a mixed-stage pass, ``InklingLayer.forward_fused``): the rows
+    at their first pass get ``plain``'s row from the norm kernel, every other row its gated value bit for bit; at
+    decode sizes (the GEMV path, then the up GEMM on split terms) and at the blend path's sizes (sm_100)."""
+    from simpleloop.kernels import inkling_triton as K
+    from simpleloop.kernels.split3 import split_terms
+
+    hid, rank = 2304, 64
+    g = torch.Generator().manual_seed(5)
+    for ng, t in [(3, 1), (3, 8), (1, 8), (3, 64), (1, 200), (1, 2048)]:
+        x32 = torch.randn(ng, t, hid, generator=g).cuda()
+        m32 = torch.randn(ng, t, hid, generator=g).cuda()
+        g_in = torch.randn(ng, t, 2 * hid, generator=g).to("cuda", torch.bfloat16)
+        down = (torch.randn(ng, rank, 2 * hid, generator=g) * 0.05).to("cuda", torch.bfloat16)
+        up = (torch.randn(ng, 2 * hid, rank, generator=g) * 0.2).to(torch.bfloat16).float().cuda()  # (bf16 values)
+        nw = torch.randn(ng, hid, generator=g).to("cuda", torch.bfloat16)
+        up3 = split_terms(up)
+        first = (torch.arange(t) % 3 == 1).to("cuda", torch.int8)
+        plain = torch.randn(1, t, hid, generator=g).to("cuda", torch.bfloat16).expand(ng, t, hid)
+        ref = K.message_gates(x32, m32, g_in, down, up, nw, 1e-6, torch.bfloat16, up3)
+        got = K.message_gates(x32, m32, g_in, down, up, nw, 1e-6, torch.bfloat16, up3, first, plain)
+        want = torch.where(first[None, :, None] != 0, plain, ref)
+        assert torch.equal(_bits(got), _bits(want)), (ng, t)

@@ -52,7 +52,7 @@ See [Attention backends](../user_guide/attention_backends.md) for when they help
 ## Check the installation
 
 ```bash
-python -m pytest -q tests                                # CPU, a few minutes; CUDA-only tests are skipped
+python -m pytest -q tests                                # CPU, 12 minutes or more; CUDA-only tests are skipped
 SIMPLELOOP_TEST_DEVICE=cuda python -m pytest -q tests   # the same suite on a GPU, plus the CUDA-only tests
 ```
 

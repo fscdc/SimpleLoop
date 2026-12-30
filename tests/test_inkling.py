@@ -291,14 +291,14 @@ def _no_leak(engine) -> None:
     elsewhere would balance the counts."""
     sch, runner = engine.scheduler, engine.runner
     pool = runner.req_to_token_pool
-    assert not sch.running and sorted(pool.free_slots) == list(range(pool.size))
+    assert not sch.running and sorted(pool.all_free()) == list(range(pool.size))
     cached = sch.tree_cache.total_size() if hasattr(sch.tree_cache, "total_size") else 0
     assert runner.token_allocator.available_size() + cached == runner.max_total_tokens
     for g in range(1, len(runner.allocators)):
         assert runner.allocators[g].available_size() + sch.tree_cache.window_size(g) == runner.family_capacity[g], g
     for g, alloc in enumerate(runner.allocators):
         assert alloc.page_size == 1  # (Inkling refuses pages)
-        rows = alloc.free_slots.tolist() + _tree_rows(sch.tree_cache, g)
+        rows = alloc.all_free().tolist() + _tree_rows(sch.tree_cache, g)
         assert sorted(rows) == list(range(1, alloc.size + 1)), g
 
 
@@ -455,6 +455,46 @@ def test_a_sparse_forward_never_reaches_the_automatic_depth_path(tiny):
     for i, req in enumerate(reqs):
         release_req_kv(runner, req, fb.out_cache_loc[30 * i : 30 * (i + 1)], fb)
         runner.req_to_token_pool.free(req.req_pool_idx)
+    _no_leak(engine)
+
+
+def test_admission_counts_the_rows_a_decoding_request_owns_of_a_sparse_span(tiny):
+    """Admission reads one request's state rows in one place (``Scheduler._read``) for the bound, the layout of one
+    request and a round's columns: a decoding request with a sparse span (``Req.state_sparse``: rows at checkpoints only)
+    counts none held toward the bound (``_rises``: it may hold fewer than a row per position) and the rows it owns
+    (``state_rows.owned_count``, of a family without checkpoints a row per position) where its steps are laid out
+    (``_growth``, ``_columns``). (Its forward's commit gives the
+    span back before the request decodes, by the trim or the prefix cache's insert; read here with one kept.)"""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+    from simpleloop.mem_cache import state_rows
+
+    engine = _engine(tiny[0], disable_radix_cache=True, **SPARSE)
+    sch, runner = engine.scheduler, engine.runner
+    req = Req("s", random_prompts(1, 60, 60, seed=55)[0], SamplingParams(max_new_tokens=40, temperature=0.0, ignore_eos=True),
+              runner.default_loops, runner.runtime.kv_policy)
+    sch.add_request(req)
+    while req.kv_committed_len <= len(req.origin_input_ids):
+        sch.step()
+    ckpt, committed = runner.state_ckpt, req.kv_committed_len
+    sparse = [j for j, (g, _, pg) in enumerate(sch._windows) if g in ckpt.windows and pg == 1]
+    assert sparse and not req.state_sparse
+    starts, req.win_start = req.win_start, list(req.win_start)
+    req.state_sparse = [(0, committed)]
+    for j in sparse:  # (the span's rows from its start: checkpoints only, but its last window)
+        req.win_start[sch._windows[j][0]] = 0
+    owned = [state_rows.owned_count(ckpt, req, g, req.win_start[g], committed) for g, _, _ in sch._windows]
+    assert all(owned[j] < committed for j in sparse)
+    take = sch._expected(req)
+    rises = sch._rises([req], [take], 0)
+    assert rises[1:] == [min(w, take) for _, w, _ in sch._windows]  # (with a span: none held counted in any family)
+    wins = sch._growth(req, take, None)[4]
+    cols = sch._columns([req])
+    assert [int(o[0]) for o in cols.own] == [o for _, o, _ in wins] == [max(0, x) for x in owned]
+    req.win_start, req.state_sparse = starts, []
+    while sch.has_work():
+        sch.step()
+    sch.flush()
     _no_leak(engine)
 
 
@@ -651,14 +691,53 @@ def tiny_routed(tmp_path_factory):
     return path
 
 
+@pytest.fixture(scope="module")
+def tiny_dense(tiny, tmp_path_factory):
+    """``tiny_varloop`` with every expert routed (``num_experts_per_tok = n_routed_experts``): no top-k choice for
+    fp32 rounding to flip, so decode can be held to the recompute oracle far into a sequence."""
+    path, _ = tiny
+    out = tmp_path_factory.mktemp("inkling_dense")
+    cfg = json.loads((path / "config.json").read_text())
+    (out / "config.json").write_text(json.dumps({**cfg, "num_experts_per_tok": cfg["n_routed_experts"],
+                                                 "loop_config": {"is_varloop": True}}))
+    (out / "model.safetensors").symlink_to(path / "model.safetensors")
+    return out
+
+
+# |decode - recompute| log-probability bound per depth on ``tiny_dense``: the loop amplifies the fp32 noise floor
+# (ATOL) with each pass, to a few 1e-3 at depth 3; an off-by-one in the window, the rel extent or the windowed rows'
+# trim moves them by about 0.3 (or to NaN)
+DENSE_DECODE_ATOL = {1: 1e-3, 2: 1e-3, 3: 1e-2}
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_decode_far_past_the_window_matches_full_recompute(tiny_dense, depth, monkeypatch):
+    """Prompts of 3-12 tokens and 40 decoded ones: far past the sliding window (6), the rel-bias extent (8) and the
+    log-scaling floor (4), every token's log-probability is the uncached full prefill's, with every row poisoned once
+    given back (the windowed rows that left the window among them). Guards the window, extent and trim rules."""
+    from conftest import full_logits, poison
+
+    prompts = random_prompts(6, 3, 12, seed=123)
+    engine = _engine(tiny_dense, max_loops=3, disable_radix_cache=True)
+    poison(engine, monkeypatch)
+    sp = {"max_new_tokens": 40, "temperature": 0.0, "return_logprob": True, "num_loops": depth, "ignore_eos": True}
+    outs = engine.generate(input_ids=prompts, sampling_params=sp)
+    for prompt, out in zip(prompts, outs):
+        logp = torch.log_softmax(full_logits(engine, prompt + out["output_ids"], depth), -1)
+        for k, tok in enumerate(out["output_ids"]):
+            err = abs(float(logp[len(prompt) - 1 + k, tok]) - out["meta_info"]["output_token_logprobs"][k])
+            assert err < DENSE_DECODE_ATOL[depth], (depth, len(prompt) + k, err)  # (NaN fails too)
+
+
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(),
                                                                                           reason="needs CUDA"))])
-def test_the_message_queries_are_ready_at_start_up_at_a_default_depth_of_one(tiny_varloop, device):
+@pytest.mark.parametrize("schedule", ["sync", "carry"])
+def test_the_message_queries_are_ready_at_start_up_at_a_default_depth_of_one(tiny_varloop, schedule, device):
     """No forward of a depth-1 engine's start-up needs the pass messages' queries but those of its depth graphs: the
     fused path's copy holds the weights' values before any request (made inside a graph's capture, it held garbage until
     that graph had run), and after ``refresh_derived``."""
     engine = _engine(tiny_varloop, device=device, dtype="bfloat16" if device == "cuda" else "float32", num_loops=1,
-                     max_loops=3, max_running_requests=16, max_context_len=512)
+                     max_loops=3, max_running_requests=16, max_context_len=512, depth_schedule=schedule)
     model = engine.runner.model
     want = lambda: torch.stack([model._message_queries(k) for k in range(model.loop_end - model.loop_start)])  # noqa: E731
     copy = model._fused_msg_queries
@@ -671,48 +750,10 @@ def test_the_message_queries_are_ready_at_start_up_at_a_default_depth_of_one(tin
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-@pytest.mark.parametrize("default,options", [(1, {}), (2, {}), (3, {}), (3, dict(cuda_graph_max_bs=3))])
-def test_cuda_no_graph_meets_a_gemm_shape_untimed(tiny_routed, monkeypatch, default, options):
-    """Whatever the default depth, every GEMM shape of the graphs captured at start-up and on first use (decode, depth
-    and prefill graphs at depths 1 to 4) has run before the capture: one first met inside it runs cuBLAS for the
-    graph's life, slower than the kernel a warm-up would have chosen (at a default depth
-    of 1 no warm-up ran the shapes of the passes after the first)."""
-    from simpleloop.kernels import gemm
-
-    monkeypatch.setattr(gemm, "_CHOICE", {})
-    monkeypatch.setattr(gemm, "UNTIMED_IN_CAPTURE", set())
-    engine = _engine(tiny_routed, device="cuda", dtype="bfloat16", num_loops=default, max_loops=4, max_running_requests=16,
-                     expert_precision="checkpoint", **options)
-    prompts = random_prompts(6, 5, 60, seed=2)
-    for depths in ([d] * 6 for d in (2, 3, 4, 1)):
-        engine.generate(input_ids=prompts, sampling_params=[dict(max_new_tokens=5, temperature=0.0, num_loops=d) for d in depths])
-        engine.generate(input_ids=prompts[:1], sampling_params=dict(max_new_tokens=5, temperature=0.0, num_loops=depths[0]))
-    engine.generate(input_ids=prompts, sampling_params=[dict(max_new_tokens=9, temperature=0.0, num_loops=1 + i % 4) for i in range(6)])
-    assert gemm._CHOICE and not gemm.UNTIMED_IN_CAPTURE, sorted(gemm.UNTIMED_IN_CAPTURE)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_cuda_a_batch_past_the_graphs_times_no_gemm_while_serving(tiny_routed, monkeypatch):
-    """Mixed depths past ``cuda_graph_max_bs`` decode eagerly: every row count of a loop's prefix is a GEMM shape of its
-    own. They run untimed (timed beside a full KV pool, they stalled every request and ended in an out-of-memory error)."""
-    from simpleloop.kernels import gemm
-
-    monkeypatch.setattr(gemm, "_CHOICE", {})  # (what earlier tests chose would hide a timing)
-    engine = _engine(tiny_routed, device="cuda", dtype="bfloat16", expert_precision="checkpoint", max_loops=3,
-                     max_running_requests=12, cuda_graph_max_bs=2)
-    prompts = random_prompts(12, 3, 12, seed=1)
-    params = [dict(max_new_tokens=4 + i % 7, temperature=0.0, num_loops=1 + i % 3, ignore_eos=True) for i in range(12)]
-    before = gemm.STATS["timed"] + gemm.STATS["cached"]
-    outs = engine.generate(input_ids=prompts, sampling_params=params)
-    assert [len(o["output_ids"]) for o in outs] == [q["max_new_tokens"] for q in params]
-    assert gemm.STATS["timed"] + gemm.STATS["cached"] == before
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_cuda_depth_graph_matches_eager_mixed_depths(tiny_varloop):
-    """A decode batch of mixed depths replays a depth graph (model_executor/depth_graph.py): the rel-bias backend
-    has no per-loop metadata, so a stopped request's rows read their context; their conv states and KV go to the
-    dummy row; the MoE routes every row. The eager prefix views' tokens."""
+    """A decode batch of mixed depths replays a depth graph (model_executor/depth_graph.py): a stopped request's rows
+    return at once in later loops' kernels (``SIMPLELOOP_SKIP_UNUSED_ROWS``); their conv states and KV go nowhere. The
+    eager prefix views' tokens."""
     prompts = random_prompts(4, 4, 15, seed=9)
     sp = [{"max_new_tokens": 8, "temperature": 0.0, "return_logprob": True, "num_loops": d} for d in (3, 1, 2, 1)]
     runs = []
@@ -725,6 +766,61 @@ def test_cuda_depth_graph_matches_eager_mixed_depths(tiny_varloop):
         assert eager["output_ids"] == graph["output_ids"]
         lp = zip(eager["meta_info"]["output_token_logprobs"], graph["meta_info"]["output_token_logprobs"])
         assert max(abs(a - b) for a, b in lp) < 1e-3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_cuda_depth_graph_skipping_unused_rows_keeps_every_output(tiny_varloop, temperature, monkeypatch):
+    """``SIMPLELOOP_SKIP_UNUSED_ROWS``: in a depth graph's later loops the programs of a stopped request's rows return at
+    once (and padding rows' in every loop; ``ForwardBatch.active_rows``): every request's tokens and log-probabilities
+    are the plain depth graph's bit for bit, greedy and sampled, for a batch on the decode GEMVs (6 requests) and one
+    past them (20: the gate and router GEMMs' row tiles)."""
+    for n in (6, 20):
+        prompts = random_prompts(n, 4, 15, seed=10 + n)
+        sp = [{"max_new_tokens": 8, "temperature": temperature, "return_logprob": True, "num_loops": (3, 1, 2)[i % 3]}
+              for i in range(n)]
+        runs = []
+        for skip in (False, True):
+            monkeypatch.setenv("SIMPLELOOP_SKIP_UNUSED_ROWS", str(int(skip)))
+            engine = _engine(tiny_varloop, device="cuda", prefill_chunk_graph=False, max_loops=3, max_running_requests=32)
+            runs.append(engine.generate(input_ids=prompts, sampling_params=sp))
+            assert engine.runner.graph_runner.depth.replays > 0
+        for plain, skip in zip(*runs):
+            assert plain["output_ids"] == skip["output_ids"]
+            assert plain["meta_info"]["output_token_logprobs"] == skip["meta_info"]["output_token_logprobs"]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_cuda_batches_without_their_graph_stand_in_a_deeper_one(tiny_varloop, temperature, monkeypatch):
+    """A decode batch whose graph is missing (Inkling's start-up captures depth graphs of its default depth only, here 3
+    of 1-3) replays the deeper depth graph of its size, its later loops masked (``depth_graph.STAND_IN``): mixed batches
+    whose deepest request runs 2 loops, and uniform ones of depth 2, capture nothing; uniform ones of depth 1 capture
+    their own at once (the depth-3 graph would triple their steps: ``STAND_IN_MAX_RATIO``); every request's tokens and
+    log-probabilities are bit for bit those of the graphs captured for them on first use, greedy and sampled."""
+    from simpleloop.model_executor import depth_graph
+
+    prompts = random_prompts(5, 4, 15, seed=21)
+    plans = [(2, 1, 2, 1, 1), (1,) * 5, (2,) * 5, (3, 1, 2, 1, 2)]
+    outs = []
+    for stand_in in (True, False):
+        monkeypatch.setattr(depth_graph, "STAND_IN", stand_in)
+        engine = _engine(tiny_varloop, device="cuda", prefill_chunk_graph=False, max_loops=3)
+        gr = engine.runner.graph_runner
+        assert {d for _, d in gr.depth.graphs} == {3} and {d for _, d, _ in gr.graphs} == {3}
+        res = []
+        for depths in plans:
+            sp = [{"max_new_tokens": 8, "temperature": temperature, "return_logprob": True, "num_loops": d}
+                  for d in depths]
+            res += engine.generate(input_ids=prompts, sampling_params=sp)
+        captured = {d for _, d in gr.depth.graphs} | {d for _, d, _ in gr.graphs}
+        stood = sum(n for (_, d, _), n in gr.depth.stand_ins.items() if d == 2)
+        assert (captured, stood > 0) == (({1, 3}, True) if stand_in else ({1, 2, 3}, False)), (captured, gr.depth.stand_ins)
+        outs.append(res)
+        del engine
+    for a, b in zip(*outs):
+        assert a["output_ids"] == b["output_ids"]
+        assert a["meta_info"]["output_token_logprobs"] == b["meta_info"]["output_token_logprobs"]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -746,6 +842,33 @@ def test_cuda_graph_decode_matches_eager(tiny, precision):
         assert eager["output_ids"] == graph["output_ids"]
         lp = zip(eager["meta_info"]["output_token_logprobs"], graph["meta_info"]["output_token_logprobs"])
         assert max(abs(a - b) for a, b in lp) < 1e-3
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_start_up_product_warm_up_keeps_every_output(tiny, monkeypatch):
+    """An engine that ran its eager prefill visit's cuBLAS products at start-up (``prefill_products`` through
+    ``gemm.warm_up_rows``) gives the tokens and log-probabilities of one that did not; every product runs at the first
+    and the last row count of its range."""
+    from simpleloop.kernels import gemm
+
+    path, _ = tiny
+    prompts = random_prompts(6, 20, 300, seed=21)
+    sp = {"max_new_tokens": 6, "temperature": 0.0, "return_logprob": True}
+    outs = []
+    for step in (0, 64):
+        monkeypatch.setattr(gemm, "WARM_ROWS_STEP", step)
+        engine = _engine(path, device="cuda", dtype="bfloat16", expert_precision="checkpoint")
+        assert (engine.runner.startup.get("prefill_products", 0) > 0) == (step > 0)
+        outs.append(engine.generate(input_ids=prompts, sampling_params=sp))
+    _same_outputs(outs[1], outs[0])
+    products = engine.runner.model.prefill_products(600)
+    # sliding layers' packed projection, q / k / v of both layouts, the output projection, two message gates, two
+    # bias-table extents
+    assert len(products) >= 7
+    with torch.no_grad():
+        for run, rows in products:
+            for m in (rows[0], rows[-1]):
+                assert torch.isfinite(run(m).float()).all()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
@@ -1386,3 +1509,266 @@ def test_a_layer_needs_one_expert_format_at_checkpoint_precision(precision):
         else:
             model.load_weights(sd.items())
             assert model.model.llm.layers[0].mlp.experts.w2.kind == "dense"
+
+
+def _side_engine(path, monkeypatch, precision, side=True, **kw):
+    """A CUDA engine of the tiny model whose fresh prompts prefill on the side stream (asked for: state slots keep it
+    off by default), or not (the default: the same prefill graphs, in slots on the main stream)."""
+    return _engine(path, device="cuda", dtype="bfloat16", expert_precision=precision, disable_radix_cache=True,
+                   prefill_side_stream=True if side else None, **kw)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("precision", ["dequantized", "checkpoint"])
+def test_cuda_state_slot_prefill_graph_beside_decode_graphs_is_bit_identical(tiny_bf16_taps, monkeypatch, precision):
+    """A prefill graph of the model with state slots (conv states) replayed on the side stream while decode graphs
+    replay on the main one gives the logits it gives alone, and so do the decode graphs: besides their pools and
+    capture streams the two kinds of graph keep the kernels' scratch apart (``PREFILL_LANE``: the MoE routing's
+    counters, which a decode graph and a prefill graph counting at once would spoil), and each writes the conv-state
+    rows of its own requests only."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req, build_forward_batch, sort_by_depth
+    from simpleloop.model_executor.forward_batch import ForwardMode
+
+    from simpleloop import kernels as K
+    from simpleloop.model_executor.cuda_graph_runner import PREFILL_LANE
+
+    # (the tiny model's kernels are too short to collide reliably: TML on B200 gave 240 of 300 replays with other bits when its
+    # prefill graphs took lane 0's counters; so the lanes are checked too, those the captures read their scratch from)
+    captured, key_of = [], K.lane_scratch_key
+
+    def key(*a):
+        k = key_of(*a)
+        if torch.cuda.is_current_stream_capturing():
+            captured.append((torch.cuda.current_stream().cuda_stream, k[4]))
+        return k
+
+    monkeypatch.setattr(K, "lane_scratch_key", key)
+    eng = _side_engine(tiny_bf16_taps, monkeypatch, precision)
+    sch, r = eng.scheduler, eng.runner
+    gr = r.graph_runner
+    assert sch._side is gr.side_stream is not None and r.state_family
+    side = {lane for stream, lane in captured if stream == gr.side_stream.cuda_stream}  # (the prefill graphs' captures)
+    main = {lane for stream, lane in captured if stream == gr.stream.cuda_stream}
+    assert PREFILL_LANE not in (0, 1) and side == {PREFILL_LANE} and main == {0}, (side, main)
+
+    def req(rid, prompt):
+        return Req(rid=rid, origin_input_ids=list(prompt), num_loops=r.default_loops, kv_policy=r.runtime.kv_policy,
+                   sampling_params=SamplingParams.from_dict({"max_new_tokens": 64, "temperature": 0.0}))
+
+    prompts = random_prompts(9, 60, 160, seed=23)
+    for i, p in enumerate(prompts[:8]):
+        sch.add_request(req(f"d{i}", p))
+    while sch.waiting or sch._side_prefills or len(sch.running) < 8:
+        sch.step()
+    for _ in range(3):
+        sch.step()
+    sch.flush()
+    running = sort_by_depth([q for q in sch.running if not q.finished])
+    assert len(running) == 8
+    fb_d = build_forward_batch(r, ForwardMode.DECODE, running, [[q.output_ids[-1]] for q in running])
+    new = req("p", prompts[8])
+    assert sch._init_req_memory(new)
+    fb_p = build_forward_batch(r, ForwardMode.EXTEND, [new], [new.fill_ids])
+    assert gr.can_run(fb_d) and gr.can_run_prefill(fb_p)
+    ref_d, ref_p = r.forward(fb_d).clone(), r.forward(fb_p).clone()
+    assert torch.equal(r.forward(fb_d), ref_d) and torch.equal(r.forward(fb_p), ref_p)  # (replays repeat exactly)
+    for first in ("prefill", "decode"):
+        for _ in range(4):
+            torch.cuda.synchronize()
+            outs = [r.forward(fb_d).clone()] if first == "decode" else []
+            with torch.cuda.stream(gr.side_stream):
+                got_p = r.forward(fb_p).clone()
+            outs += [r.forward(fb_d).clone() for _ in range(4)]
+            torch.cuda.synchronize()
+            assert torch.equal(got_p, ref_p), first
+            assert all(torch.equal(o, ref_d) for o in outs), first
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("precision", ["dequantized", "checkpoint"])
+def test_cuda_state_slot_prompts_prefill_on_the_side_stream(tiny_bf16_taps, monkeypatch, precision):
+    """Prompts that arrive while requests decode prefill on the side stream, beside the decode graphs, for a model with
+    state slots too; requests end and free their rows (KV and conv states) while others prefill. Each request's first
+    token and its log-probability are those of the engine that prefills every prompt in a slot of its own on the main
+    stream (the same prefill graph alone), nothing is lost or held: every row and slot comes back."""
+    prompts = random_prompts(14, 20, 120, seed=31)
+    sp = [{"max_new_tokens": 2 + i % 7, "temperature": 0.0, "return_logprob": True} for i in range(len(prompts))]
+    outs = []
+    for side in (True, False):
+        eng = _side_engine(tiny_bf16_taps, monkeypatch, precision, side=side, prefill_mixed_step=False,
+                           max_running_requests=6)
+        sch, r = eng.scheduler, eng.runner
+        assert (sch._side is not None) is side
+        reqs = _arrive_while_decoding_each(eng, prompts, sp)
+        assert all(q.finished and 1 <= len(q.output_ids) <= sp[i]["max_new_tokens"] for i, q in enumerate(reqs))
+        if side:
+            assert sch.num_side_prefills >= len(prompts) - 2 and not sch._side_prefills
+        assert r.req_to_token_pool.available_size() == r.req_to_token_pool.size
+        for a in r.allocators:
+            assert a.available_size() == a.size
+        outs.append([(q.output_ids[0], q.output_logprobs[0]) for q in reqs])
+    assert outs[0] == outs[1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_a_side_stream_prompt_starts_beside_the_step_in_flight(tiny_bf16_taps, monkeypatch):
+    """A prompt launched on the side stream runs beside the decode step in flight, although the launch of the step behind
+    it gave back conv-state rows that the step in flight still reads (they wait for it): the pools hand the prompt rows
+    given back earlier. (With one event for the last release the prompt waited for every release: TML's waited for the
+    decode step in flight in 9 of 10 launches, 5-6 ms of a 15-20 ms first token.) Every row comes back."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    eng = _side_engine(tiny_bf16_taps, monkeypatch, "dequantized")
+    sch, r = eng.scheduler, eng.runner
+    prompts = random_prompts(3, 40, 40, seed=43)
+
+    def req(rid, prompt, n):
+        return Req(rid=rid, origin_input_ids=list(prompt), num_loops=r.default_loops, kv_policy=r.runtime.kv_policy,
+                   sampling_params=SamplingParams.from_dict({"max_new_tokens": n, "temperature": 0.0}))
+
+    eng.generate(input_ids=[prompts[2]], sampling_params={"max_new_tokens": 2, "temperature": 0.0})  # (its graph captured)
+    for i in range(2):
+        sch.add_request(req(f"d{i}", prompts[i], 40))
+    while sch.waiting or sch._side_prefills or len(sch.running) < 2:
+        sch.step()
+    for _ in range(3):
+        sch.step()
+    torch.cuda._sleep(400_000_000)  # the decode step in flight takes long ...
+    sch.step()  # ... and the launch of the one behind it gives back the conv-state rows that it no longer reads
+    busy = torch.cuda.current_stream().record_event()
+    assert any(not e.query() for a in r.allocators for _, e, _ in a.behind), "nothing given back behind the step"
+    new = req("p", prompts[2], 4)
+    sch.add_request(new)
+    assert sch._feed_side() is None and sch._side_prefills
+    sch._side_prefills[-1].done.synchronize()
+    assert not busy.query(), "the prompt waited for the step in flight"
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    assert len(new.output_ids) == 4 and not sch.running
+    torch.cuda.synchronize()
+    pool = r.req_to_token_pool
+    assert sorted(pool.all_free()) == list(range(pool.size))
+    for a in r.allocators:
+        assert sorted(a.all_free().tolist()) == list(range(1, a.size + 1))
+
+
+def _arrive_while_decoding_each(eng, prompts, sps):
+    """As ``_arrive_while_decoding``, each request with its own sampling parameters, one arrival per step."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    sch, r = eng.scheduler, eng.runner
+    reqs = [Req(rid=str(i), origin_input_ids=list(p),
+                sampling_params=SamplingParams.from_dict({k: v for k, v in sp.items() if k != "num_loops"}),
+                num_loops=sp.get("num_loops", r.default_loops), kv_policy=r.runtime.kv_policy)
+            for i, (p, sp) in enumerate(zip(prompts, sps))]
+    sch.add_request(reqs[0]), sch.add_request(reqs[1])
+    sch.step()
+    for q in reqs[2:]:
+        sch.add_request(q)
+        sch.step()
+    while sch.has_work():
+        sch.step()
+    sch.flush()
+    return reqs
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("stage_side", [False, True])
+def test_cuda_side_stream_prefills_beside_stage_steps(tiny_varloop, stage_side):
+    """Stage steps (``depth_schedule="carry"``, requests of depths 1-3) run beside side-stream prefills: a stage step waits
+    on the device for the prefills ``_decode_gate`` picks and takes none of their requests, which join once their
+    prefills are committed. Each request's first token and its log-probability are those of the carry engine that
+    prefills every prompt in a slot (the same prefill graph alone); every request ends, every row comes back."""
+    prompts = random_prompts(14, 20, 120, seed=37)
+    sp = [{"max_new_tokens": 3 + i % 6, "temperature": 0.0, "return_logprob": True, "num_loops": 1 + i % 3}
+          for i in range(len(prompts))]
+    outs = []
+    for side in (True, False):
+        eng = _engine(tiny_varloop, device="cuda", dtype="bfloat16", max_loops=3, disable_radix_cache=True,
+                      depth_schedule="carry", stage_side_stream=stage_side, prefill_side_stream=True if side else None,
+                      prefill_mixed_step=False, max_running_requests=6)
+        sch, r = eng.scheduler, eng.runner
+        assert (sch._side is not None) is side and sch.stage is not None
+        beside, launch = [0], sch._launch_stage
+
+        def counted(*a, **kw):
+            beside[0] += bool(sch._side_prefills)
+            return launch(*a, **kw)
+
+        sch._launch_stage = counted
+        reqs = _arrive_while_decoding_each(eng, prompts, sp)
+        assert all(q.finished and 1 <= len(q.output_ids) <= sp[i]["max_new_tokens"] for i, q in enumerate(reqs))
+        if side:  # (an arrival that finds every running slot taken waits for a refill: a slot on the main stream)
+            assert sch.num_side_prefills >= len(prompts) // 2 and not sch._side_prefills and beside[0] > 0, beside
+        assert r.req_to_token_pool.available_size() == r.req_to_token_pool.size
+        for a in r.allocators:
+            assert a.available_size() == a.size
+        outs.append([(q.output_ids[0], q.output_logprobs[0]) for q in reqs])
+    assert outs[0] == outs[1]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_cuda_a_prompt_for_the_side_stream_ends_the_stage_step_being_launched(tiny_varloop):
+    """Stage steps of a whole cycle (``stage_side_stream``): a prompt that arrives while one is launched ends it at its next
+    token boundary (``Scheduler._cut_stage``, ``_slot_waits``), as one for a slot does, and starts on the side stream
+    right behind that boundary instead of beside the rest of the cycle (TML, B200: first tokens 10-45% later than with
+    slots). Its first token and log-probability are those of the engine that prefills every prompt in a slot; every row
+    comes back."""
+    from simpleloop.managers.io_struct import SamplingParams
+    from simpleloop.managers.schedule_batch import Req
+
+    prompts = random_prompts(12, 20, 120, seed=41)
+    outs = []
+    for side in (True, False):
+        eng = _engine(tiny_varloop, device="cuda", dtype="bfloat16", max_loops=3, disable_radix_cache=True,
+                      depth_schedule="carry", stage_side_stream=True, prefill_side_stream=True if side else None,
+                      prefill_mixed_step=False, max_running_requests=6)
+        sch, r = eng.scheduler, eng.runner
+        assert (sch._side is not None) is side and sch._late
+        reqs = [Req(rid=str(i), origin_input_ids=list(p), num_loops=1 + i % 3, kv_policy=r.runtime.kv_policy,
+                    sampling_params=SamplingParams.from_dict({"max_new_tokens": 6 + i % 4, "temperature": 0.0,
+                                                              "return_logprob": True}))
+                for i, p in enumerate(prompts)]
+        late, calls, seq = reqs[3:], [0], []
+        stage_step, launch = r.stage.step, sch._launch_prefill
+
+        def hook():  # (a prompt arrives at every second hand-over while requests decode: during stage launches too)
+            calls[0] += 1
+            if late and sch.running and calls[0] % 2 == 0:
+                sch.add_request(late.pop(0))
+                return 1
+            return 0
+
+        def step(plan, *a, **kw):
+            out = stage_step(plan, *a, **kw)
+            seq.append("cut" if out[2] is not plan else "stage")
+            return out
+
+        def prefill(*a, **kw):
+            seq.append("side" if sch._side is not None and torch.cuda.current_stream() == sch._side else "slot")
+            return launch(*a, **kw)
+
+        r.stage.step, sch._launch_prefill = step, prefill
+        for q in reqs[:3]:
+            sch.add_request(q)
+        sch.arrival_hook = hook
+        while sch.has_work() or late:
+            if not sch.has_work():
+                sch.add_request(late.pop(0))
+            sch.step()
+        sch.flush()
+        sch.arrival_hook = None
+        assert all(q.finished and len(q.output_ids) == 6 + i % 4 for i, q in enumerate(reqs))
+        assert sch.num_stage_cuts == seq.count("cut") >= 2, seq
+        assert ("cut", "stage") not in set(zip(seq, seq[1:])), seq  # (the prompt's forward right behind the cut)
+        if side:
+            assert ("cut", "side") in set(zip(seq, seq[1:])) and not sch._side_prefills, seq
+        assert r.req_to_token_pool.available_size() == r.req_to_token_pool.size
+        for a in r.allocators:
+            assert a.available_size() == a.size
+        outs.append([(q.output_ids[0], q.output_logprobs[0]) for q in reqs])
+    assert outs[0] == outs[1]

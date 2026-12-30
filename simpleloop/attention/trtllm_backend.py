@@ -274,9 +274,11 @@ class TrtllmAttnBackend(AttentionBackend):
         return [_Meta(True, md.block_tables, self.dg_seq_lens[r, : fb.batch_size], md.max_kv) for r in range(1, depth)]
 
     def init_forward_metadata_replay_depth_graph(self, bs: int, req_pool_indices: list[int], seq_lens: list[int],
-                                                 depths: list[int]) -> None:
+                                                 depths: list[int], depth: int) -> None:
+        """``depth``: the graph's, which may be deeper than every row's (``DepthGraphs.stand_in``: its later loops read one
+        key for every row)."""
         self.init_forward_metadata_replay_cuda_graph(bs, req_pool_indices, seq_lens)
-        rows = [[s if d > r else 1 for s, d in zip(seq_lens, depths)] for r in range(1, max(depths))]
+        rows = [[s if d > r else 1 for s, d in zip(seq_lens, depths)] for r in range(1, depth)]
         copy_h2d(self.dg_seq_lens[1 : 1 + len(rows), :bs], rows, torch.int32)
 
     # ------------------------------------------------ single-request prefill graphs

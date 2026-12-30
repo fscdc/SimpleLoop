@@ -12,10 +12,12 @@ variants").
 ones, as Triton specializes them; constexprs and launch options by value) of every kernel of ``VARYING``, the kernels
 whose binaries a batch's shape picks in eager forwards (from a cold-cache inventory of the benchmark cells on B200 and
 H200). ``compile_recorded()`` then compiles, for each noted launch, every class of the listed arguments
-(``JITFunction.warmup``: compiled, not launched; in a thread pool, whose compiles overlap). The kernels and the binaries
-a batch runs are unchanged; only the time they are compiled moves. Where a constexpr follows the tokens too (Hopper's
-expert routing, ``moe_align``: block size and path), the engine has the model run those kernels for forwards up to the
-chunk size before (``warm_up_prefill_kernels``). ``SIMPLELOOP_JIT_VARIANTS=0`` turns both off.
+(``JITFunction.warmup``: compiled, not launched; in a thread pool, whose compiles overlap) and loads them onto the
+device (``load_compiled``: a first launch loads its binary otherwise, and a load waits for the device's queue). The
+kernels and the binaries a batch runs are unchanged; only the time they are compiled and loaded moves. Where a
+constexpr follows the tokens too (Hopper's expert routing, ``moe_align``: block size and path), the engine has the
+model run those kernels for forwards up to the chunk size before (``warm_up_prefill_kernels``).
+``SIMPLELOOP_JIT_VARIANTS=0`` turns both off.
 
 Arguments are listed rather than found (any integer the start-up saw in several classes): found ones also took the
 decode graphs' token counts, whose captures already reach every class a configuration meets, and their combinations
@@ -47,6 +49,10 @@ VARYING: dict[str, dict[str, str]] = {
     "simpleloop.kernels.rel_bias_attention_triton:_merge_far_kernel": {"T": "dn", "s_lfh": "dn"},
     # attention residuals over token tiles
     "simpleloop.kernels.inkling_triton:_attn_res_tile_kernel": {"T": "dn"},
+    # Inkling's fp32 GEMMs on bf16 tensor cores (router past ROUTER_GEMV_MAX_TOKENS, message gates' up projection past
+    # MSG_TRITON_MAX_TOKENS): M, the forward's rows; an eager forward of mixed depths has few at its deep loops (TML:
+    # 9-15 rows with 16-row tiles, which no start-up run reaches, 0.4-0.6 s each on an empty cache)
+    "simpleloop.kernels.split3:_gemm_split3_kernel": {"M": "dn"},
     # the TRT-LLM-gen MoE's glue: CTAs of the expert GEMMs (from the routed rows per expert), tokens (the routing and
     # placement of up to 64 tokens: a prompt's rest behind a prefix-cache hit)
     "simpleloop.kernels.trtllm_moe:_route_place_kernel": {"T": "dn", "ctas": "dn"},
@@ -224,8 +230,9 @@ def _variants(rec: _Recorder):
 
 
 def compile_recorded(rec: _Recorder | None, threads: int | None = None) -> tuple[int, float]:
-    """Compile the variants of ``rec``'s launches that are not compiled yet (from the Triton cache when it has them).
-    Returns (variants compiled or loaded, seconds)."""
+    """Compile the variants of ``rec``'s launches that are not compiled yet (from the Triton cache when it has them), then
+    load the binaries onto their devices (``load_compiled``: a first launch would load them while requests wait).
+    Returns (variants compiled or read from the cache, seconds)."""
     if rec is None or not rec.launches:
         return 0, 0.0
     import triton
@@ -254,8 +261,31 @@ def compile_recorded(rec: _Recorder | None, threads: int | None = None) -> tuple
                         except Exception:  # a combination the kernel cannot take: it is not reachable either
                             logger.debug("jit_variants: %s does not compile with %s", _key(fn), args, exc_info=True)
     n = sum(_cached(fn) for fn in rec.launches) - before
+    load_compiled(rec.launches, set(by_dev))
     return n, time.perf_counter() - t
 
 
 def _cached(fn) -> int:
     return sum(len(c[0]) for c in fn.device_caches.values())
+
+
+def load_compiled(fns, devices=None) -> int:
+    """Load the binaries of ``fns`` that are compiled but not loaded (``JITFunction.warmup`` compiles only) onto their
+    devices (``devices``: those only; None: every device). Triton loads a binary at its first launch, and loading a
+    module waits for the work queued on the device: up to 27 ms each on B200 behind a forward (TML: 34 loads, 0.13 s,
+    in the first batches after its start-up). Returns the binaries loaded."""
+    n = 0
+    for fn in fns:
+        for dev, cache in list(fn.device_caches.items()):
+            if devices is not None and dev not in devices:
+                continue
+            for kernel in list(cache[0].values()):
+                if getattr(kernel, "module", 0) is not None:
+                    continue  # loaded (or no compiled kernel)
+                with torch.cuda.device(dev):
+                    try:
+                        kernel._init_handles()
+                        n += 1
+                    except Exception:  # (one that cannot load would not launch either: its launch raises as before)
+                        logger.debug("jit_variants: could not load a binary of %s", _key(fn), exc_info=True)
+    return n
