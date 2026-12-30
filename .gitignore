@@ -20,3 +20,5 @@ site/
 # local cluster job scripts and one-off dev tools (kept out of the repository)
 scripts/hpc/
 scripts/dev/
+
+ckpts

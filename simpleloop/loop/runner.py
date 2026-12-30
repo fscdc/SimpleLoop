@@ -9,7 +9,8 @@ or per-token exit be added once for every model.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from numbers import Integral
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 import torch
 
@@ -19,6 +20,21 @@ if TYPE_CHECKING:
 
 LoopState = dict[str, torch.Tensor]  # every tensor has the token dimension first
 
+_State = TypeVar("_State")
+_Output = TypeVar("_Output", covariant=True)
+
+
+class RefinementModel(Protocol[_State, _Output]):
+    """A non-autoregressive loop over one input, with request-local state and no KV pool."""
+
+    def encode(self, inputs: torch.Tensor, num_loops: int) -> _State: ...
+
+    def loop_step(self, state: _State, loop_idx: int) -> bool:
+        """Update state in place. Return True to stop after this pass."""
+        ...
+
+    def decode(self, state: _State, num_loops: int) -> _Output: ...
+
 
 def _rejoin(looped: torch.Tensor, stopped: torch.Tensor) -> torch.Tensor:
     """The state of a batch whose first requests ran one more loop. (A layer split: that loop's state may come back on another
@@ -27,6 +43,18 @@ def _rejoin(looped: torch.Tensor, stopped: torch.Tensor) -> torch.Tensor:
 
 
 class LoopRunner:
+    @torch.inference_mode()
+    def run_refinement(self, model: RefinementModel[_State, _Output], inputs: torch.Tensor,
+                       *, num_loops: int) -> _Output:
+        """Encode once, run up to num_loops refinements, then decode once at the actual depth."""
+        if isinstance(num_loops, bool) or not isinstance(num_loops, Integral) or num_loops < 1:
+            raise ValueError("num_loops must be a positive integer")
+        state = model.encode(inputs, num_loops)
+        for loop_idx in range(num_loops):
+            if model.loop_step(state, loop_idx):
+                break
+        return model.decode(state, loop_idx + 1)
+
     def run(self, model: "LoopCausalLM", fb: "ForwardBatch") -> torch.Tensor:
         state = model.embed(fb.input_ids, fb)
         state = model.prelude(state, fb)

@@ -315,15 +315,21 @@ def test_native_stream_and_eos():
         assert stopped is not None, "no sample ended at <eos> in 40 tries"
         assert stopped["output_ids"][-1] == EOS and stopped["meta_info"]["finish_reason"]["matched"] == EOS
         assert "<eos>" not in stopped["text"] and stopped["meta_info"]["completion_tokens"] == len(stopped["output_ids"])
-        _, raw, _ = await call(app, "POST", "/generate", {**body, "sampling_params": {
-            **body["sampling_params"], "skip_special_tokens": False, "temperature": 0, "max_new_tokens": 8, "ignore_eos": True}})
-        events = await sse(app, "/generate", {"text": "the loop", "stream": True, "sampling_params": {
-            "temperature": 0, "max_new_tokens": 8, "ignore_eos": True}})
-        assert len(events) == 8 and events[-1]["text"] == raw["text"]  # cumulative text, one event per step
-        assert [i for e in events for i in e["output_ids"]] == raw["output_ids"]
+        greedy = {"text": "the loop", "sampling_params": {
+            "temperature": 0, "max_new_tokens": 8, "ignore_eos": True, "skip_special_tokens": False}}
+        _, raw, _ = await call(app, "POST", "/generate", greedy)
+        events = await sse(app, "/generate", {**greedy, "stream": True})
+        # The writer can frame several steps together. IDs are incremental, text and counts cumulative.
+        ids = []
+        for event in events:
+            assert event["output_ids"]
+            ids.extend(event["output_ids"])
+            assert event["meta_info"]["completion_tokens"] == len(ids)
+            assert event["text"] == tok.decode(ids, skip_special_tokens=False)
+        assert len(ids) == 8 and ids == raw["output_ids"]
+        assert events[-1]["text"] == raw["text"]
         assert events[-1]["meta_info"]["finish_reason"] == {"type": "length", "length": 8}
         assert all(e["meta_info"]["finish_reason"] is None for e in events[:-1])
-        assert [e["meta_info"]["completion_tokens"] for e in events] == list(range(1, 9))
 
     serve_tiny(test)
 
